@@ -17,7 +17,7 @@ FB = "/dev/fb0"
 PANEL_W, PANEL_H = 800, 480
 ROTATE = int(os.environ.get("NP_ROTATE", "90"))
 CANVAS_W, CANVAS_H = PANEL_H, PANEL_W            # portrait design canvas 480x800
-FONT_DIR = "/usr/share/fonts/truetype/dejavu"
+FONT_DIR = os.environ.get("NP_FONT_DIR", "/usr/share/fonts/truetype/dejavu")
 PROGRESS_Y = 676                                 # progress row top, CANVAS coords
 BUTTON = (80, 712, 400, 772)                     # re-check button, CANVAS coords
 
