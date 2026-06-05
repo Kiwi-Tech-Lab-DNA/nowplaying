@@ -1,0 +1,13 @@
+[Unit]
+Description=Remove empty/corrupt NetworkManager keyfiles (power-cut hygiene)
+DefaultDependencies=no
+After=local-fs.target
+RequiresMountsFor=/etc/NetworkManager/system-connections
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/home/doug/now-playing/clean-nm-keyfiles.sh
+
+[Install]
+WantedBy=multi-user.target

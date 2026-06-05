@@ -35,20 +35,22 @@ echo "==> [2/6] code -> ~/now-playing/"
 "${SSH[@]}" "$HOST" 'mkdir -p ~/now-playing'
 "${SCP[@]}" np_progress.py np_setup.py np_display.py np_show.py np_splash.py \
             recognizer.py nowplaying.py requirements.txt \
-            systemd/nowplaying-prep.sh "$HOST:~/now-playing/"
-"${SSH[@]}" "$HOST" 'chmod +x ~/now-playing/nowplaying-prep.sh'
+            systemd/nowplaying-prep.sh systemd/clean-nm-keyfiles.sh "$HOST:~/now-playing/"
+"${SSH[@]}" "$HOST" 'chmod +x ~/now-playing/nowplaying-prep.sh ~/now-playing/clean-nm-keyfiles.sh'
 
 echo "==> [3/6] python venv (reuses apt numpy/PIL/evdev) + pip deps"
 "${SSH[@]}" "$HOST" 'test -d ~/now-playing/venv || python3 -m venv --system-site-packages ~/now-playing/venv; \
   ~/now-playing/venv/bin/pip install -q -r ~/now-playing/requirements.txt'
 
-echo "==> [4/6] systemd units (prep + splash + app) + console/sudo hardening"
+echo "==> [4/6] systemd units (prep + splash + app + keyfile cleanup) + console/sudo hardening"
 "${SCP[@]}" systemd/nowplaying-prep.service systemd/nowplaying-splash.service \
-            systemd/nowplaying.service "$HOST:/tmp/"
+            systemd/nowplaying.service systemd/nm-keyfile-cleanup.service "$HOST:/tmp/"
 "${SSH[@]}" "$HOST" 'sudo cp /tmp/nowplaying-prep.service /tmp/nowplaying-splash.service \
-    /tmp/nowplaying.service /etc/systemd/system/ && rm -f /tmp/nowplaying-*.service && \
+    /tmp/nowplaying.service /tmp/nm-keyfile-cleanup.service /etc/systemd/system/ && \
+  rm -f /tmp/nowplaying-*.service /tmp/nm-keyfile-cleanup.service && \
   sudo systemctl daemon-reload && \
-  sudo systemctl enable nowplaying-prep.service nowplaying-splash.service nowplaying.service'
+  sudo systemctl enable nowplaying-prep.service nowplaying-splash.service nowplaying.service \
+    nm-keyfile-cleanup.service'
 # Persist passwordless sudo (Imager/cloud-init can drop it after the first reboot,
 # which breaks re-provisioning + harden.sh), and keep the Linux console, its login
 # prompt, and the blinking cursor OFF the panel framebuffer (the app owns /dev/fb0).
