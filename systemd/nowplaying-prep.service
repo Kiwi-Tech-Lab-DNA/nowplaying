@@ -1,0 +1,13 @@
+[Unit]
+Description=Now-playing display prep (free the framebuffer console)
+DefaultDependencies=no
+After=local-fs.target
+Before=nowplaying.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/home/doug/now-playing/nowplaying-prep.sh
+
+[Install]
+WantedBy=multi-user.target

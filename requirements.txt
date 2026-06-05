@@ -1,0 +1,4 @@
+# Pi venv deps (created with --system-site-packages so numpy/Pillow/evdev come
+# from apt: python3-numpy python3-pil python3-evdev fonts-dejavu-core).
+shazamio
+audioop-lts   ; python_version >= "3.13"   # restores stdlib audioop for pydub

@@ -1,0 +1,77 @@
+# nowplaying
+
+A standalone "now playing" desk appliance on a Raspberry Pi 3B+. A USB mic hears
+whatever is playing in the room; the Pi recognizes the song (Shazam) and renders
+the **cover art + title / artist / album / year** on a 5" portrait HDMI panel,
+with a touch **RE-CHECK** button to force a fresh identification.
+
+This repo is the **canonical source**. The Pi runs deployed copies in
+`~/now-playing/` — there is no git on the Pi; push changes with `deploy.sh`.
+
+## Hardware
+- Raspberry Pi 3 Model B+ — Pi OS Lite 64-bit (Debian 13 / trixie)
+- Hosyond 5" IPS HDMI panel, 800×480, **capacitive touch over USB**, mounted portrait
+- USB mic — currently the Logitech BRIO standing in for the small USB mic in transit
+- (Coming) HUB75 LED matrix for the spectrum visualizer — a separate piece, not this screen
+
+## Architecture
+```
+USB mic ──arecord──▶ recognizer.py ──shazamio──▶ {title,artist,album,year,artwork}
+                                                         │
+ /dev/input/event0 (touch) ──▶ nowplaying.py ◀──────────┘
+                                   │  compose portrait frame (Pillow)
+                                   ▼
+                        np_display.py ──RGB565──▶ /dev/fb0  (5" panel)
+```
+
+- **`np_display.py`** — composes the portrait 480×800 card (art + text + button),
+  rotates to the 800×480 panel, packs RGB565, writes `/dev/fb0`. No X/Wayland.
+  Also owns the touch→canvas coordinate mapping (`panel_to_canvas`, `in_button`).
+- **`recognizer.py`** — captures from the mic via ALSA `arecord`, recognizes with
+  `shazamio` (pure-Python Shazam); returns the same dict shape as `songid.extract()`.
+- **`nowplaying.py`** — the daemon: capture→recognize→render loop plus a touch
+  thread. Tapping RE-CHECK forces an immediate re-identify; otherwise it
+  auto-rechecks every 25 s.
+- **`np_show.py`** — render one track from JSON on stdin (manual testing / the
+  legacy desktop bridge).
+- **`feed.py`** — *legacy* desktop bridge: ran `songid` off the desktop's BRIO and
+  pushed tracks to the Pi over SSH, from before the mic moved onto the Pi. Kept for
+  reference; unused once recognition runs on the Pi.
+- **`touch_cal.py`** — one-off touch coordinate calibration helper.
+
+## Pi setup (one-time)
+```bash
+# system packages
+sudo apt-get install -y python3-pil python3-numpy python3-evdev fonts-dejavu-core
+
+# python venv (reuses the apt numpy/PIL/evdev)
+python3 -m venv --system-site-packages ~/now-playing/venv
+~/now-playing/venv/bin/pip install -r requirements.txt
+
+# code + service
+scp *.py np:~/now-playing/                       # or ./deploy.sh
+sudo cp systemd/nowplaying*.service /etc/systemd/system/
+cp systemd/nowplaying-prep.sh ~/now-playing/ && chmod +x ~/now-playing/nowplaying-prep.sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now nowplaying.service
+```
+
+## Everyday use
+```bash
+./deploy.sh                         # push code changes + restart the service
+ssh np 'journalctl -u nowplaying -f'  # live logs
+```
+
+A different mic? Set the ALSA device: `NP_MIC=plughw:CARD=Foo,DEV=0`.
+Flip the panel orientation: `NP_ROTATE=270` (default `90`).
+
+## Notes / decisions
+- Recognition uses **`shazamio`**, not `songrec`: there's no arm64 `songrec`
+  package and no Rust toolchain on the Pi. shazamio works here because the Pi is
+  on Python 3.13 with the `audioop-lts` backport (the `audioop` removal that
+  breaks it is a 3.13 change). For a shipped product, swap to a licensed API
+  (AudD / ACRCloud) behind a backend proxy.
+- Display rotation is done in software (portrait canvas → 800×480 panel), so there
+  are no `config.txt` HDMI hacks — the panel auto-negotiates 800×480 via EDID.
+- `nowplaying-prep.service` unbinds the framebuffer console (fbcon) at boot so its
+  cursor/messages never draw over the UI.

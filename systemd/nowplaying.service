@@ -1,0 +1,18 @@
+[Unit]
+Description=Now-playing appliance (mic -> recognize -> 5" display)
+Requires=nowplaying-prep.service
+After=nowplaying-prep.service network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+User=doug
+Group=doug
+SupplementaryGroups=video input audio render
+WorkingDirectory=/home/doug/now-playing
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/doug/now-playing/venv/bin/python -u /home/doug/now-playing/nowplaying.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

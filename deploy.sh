@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Push the now-playing Python code to the Pi and restart the service.
+#
+#   ./deploy.sh [ssh-host]      # default host: np  (see ~/.ssh/config)
+#
+# The Pi has no git; this is how code gets there. The venv and deployed copies
+# live in ~/now-playing/ on the Pi.
+set -euo pipefail
+PI="${1:-np}"
+DEST="now-playing"
+cd "$(dirname "$0")"
+
+echo "-> copying *.py to ${PI}:~/${DEST}/"
+scp -q np_display.py np_show.py recognizer.py nowplaying.py "${PI}:~/${DEST}/"
+
+echo "-> restarting nowplaying.service (sudo on the Pi)"
+ssh -t "${PI}" "sudo systemctl restart nowplaying && sleep 2 && systemctl --no-pager --lines=0 status nowplaying"
+
+echo "ok. live logs:  ssh ${PI} 'journalctl -u nowplaying -f'"
