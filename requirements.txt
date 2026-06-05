@@ -2,3 +2,4 @@
 # from apt: python3-numpy python3-pil python3-evdev fonts-dejavu-core).
 shazamio
 audioop-lts   ; python_version >= "3.13"   # restores stdlib audioop for pydub
+qrcode        # pure-Python; renders the setup-screen WiFi-join QR to a PIL image

@@ -6,13 +6,22 @@ with shazamio (pure-Python Shazam), and return the same info dict shape as
 songid.extract() — so np_display/np_show render it unchanged.
 """
 import asyncio
+import json
 import os
 import subprocess
 import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from shazamio import Shazam
+
+import np_progress
 
 MIC = os.environ.get("NP_MIC", "plughw:CARD=BRIO,DEV=0")
+
+# Best-effort exact song length, cached so repeat identifies of the same track
+# don't re-hit Apple. Key: apple_id, else "artist|title". Value: seconds or None.
+_DURATION_CACHE = {}
+_DURATION_TIMEOUT = 4  # seconds; never block recognition on this lookup
 
 
 def capture(seconds, path):
@@ -30,6 +39,19 @@ def apple_music_id(track):
     return None
 
 
+def match_offset(track_json):
+    """Seconds into the track where Shazam matched the clip (or None).
+
+    This is the position at the *start* of the captured window, so the daemon
+    seeds the live progress bar with it + the capture/lookup elapsed time.
+    """
+    for m in ((track_json or {}).get("matches") or []):
+        off = m.get("offset")
+        if isinstance(off, (int, float)):
+            return float(off)
+    return None
+
+
 def extract(track_json):
     """Pull title/artist/album/year/artwork out of a Shazam response."""
     track = (track_json or {}).get("track")
@@ -44,6 +66,7 @@ def extract(track_json):
         "url": track.get("url"),
         "artwork": images.get("coverarthq") or images.get("coverart"),
         "apple_id": apple_music_id(track),
+        "offset": match_offset(track_json),
     }
     for section in track.get("sections", []):
         for md in section.get("metadata", []) or []:
@@ -55,7 +78,51 @@ def extract(track_json):
     return info
 
 
+def _itunes_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "now-playing/1.0"})
+    with urllib.request.urlopen(req, timeout=_DURATION_TIMEOUT) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _track_millis(url):
+    """trackTimeMillis of the first iTunes result, or None. Never raises."""
+    try:
+        results = (_itunes_json(url).get("results") or [])
+        return results[0].get("trackTimeMillis") if results else None
+    except Exception:  # network/JSON/timeout — all best-effort
+        return None
+
+
+def lookup_duration(apple_id, artist, title):
+    """Best-effort exact song length in seconds (or None).
+
+    Tries an exact Apple Music lookup by adamId first; if that yields no usable
+    length (the Shazam id sometimes points at a release/collection, not a single
+    song with a trackTimeMillis), falls back to an iTunes text search by
+    artist + title. Cached; never raises — a miss just leaves the bar showing
+    position only. (The web app does id-only; the fallback is added here because
+    real Shazam ids miss often enough on the Pi to matter.)
+    """
+    key = apple_id or f"{artist}|{title}"
+    if key in _DURATION_CACHE:
+        return _DURATION_CACHE[key]
+
+    ms = None
+    if apple_id:
+        ms = _track_millis("https://itunes.apple.com/lookup?id="
+                           + urllib.parse.quote(apple_id))
+    if np_progress.clamp_duration(ms) is None and (artist or title):
+        term = urllib.parse.quote(f"{artist or ''} {title or ''}".strip())
+        ms = _track_millis(f"https://itunes.apple.com/search?term={term}"
+                           "&entity=song&limit=1")
+
+    secs = np_progress.clamp_duration(ms)
+    _DURATION_CACHE[key] = secs
+    return secs
+
+
 async def _recognize(path):
+    from shazamio import Shazam  # imported lazily: only the Pi has it installed
     sh = Shazam()
     if hasattr(sh, "recognize"):
         return await sh.recognize(str(path))
@@ -68,7 +135,11 @@ def identify(seconds=8):
         capture(seconds, wav)
         if not wav.exists() or wav.stat().st_size < 1000:
             return None
-        return extract(asyncio.run(_recognize(wav)))
+        info = extract(asyncio.run(_recognize(wav)))
+        if info and info.get("title"):
+            info["duration"] = lookup_duration(
+                info.get("apple_id"), info.get("artist"), info.get("title"))
+        return info
 
 
 if __name__ == "__main__":

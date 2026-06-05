@@ -10,12 +10,16 @@ import os, sys, hashlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+import np_progress
+import np_setup
+
 FB = "/dev/fb0"
 PANEL_W, PANEL_H = 800, 480
 ROTATE = int(os.environ.get("NP_ROTATE", "90"))
 CANVAS_W, CANVAS_H = PANEL_H, PANEL_W            # portrait design canvas 480x800
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
-BUTTON = (80, 706, 400, 770)                     # re-check button, CANVAS coords
+PROGRESS_Y = 676                                 # progress row top, CANVAS coords
+BUTTON = (80, 712, 400, 772)                     # re-check button, CANVAS coords
 
 def font(name, size):
     return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
@@ -46,7 +50,33 @@ def wrap(draw, text, fnt, max_w):
 def _center(d, y, text, fnt, fill):
     d.text(((CANVAS_W - d.textlength(text, font=fnt))/2, y), text, font=fnt, fill=fill)
 
-def compose(title, artist, album=None, year=None, art=None, status=None):
+def draw_progress(d, position, duration):
+    """A thin track-progress bar with elapsed / total times, on one row:
+        m:ss [=========------] m:ss
+    Drawn only when a duration is known; position may be None (unknown yet)."""
+    if not duration or duration <= 0:
+        return
+    m = 40
+    tf = font("DejaVuSans.ttf", 18)
+    elapsed = position if position is not None else 0
+    left, right = np_progress.fmt_time(elapsed), np_progress.fmt_time(duration)
+    ty = PROGRESS_Y
+    d.text((m, ty), left, font=tf, fill=(150,150,150))
+    rw = d.textlength(right, font=tf)
+    d.text((CANVAS_W - m - rw, ty), right, font=tf, fill=(150,150,150))
+    # bar sits between the two times, vertically centred on the text row
+    bx0 = m + d.textlength(left, font=tf) + 14
+    bx1 = CANVAS_W - m - rw - 14
+    by = ty + 11
+    if bx1 - bx0 > 8:
+        d.rounded_rectangle((bx0, by-3, bx1, by+3), radius=3, fill=(55,55,60))
+        frac = max(0.0, min(elapsed / duration, 1.0)) if position is not None else 0.0
+        if frac > 0:
+            d.rounded_rectangle((bx0, by-3, bx0 + (bx1-bx0)*frac, by+3),
+                                radius=3, fill=(150,170,205))
+
+def compose(title, artist, album=None, year=None, art=None, status=None,
+            position=None, duration=None):
     img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
     d = ImageDraw.Draw(img)
     m = 40
@@ -69,6 +99,8 @@ def compose(title, artist, album=None, year=None, art=None, status=None):
         sf = font("DejaVuSans.ttf", 22)
         for line in wrap(d, sub, sf, CANVAS_W-2*m)[:1]:
             _center(d, y, line, sf, (125,125,125)); y += 28
+    # track progress (only when a duration was resolved)
+    draw_progress(d, position, duration)
     # re-check button (or a status while busy)
     x0,y0,x1,y1 = BUTTON
     busy = status is not None
@@ -78,6 +110,82 @@ def compose(title, artist, album=None, year=None, art=None, status=None):
     lf = font("DejaVuSans-Bold.ttf", 24)
     d.text(((x0+x1)/2 - d.textlength(label, font=lf)/2, (y0+y1)/2 - 16),
            label, font=lf, fill=(150,170,205) if busy else (215,215,215))
+    return img
+
+def _qr_image(data, box_px):
+    """Render `data` to a crisp black-on-white QR sized to box_px square.
+
+    qrcode is imported lazily: only the appliance image installs it (it's in
+    requirements.txt), mirroring recognizer's lazy shazamio import. NEAREST keeps
+    the modules sharp when scaling the small QR matrix up to the panel.
+    """
+    import qrcode
+    qr = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(data)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    return img.resize((box_px, box_px), Image.NEAREST)
+
+def compose_setup(ap_ssid, status=None):
+    """The OFFLINE/onboarding card: heading, a WiFi-join QR for the open setup
+    AP, and a one-line instruction. A phone scanning the QR auto-joins
+    `ap_ssid`, then the captive portal pops to pick the real WiFi. `status` is
+    the live onboarding state (e.g. comitup's), shown where RE-CHECK usually is.
+    """
+    img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
+    d = ImageDraw.Draw(img)
+    m = 40
+    d.text((m, 28), "SET ME UP", font=font("DejaVuSans-Bold.ttf", 20), fill=(110,110,110))
+    box = CANVAS_W - 2*m
+    qr_top = 96
+    img.paste(_qr_image(np_setup.wifi_join_payload(ap_ssid), box), (m, qr_top))
+    y = qr_top + box + 32
+    sf = font("DejaVuSans.ttf", 24)
+    for line in wrap(d, "Scan with your phone, then pick your WiFi", sf, CANVAS_W-2*m)[:2]:
+        _center(d, y, line, sf, (200,200,200)); y += 30
+    y += 12
+    # the network name itself, for anyone joining by hand instead of scanning
+    _center(d, y, ap_ssid, font("DejaVuSans-Bold.ttf", 26), (150,170,205))
+    # fallback for phones that don't auto-pop the captive portal (very common):
+    # comitup always serves it at this fixed AP gateway IP.
+    y += 40
+    _center(d, y, "No setup page? Open  10.41.0.1", font("DejaVuSans.ttf", 19), (115,115,115))
+    # live onboarding status pill, in the RE-CHECK button's footprint
+    if status:
+        x0,y0,x1,y1 = BUTTON
+        d.rounded_rectangle(BUTTON, radius=14, fill=(28,28,30), outline=(70,70,78), width=2)
+        lf = font("DejaVuSans-Bold.ttf", 22)
+        d.text(((x0+x1)/2 - d.textlength(status, font=lf)/2, (y0+y1)/2 - 15),
+               status, font=lf, fill=(150,170,205))
+    return img
+
+def compose_connecting(ssid=None):
+    """Shown the moment the captive portal submits WiFi creds: the QR is gone
+    and a big 'Connecting…' tells the user the box took their network, so they
+    aren't left staring at the join-me QR during comitup's ~20s handoff."""
+    img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
+    d = ImageDraw.Draw(img)
+    d.text((40, 28), "SET ME UP", font=font("DejaVuSans-Bold.ttf", 20), fill=(110,110,110))
+    _center(d, 322, "Connecting…", font("DejaVuSans-Bold.ttf", 50), (255,255,255))
+    sub = f"joining {ssid}" if ssid else "joining your WiFi"
+    _center(d, 398, sub, font("DejaVuSans.ttf", 26), (170,170,170))
+    _center(d, 446, "this takes a few seconds", font("DejaVuSans.ttf", 20), (110,110,110))
+    return img
+
+def compose_connected(ssid=None):
+    """The hold-a-beat confirmation between onboarding and the now-playing loop:
+    a green check + 'Connected!' so the user gets unambiguous success feedback
+    before the LISTENING… card appears."""
+    img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
+    d = ImageDraw.Draw(img)
+    cx, cy, r = CANVAS_W//2, 300, 58
+    g = (90,200,120)
+    d.ellipse((cx-r, cy-r, cx+r, cy+r), outline=g, width=6)
+    d.line((cx-28, cy+2, cx-8, cy+24), fill=g, width=8)
+    d.line((cx-8, cy+24, cx+30, cy-24), fill=g, width=8)
+    _center(d, cy+r+28, "Connected!", font("DejaVuSans-Bold.ttf", 46), (255,255,255))
+    sub = f"on {ssid}" if ssid else "you're online"
+    _center(d, cy+r+92, sub, font("DejaVuSans.ttf", 24), (170,170,170))
     return img
 
 def to_fb(img):
@@ -90,8 +198,18 @@ def to_fb(img):
     with open(FB, "wb") as f:
         f.write(rgb565.tobytes())
 
-def show(title, artist, album=None, year=None, art=None, status=None):
-    to_fb(compose(title, artist, album, year, art, status))
+def show(title, artist, album=None, year=None, art=None, status=None,
+         position=None, duration=None):
+    to_fb(compose(title, artist, album, year, art, status, position, duration))
+
+def show_setup(ap_ssid, status=None):
+    to_fb(compose_setup(ap_ssid, status))
+
+def show_connecting(ssid=None):
+    to_fb(compose_connecting(ssid))
+
+def show_connected(ssid=None):
+    to_fb(compose_connected(ssid))
 
 def panel_to_canvas(fx, fy):
     """Map a touch point in panel pixels (800x480) to portrait canvas (480x800)."""
@@ -109,5 +227,21 @@ def in_button(fx, fy):
 if __name__ == "__main__":
     title  = sys.argv[1] if len(sys.argv) > 1 else "Get Lucky"
     artist = sys.argv[2] if len(sys.argv) > 2 else "Daft Punk"
-    show(title, artist, album="Random Access Memories", year="2013")
-    print(f"displayed {title!r} - {artist!r}  (ROTATE={ROTATE})")
+    # NP_PNG=path renders the portrait canvas to a file instead of /dev/fb0
+    # (handy for eyeballing layout off the Pi). NP_FORCE_SETUP previews the
+    # OFFLINE setup/QR card instead of the now-playing card.
+    out = os.environ.get("NP_PNG")
+    if np_setup.force_setup(os.environ):
+        img = compose_setup(os.environ.get("NP_AP_SSID", "Now Playing 042"),
+                            status="WAITING FOR WIFI")
+        what = "setup card"
+    else:
+        img = compose(title, artist, album="Random Access Memories", year="2013",
+                      position=83, duration=225)
+        what = f"{title!r} - {artist!r}"
+    if out:
+        img.save(out)
+        print(f"wrote {out}  ({img.size[0]}x{img.size[1]} portrait canvas)")
+    else:
+        to_fb(img)
+        print(f"displayed {what}  (ROTATE={ROTATE})")

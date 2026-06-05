@@ -6,7 +6,10 @@ title/artist/album/year to the 5" panel. A background thread watches the touch
 panel; tapping the RE-CHECK button forces an immediate re-identification.
 """
 import io
+import os
+import subprocess
 import threading
+import time
 import urllib.request
 
 import evdev
@@ -14,12 +17,100 @@ from evdev import ecodes
 from PIL import Image
 
 import np_display
+import np_progress
+import np_setup
 import recognizer
 
-POLL_SECONDS = 25       # auto re-identify cadence between songs
+POLL_SECONDS = 25       # fallback re-identify cadence when no duration is known
 CAPTURE_SECONDS = 10    # mic capture window per identification
+TICK_SECONDS = 1.0      # progress-bar redraw cadence between identifications
+MIN_REMAINING = 20      # never re-identify sooner than this (matches the web app)
+POST_SONG_MARGIN = 2    # wait this long past a song's end before re-identifying
+SETUP_POLL_SECONDS = 1.5  # how often the OFFLINE setup screen re-checks for WiFi
+CONNECTING_GRACE = 3    # keep showing "Connecting…" this many polls through a
+                        # brief disconnected blip while comitup swaps AP→client
+CONNECTED_DWELL = 2.5   # how long the "Connected!" confirmation holds on screen
+NET_CHECK_SECONDS = 3   # while a song plays, re-check connectivity this often so
+                        # a WiFi drop flips back to setup within seconds, not a
+                        # whole song (the inner wait deadline can be minutes long)
+OFFLINE_CONFIRM = 2     # require this many consecutive offline reads before
+                        # flipping to setup, so a momentary blip doesn't flicker
+
+# Fallback AP name for the setup screen when the live hotspot SSID can't be read
+# from NetworkManager (see get_ap_ssid). NP_AP_SSID also lets the setup card be
+# previewed off the hotspot with a realistic name.
+AP_SSID = os.environ.get("NP_AP_SSID", "Now Playing")
 
 recheck = threading.Event()
+
+
+def _general():
+    """(state, connectivity) from one `nmcli -t -f STATE,CONNECTIVITY g` read,
+    ('', '') on error. CONNECTIVITY reports real internet reachability (STATE
+    says 'connected' even on a captive/limited link); STATE distinguishes the
+    'connecting' handoff so the panel can show a CONNECTING screen."""
+    try:
+        out = subprocess.run(["nmcli", "-t", "-f", "STATE,CONNECTIVITY", "g"],
+                             capture_output=True, text=True, timeout=5)
+        return np_setup.parse_general(out.stdout)
+    except Exception as e:
+        print("nmcli check failed:", e)
+        return "", ""
+
+
+def online():
+    """True when the box should run the now-playing loop (vs the setup screen).
+
+    NP_FORCE_SETUP pins it offline for previewing the setup card. Otherwise the
+    decision is NM connectivity (see np_setup.is_online): 'full' is online; the
+    common false-negative 'limited' is trusted only on a real client/ethernet
+    uplink (not the comitup AP, which also reports 'limited'); else offline.
+    """
+    if np_setup.force_setup(os.environ):
+        return False
+    conn = _general()[1]
+    if (conn or "").strip().lower() != "limited":
+        return np_setup.is_online(conn, False, None)   # full / none / portal: decisive
+    # 'limited' is ambiguous — look at the uplink shape to tell a working wifi
+    # (NM mis-reporting) apart from the comitup hotspot.
+    active = _nmcli(["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
+    wifi = np_setup.ap_conn_from_nmcli(active)
+    mode = _nmcli(["-g", "802-11-wireless.mode", "connection", "show", wifi]).strip() if wifi else None
+    return np_setup.is_online(conn, np_setup.has_ethernet(active), mode)
+
+
+def _nmcli(args):
+    """Run an (always non-root) nmcli read and return stdout, '' on error."""
+    try:
+        out = subprocess.run(["nmcli", *args],
+                             capture_output=True, text=True, timeout=5)
+        return out.stdout
+    except Exception as e:
+        print("nmcli read failed:", e)
+        return ""
+
+
+def get_wifi_ssid():
+    """SSID of the active 802-11-wireless connection, or None.
+
+    In HOTSPOT that's the comitup AP (named NowPlaying-<nnn>-0000 but broadcasting
+    the clean NowPlaying-<nnn> ssid — we read the ssid field, never the NAME);
+    once joined it's the user's network. Returns None when no wireless connection
+    is active (e.g. wired-only). All reads are non-root.
+    """
+    name = np_setup.ap_conn_from_nmcli(
+        _nmcli(["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"]))
+    if name:
+        ssid = _nmcli(["-g", "802-11-wireless.ssid", "connection", "show", name]).strip()
+        if ssid:
+            return ssid
+    return None
+
+
+def get_ap_ssid():
+    """The setup QR's SSID: the active hotspot ssid, or the NP_AP_SSID/'Now
+    Playing' fallback when the hotspot isn't up yet."""
+    return get_wifi_ssid() or AP_SSID
 
 
 def touch_listener():
@@ -52,23 +143,64 @@ def load_art(url):
         return None
 
 
-def render(info, art, status=None):
+def render(info, art, status=None, position=None, duration=None):
     if info:
         np_display.show(info.get("title") or "Unknown", info.get("artist") or "",
                         album=info.get("album"), year=info.get("year"),
-                        art=art, status=status)
+                        art=art, status=status, position=position, duration=duration)
     else:
         np_display.show("Listening…", "tap RE-CHECK to identify",
                         art=None, status=status)
 
 
-def main():
-    threading.Thread(target=touch_listener, daemon=True).start()
+def setup_loop():
+    """OFFLINE: show the join-me QR, flip to a 'Connecting…' card the moment the
+    user submits creds (comitup leaves HOTSPOT), then hold a 'Connected!' beat
+    once we're online — so onboarding gives feedback instead of a frozen QR."""
+    ap_ssid = get_ap_ssid()
+    print(f"offline → setup screen (AP {ap_ssid!r})")
+    grace = 0
+    while not online():
+        state, conn = _general()
+        phase = np_setup.nm_phase(conn, state)
+        if phase == np_setup.PHASE_CONNECTING:
+            grace = CONNECTING_GRACE
+        elif grace > 0:
+            grace -= 1
+        if phase == np_setup.PHASE_CONNECTING or grace > 0:
+            np_display.show_connecting()
+        else:
+            ap_ssid = get_ap_ssid()   # AP name may resolve a beat after boot
+            np_display.show_setup(ap_ssid, status="WAITING FOR WIFI")
+        time.sleep(SETUP_POLL_SECONDS)
+    print("online → now-playing")
+    np_display.show_connected(get_wifi_ssid())
+    time.sleep(CONNECTED_DWELL)
+
+
+def now_playing_loop():
+    """ONLINE: the identify→render loop. Returns when connectivity drops (moved
+    house / changed password) so the top-level machine flips back to setup."""
     info, art = None, None
-    manual = False
-    print("now-playing daemon up")
-    while True:
-        render(info, art, status="LISTENING…" if (manual or info is None) else None)
+    pos = dur = 0.0
+    playing = False
+    strikes = 0
+
+    def still_online():
+        """online() with debounce: one full read clears it; only OFFLINE_CONFIRM
+        consecutive offline reads count as really gone (avoids blip flicker)."""
+        nonlocal strikes
+        if online():
+            strikes = 0
+            return True
+        strikes += 1
+        return strikes < OFFLINE_CONFIRM
+
+    while still_online():
+        # ---- identify (blocks ~CAPTURE_SECONDS) ----
+        render(info, art, status="LISTENING…",
+               position=pos if playing else None, duration=dur if playing else None)
+        req_start = time.monotonic()
         try:
             new = recognizer.identify(CAPTURE_SECONDS)
         except Exception as e:
@@ -80,10 +212,55 @@ def main():
             if changed:
                 art = load_art(new.get("artwork"))
                 info = new
-                print(f"now playing: {info.get('title')} - {info.get('artist')}")
-        render(info, art, status=None)
-        manual = recheck.wait(timeout=POLL_SECONDS)
-        recheck.clear()
+                print(f"now playing: {info.get('title')} - {info.get('artist')} "
+                      f"(dur={new.get('duration')} off={new.get('offset')})")
+            # (re-)sync the live progress estimate from this match
+            dur = float(new.get("duration") or 0)
+            off = new.get("offset")
+            if dur and off is not None:
+                pos = np_progress.live_position(off, dur, time.monotonic() - req_start)
+                playing = True
+            elif dur:
+                pos, playing = 0.0, True      # known length, unknown position
+            else:
+                playing = False               # no duration → no bar this round
+
+        # ---- how long until the next identify ----
+        if playing and dur:
+            wait_total = max(dur - pos, MIN_REMAINING) + POST_SONG_MARGIN
+        else:
+            wait_total = POLL_SECONDS
+
+        # ---- animate the bar until the deadline, a tap, a drop, or song end ----
+        deadline = time.monotonic() + wait_total
+        last = time.monotonic()
+        next_net = last + NET_CHECK_SECONDS
+        while True:
+            now = time.monotonic()
+            if playing and dur:
+                pos = np_progress.live_position(pos, dur, now - last)
+            last = now
+            render(info, art, status=None,
+                   position=pos if playing else None, duration=dur if playing else None)
+            if now >= next_net:               # WiFi dropped mid-song? → setup screen
+                next_net = now + NET_CHECK_SECONDS
+                if not still_online():
+                    return
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if recheck.wait(timeout=min(TICK_SECONDS, left)):
+                recheck.clear()               # tapped RE-CHECK → re-identify now
+                break
+
+
+def main():
+    threading.Thread(target=touch_listener, daemon=True).start()
+    print("now-playing daemon up")
+    while True:                               # OFFLINE ⇄ ONLINE
+        if not online():
+            setup_loop()                      # blocks until WiFi is up
+        now_playing_loop()                    # returns if WiFi later drops
 
 
 if __name__ == "__main__":

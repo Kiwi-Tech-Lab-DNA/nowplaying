@@ -1,0 +1,19 @@
+[Unit]
+Description=Now-playing boot splash (warming-up frame on the panel)
+DefaultDependencies=no
+Requires=nowplaying-prep.service
+After=nowplaying-prep.service
+Before=nowplaying.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=doug
+Group=doug
+SupplementaryGroups=video render
+WorkingDirectory=/home/doug/now-playing
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/doug/now-playing/venv/bin/python -u /home/doug/now-playing/np_splash.py
+
+[Install]
+WantedBy=multi-user.target

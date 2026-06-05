@@ -24,14 +24,24 @@ USB mic ──arecord──▶ recognizer.py ──shazamio──▶ {title,arti
                         np_display.py ──RGB565──▶ /dev/fb0  (5" panel)
 ```
 
-- **`np_display.py`** — composes the portrait 480×800 card (art + text + button),
-  rotates to the 800×480 panel, packs RGB565, writes `/dev/fb0`. No X/Wayland.
-  Also owns the touch→canvas coordinate mapping (`panel_to_canvas`, `in_button`).
+- **`np_display.py`** — composes the portrait 480×800 card (art + text +
+  progress bar + button), rotates to the 800×480 panel, packs RGB565, writes
+  `/dev/fb0`. No X/Wayland. Also owns the touch→canvas coordinate mapping
+  (`panel_to_canvas`, `in_button`). `NP_PNG=path python3 np_display.py` renders
+  the canvas to a file for eyeballing layout off the Pi.
+- **`np_progress.py`** — dependency-free timing/format helpers (`fmt_time`,
+  `live_position`, `clamp_duration`) shared by the display and the daemon, kept
+  separate so the progress math is unit-testable on any machine.
 - **`recognizer.py`** — captures from the mic via ALSA `arecord`, recognizes with
-  `shazamio` (pure-Python Shazam); returns the same dict shape as `songid.extract()`.
+  `shazamio` (pure-Python Shazam); returns the same dict shape as
+  `songid.extract()`, plus the Shazam match `offset` and a best-effort iTunes
+  `duration` (for the progress bar). `shazamio` is imported lazily so the parsing
+  and duration helpers test without it.
 - **`nowplaying.py`** — the daemon: capture→recognize→render loop plus a touch
-  thread. Tapping RE-CHECK forces an immediate re-identify; otherwise it
-  auto-rechecks every 25 s.
+  thread. Between identifications it redraws ~1×/s to animate a live progress bar
+  (seeded from the match offset + elapsed time) and schedules the next identify
+  near the song's end (duration-aware), falling back to every 25 s when the
+  length is unknown. Tapping RE-CHECK forces an immediate re-identify.
 - **`np_show.py`** — render one track from JSON on stdin (manual testing / the
   legacy desktop bridge).
 - **`feed.py`** — *legacy* desktop bridge: ran `songid` off the desktop's BRIO and
@@ -60,6 +70,7 @@ sudo systemctl enable --now nowplaying.service
 ```bash
 ./deploy.sh                         # push code changes + restart the service
 ssh np 'journalctl -u nowplaying -f'  # live logs
+python3 test_np_progress.py && python3 test_recognizer.py  # pure-logic tests (no PIL/shazamio)
 ```
 
 A different mic? Set the ALSA device: `NP_MIC=plughw:CARD=Foo,DEV=0`.
