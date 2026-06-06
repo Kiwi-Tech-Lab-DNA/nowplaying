@@ -15,6 +15,7 @@ import urllib.request
 from pathlib import Path
 
 import np_progress
+import np_silence
 
 MIC = os.environ.get("NP_MIC", "plughw:CARD=BRIO,DEV=0")
 
@@ -166,6 +167,29 @@ def identify(seconds=8):
             info["duration"] = lookup_duration(
                 info.get("apple_id"), info.get("artist"), info.get("title"))
         return info
+
+
+def identify_listening(short_seconds, long_seconds, retries, audible_floor):
+    """Identify from the mic, listening longer on a hard track — like the phone
+    app, which keeps listening on dense, heavily-produced songs.
+
+    First a short clip, so an easy track matches fast (and a mid-song change is
+    caught quickly). On a miss, re-listen with a longer clip up to `retries`
+    times — but only while the mic clearly hears sound (RMS above `audible_floor`;
+    a quiet room has nothing to match, so we don't burn Shazam calls re-listening
+    into silence). Verified need: a 10s room-mic clip of some Devin Townsend
+    tracks won't fingerprint, an ~18s one will. Returns the info dict, or None.
+    """
+    info = identify(short_seconds)
+    if info and info.get("title"):
+        return info
+    for _ in range(max(0, retries)):
+        if np_silence.rms_s16le(capture_pcm(0.7)) <= audible_floor:
+            return None              # quiet room — nothing to match, don't retry
+        info = identify(long_seconds)
+        if info and info.get("title"):
+            return info
+    return None
 
 
 if __name__ == "__main__":

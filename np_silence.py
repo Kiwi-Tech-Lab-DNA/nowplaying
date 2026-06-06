@@ -16,18 +16,19 @@ daemon stops advancing the bar and re-identifies early.
 """
 import array
 import math
-import os
 import sys
 
-# RMS (0..32767 full-scale for S16) below which a sample counts as "silence".
-# Calibrated on the BRIO: a stopped room reads ~150-275. Quiet *passages* of a
-# playing song dip well below the average music level (a soft bridge in "Today"
-# fell under the old 425 floor), so the floor sits just above the stopped-room
-# ceiling — not in the middle of the gap — and leans on a long hold (below) to
-# tell a brief quiet bridge from a real stop. Mic gain varies per box, so it
-# stays env-overridable — run `python3 np_silence.py` (prints live RMS for music
-# vs quiet) and set NP_SILENCE_RMS just above the stopped-room level.
-SILENCE_RMS = float(os.environ.get("NP_SILENCE_RMS", "300"))
+# Default RMS (0..32767 full-scale for S16) below which a sample counts as
+# "silence". Calibrated on the BRIO: a stopped room reads ~150-275. Quiet
+# *passages* of a playing song dip well below the average music level (a soft
+# bridge in "Today" fell under the old 425 floor), so the floor sits just above
+# the stopped-room ceiling — not in the middle of the gap — and leans on a long
+# hold (below) to tell a brief quiet bridge from a real stop. This is the
+# fallback default; the live daemon overrides it from config.toml
+# [detection.silence] (see np_config). Mic gain varies per box — run
+# `python3 np_silence.py` (prints live RMS for music vs quiet) and set config's
+# silence rms just above the stopped-room level.
+SILENCE_RMS = 300.0
 
 SILENCE_SAMPLE_SECONDS = 0.7   # mic window per silence probe (short, cheap)
 SILENCE_CHECK_SECONDS = 3      # how often the wait loop probes for silence
@@ -82,7 +83,7 @@ def needed_samples(sample_seconds=SILENCE_CHECK_SECONDS,
 
 
 if __name__ == "__main__":
-    # On-Pi calibration: print live RMS so NP_SILENCE_RMS can be set between a
+    # On-Pi calibration: print live RMS so config's silence rms can be set between a
     # measured "music playing" level and a "room quiet" level.
     import recognizer
     secs = float(sys.argv[1]) if len(sys.argv) > 1 else SILENCE_SAMPLE_SECONDS

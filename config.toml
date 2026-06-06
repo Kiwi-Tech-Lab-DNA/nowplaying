@@ -1,0 +1,49 @@
+# Now-playing appliance tuning — the SAME file on every device. Edit a value and
+# redeploy (./deploy.sh) to retune; there are no per-box environment variables.
+#
+# Every key is optional: delete one (or the whole file) and the daemon falls back
+# to the built-in default shown in the comment. A typo or malformed TOML also
+# falls back to defaults rather than crashing the loop, so it's safe to hand-edit
+# on a live box.
+
+[identify]
+# First listen for each identification — short so an easy track matches fast and
+# a mid-song change is caught quickly.
+capture_seconds = 10        # default 10
+# Longer "listen harder" window. Dense/heavily-produced tracks (e.g. some metal)
+# don't fingerprint from a 10s room-mic clip but do from a longer one — verified
+# on Devin Townsend (10s missed, 18s matched). Used to re-listen after a miss
+# while audio is playing, and as the idle poll window so a hard track starting
+# from silence still gets caught.
+long_capture_seconds = 18   # default 18
+# Extra longer re-listens after a first miss, only while audio is present (a quiet
+# room has nothing to match). 1 is usually enough; raise to try harder at the cost
+# of a longer "LISTENING…" stretch on tracks that ultimately won't match.
+retries = 1                 # default 1
+
+[detection.change]
+# Cosine distance between two 0.7s mic probes' spectral shapes above which the
+# audio is treated as a *different song* mid-stream (so the panel re-identifies
+# instead of waiting out the old song's remaining duration). Calibrate by setting
+# debug.change = true, watching journalctl while a song plays (distance stays
+# low) then skipping to another track (distance jumps), and setting this just
+# under that jump but above the biggest in-song verse->chorus wobble.
+delta = 0.18          # default 0.18
+# Consecutive over-threshold probes (3s apart) before re-identifying — >=2 so one
+# transient can't trip a swap on its own.
+needed = 2            # default 2
+
+[detection.silence]
+# RMS (0..32767 full-scale) at/below which a mic probe counts as silence. Sits
+# just above a stopped room's level (~150-275 on the BRIO) so a quiet musical
+# passage isn't mistaken for a stop. Calibrate with debug.silence = true.
+rms = 300             # default 300
+# Seconds of sustained quiet before a known-duration song is called "stopped".
+# Long on purpose: a real stop is silent forever, a quiet bridge is brief.
+hold_seconds = 15     # default 15
+
+[debug]
+# Log every probe's measurement to the journal (journalctl -u nowplaying -f) for
+# calibration. Leave false in normal operation — they print ~1 line / 3s / song.
+change = false        # default false
+silence = false       # default false

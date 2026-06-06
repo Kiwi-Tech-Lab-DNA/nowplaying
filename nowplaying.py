@@ -16,6 +16,8 @@ import evdev
 from evdev import ecodes
 from PIL import Image
 
+import np_change
+import np_config
 import np_display
 import np_idle
 import np_progress
@@ -25,12 +27,29 @@ import np_store
 import recognizer
 
 POLL_SECONDS = 25       # fallback re-identify cadence when no duration is known
-CAPTURE_SECONDS = 10    # mic capture window per identification
+# Identify listen windows — see config.toml [identify]. Short first listen for the
+# common easy case; a longer "listen harder" window for re-listens on a miss and
+# for idle re-acquisition, so dense tracks that a 10s clip can't fingerprint still
+# get caught. Defaults resolved at import; edit config.toml + redeploy to retune.
+CAPTURE_SECONDS = int(np_config.get("identify", "capture_seconds", default=10))
+LONG_CAPTURE_SECONDS = int(np_config.get("identify", "long_capture_seconds",
+                                         default=18))
+IDENTIFY_RETRIES = max(0, int(np_config.get("identify", "retries", default=1)))
 IDLE_AFTER = 3          # consecutive identify misses before the no-music screen
 IDLE_POLL_SECONDS = 20  # re-identify cadence while idle, so resumed music is caught
 TICK_SECONDS = 1.0      # progress-bar redraw cadence between identifications
+TRANSITION_BEAT = 0.5   # minimum time the "NEW TRACK…" beat shows before the card
+                        # swaps to the new song, so an A→B change reads as a
+                        # deliberate hand-off instead of an instant framebuffer cut
+                        # (the album-art fetch usually fills most of this anyway)
 MIN_REMAINING = 20      # never re-identify sooner than this (matches the web app)
 POST_SONG_MARGIN = 2    # wait this long past a song's end before re-identifying
+WAIT_CAP = 120          # never park the duration-aware wait longer than this, so a
+                        # mid-song change (or stop) the change/silence probes miss
+                        # is still caught within ~2 min regardless of song length.
+                        # Backstop only — the spectral probe normally catches a
+                        # real skip in ~6s; this just bounds the worst case at the
+                        # cost of ~1 extra identify every 2 min on a long track.
 SETUP_POLL_SECONDS = 1.5  # how often the OFFLINE setup screen re-checks for WiFi
 CONNECTING_GRACE = 3    # keep showing "Connecting…" this many polls through a
                         # brief disconnected blip while comitup swaps AP→client
@@ -61,10 +80,23 @@ PROBE_URL = os.environ.get("NP_PROBE_URL",
 # previewed off the hotspot with a realistic name.
 AP_SSID = os.environ.get("NP_AP_SSID", "Now Playing")
 
-# Log every silence probe's measured RMS (off by default — would be ~1 line/3s
-# per song otherwise). Set NP_SILENCE_DEBUG=1 to calibrate the floor against a
-# real track's quiet passages from journalctl.
-SILENCE_DEBUG = bool(os.environ.get("NP_SILENCE_DEBUG"))
+# Detection tuning — read from config.toml (same file on every device, no env;
+# see np_config). Each falls back to the pure helper's own module default, so a
+# missing/partial config still runs. Edit config.toml + redeploy to retune.
+CHANGE_DELTA = float(np_config.get("detection", "change", "delta",
+                                   default=np_change.CHANGE_DELTA))
+CHANGE_NEEDED = max(1, int(np_config.get("detection", "change", "needed",
+                                         default=np_change.CHANGE_NEEDED)))
+SILENCE_RMS = float(np_config.get("detection", "silence", "rms",
+                                  default=np_silence.SILENCE_RMS))
+SILENCE_HOLD_SECONDS = float(np_config.get("detection", "silence", "hold_seconds",
+                                           default=np_silence.SILENCE_HOLD_SECONDS))
+# Per-probe debug logging (off by default — ~1 line/3s/song). Flip in config's
+# [debug] table to calibrate the thresholds above against real tracks in
+# journalctl: watch RMS for the silence floor, spectral distance for the change
+# delta (low through one song, jumping when you skip to another).
+SILENCE_DEBUG = bool(np_config.get("debug", "silence", default=False))
+CHANGE_DEBUG = bool(np_config.get("debug", "change", default=False))
 
 recheck = threading.Event()
 
@@ -247,7 +279,8 @@ def now_playing_loop():
     misses = 0
     strikes = 0
     down_strikes = 0
-    silence_needed = np_silence.needed_samples()   # consecutive quiet probes = stop
+    silence_needed = np_silence.needed_samples(   # consecutive quiet probes = stop
+        hold_seconds=SILENCE_HOLD_SECONDS)
 
     def still_online():
         """online() with debounce: one full read clears it; only OFFLINE_CONFIRM
@@ -290,7 +323,7 @@ def now_playing_loop():
     net = np_setup.net_glyph(net_kind(), reach)
     while still_online():
         net = np_setup.net_glyph(net_kind(), reach)
-        # ---- identify (blocks ~CAPTURE_SECONDS) ----
+        # ---- identify (blocks for the capture window) ----
         if idle:
             show_idle(status="LISTENING…")     # mosaic + LISTENING pill during capture
         else:
@@ -299,21 +332,47 @@ def now_playing_loop():
                    net=net)
         req_start = time.monotonic()
         try:
-            new = recognizer.identify(CAPTURE_SECONDS)
+            if idle:
+                # re-acquiring from silence: one longer listen, so a dense track
+                # that a short clip can't fingerprint is still caught — same poll
+                # cadence as before, just a longer window (no extra Shazam calls).
+                new = recognizer.identify(LONG_CAPTURE_SECONDS)
+            else:
+                # short listen first (fast, common case); on a miss while audio is
+                # playing, re-listen longer like the phone app does on hard tracks.
+                new = recognizer.identify_listening(
+                    CAPTURE_SECONDS, LONG_CAPTURE_SECONDS, IDENTIFY_RETRIES,
+                    SILENCE_RMS)
         except Exception as e:
             print("identify error:", e)
             new = None
         if new and new.get("title"):
+            # were we showing an actual song card (vs idle/first play)? decides
+            # whether the swap gets the brief "NEW TRACK…" hand-off beat below.
+            was_showing_song = not idle and info is not None
             misses, idle = 0, False           # music is back → leave idle
             changed = (new.get("title"), new.get("artist")) != \
                       ((info or {}).get("title"), (info or {}).get("artist"))
             if changed:
+                # smooth the A→B swap: hold a "NEW TRACK…" beat on the old card
+                # while the new art loads (the fetch fills most of the beat), so
+                # the change reads as a hand-off, not an instant framebuffer cut.
+                beat_start = None
+                if was_showing_song:
+                    render(info, art, status="NEW TRACK…",
+                           position=pos if playing else None,
+                           duration=dur if playing else None, net=net)
+                    beat_start = time.monotonic()
                 art = load_art(new.get("artwork"))
                 info = new
                 np_idle.remember(recent, info, art)   # feed the idle mosaic
                 np_store.save_recent(recent)          # survive a reboot
                 print(f"now playing: {info.get('title')} - {info.get('artist')} "
                       f"(dur={new.get('duration')} off={new.get('offset')})")
+                if beat_start is not None:             # keep the beat visible even
+                    dwell = TRANSITION_BEAT - (time.monotonic() - beat_start)
+                    if dwell > 0:                      # if the art loaded instantly
+                        time.sleep(dwell)
             # (re-)sync the live progress estimate from this match
             dur = float(new.get("duration") or 0)
             off = new.get("offset")
@@ -334,7 +393,8 @@ def now_playing_loop():
         if idle:
             wait_total = IDLE_POLL_SECONDS
         elif playing and dur:
-            wait_total = max(dur - pos, MIN_REMAINING) + POST_SONG_MARGIN
+            wait_total = min(max(dur - pos, MIN_REMAINING) + POST_SONG_MARGIN,
+                             WAIT_CAP)
         else:
             wait_total = POLL_SECONDS
 
@@ -345,6 +405,8 @@ def now_playing_loop():
         next_probe = last + PROBE_SECONDS
         next_silence = last + np_silence.SILENCE_CHECK_SECONDS
         silent_runs = 0
+        change_ref = None       # this song's spectral fingerprint (first probe)
+        change_runs = 0         # consecutive probes that look like a different song
         while True:
             now = time.monotonic()
             if playing and dur:
@@ -377,13 +439,13 @@ def now_playing_loop():
                     level = np_silence.rms_s16le(pcm)   # phantom-silence a live song
                     if SILENCE_DEBUG:
                         print(f"silence probe rms={level:.0f} "
-                              f"(floor={np_silence.SILENCE_RMS:.0f}, "
+                              f"(floor={SILENCE_RMS:.0f}, "
                               f"run {silent_runs}/{silence_needed})")
-                    if np_silence.is_silence(level):
+                    if np_silence.is_silence(level, floor=SILENCE_RMS):
                         silent_runs += 1
                         if silent_runs >= silence_needed:
                             print(f"silence (rms={level:.0f}) held "
-                                  f"~{np_silence.SILENCE_HOLD_SECONDS}s → re-identifying"
+                                  f"~{SILENCE_HOLD_SECONDS:.0f}s → re-identifying"
                                   f" '{(info or {}).get('title')}'")
                             playing = False   # stop ticking a stopped song's bar
                             misses = IDLE_AFTER - 1   # sustained silence already
@@ -391,6 +453,34 @@ def now_playing_loop():
                                               # miss flips to idle (speech still 3)
                     else:
                         silent_runs = 0
+                    # a different *song* mid-stream (no silent gap)? a jump in the
+                    # audio's spectral shape vs this song's first probe breaks the
+                    # long duration wait early, so an A→B crossfade swaps the card
+                    # in ~seconds instead of after A's full remaining length. Same
+                    # pcm as the silence probe — one mic read, two analyses. We
+                    # only re-identify; identify itself decides if it's truly a new
+                    # track (card swaps) or the same one (a harmless no-op that
+                    # also re-syncs the bar), so a false fire costs one shazamio
+                    # call and nothing visible.
+                    feat = np_change.features(pcm)
+                    if feat is not None:
+                        if change_ref is None:
+                            change_ref = feat
+                        else:
+                            dist = np_change.distance(change_ref, feat)
+                            if CHANGE_DEBUG:
+                                print(f"change probe dist={dist:.3f} "
+                                      f"(delta={CHANGE_DELTA:.3f}, "
+                                      f"run {change_runs}/{CHANGE_NEEDED})")
+                            if np_change.is_change(dist, threshold=CHANGE_DELTA):
+                                change_runs += 1
+                                if change_runs >= CHANGE_NEEDED:
+                                    print(f"audio shape changed (dist={dist:.2f})"
+                                          f" → re-identifying "
+                                          f"'{(info or {}).get('title')}'")
+                                    break
+                            else:
+                                change_runs = 0
             left = deadline - time.monotonic()
             if left <= 0:
                 break
