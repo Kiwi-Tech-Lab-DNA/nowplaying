@@ -18,11 +18,39 @@ PANEL_W, PANEL_H = 800, 480
 ROTATE = int(os.environ.get("NP_ROTATE", "90"))
 CANVAS_W, CANVAS_H = PANEL_H, PANEL_W            # portrait design canvas 480x800
 FONT_DIR = os.environ.get("NP_FONT_DIR", "/usr/share/fonts/truetype/dejavu")
+# Status glyphs (wifi/eth) live alongside the code; deploy.sh/provision.sh ship
+# the assets/ dir next to the .py files. NP_ICON_DIR overrides for off-Pi previews.
+ICON_DIR = os.environ.get("NP_ICON_DIR",
+                          os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets"))
+NET_ICON_H = 28                                  # uplink glyph display height, CANVAS px
+NET_ICON_FILL = (150, 150, 150)                  # tint (slightly brighter than the label)
 PROGRESS_Y = 676                                 # progress row top, CANVAS coords
 BUTTON = (80, 712, 400, 772)                     # re-check button, CANVAS coords
 
 def font(name, size):
     return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
+
+_icon_cache = {}
+
+def net_icon_img(net):
+    """The uplink status glyph for `net` ('wifi'|'eth'), tinted to NET_ICON_FILL
+    and scaled to NET_ICON_H, cached. The committed PNGs are black-on-transparent
+    (see assets/render-icons.sh); we keep only their alpha and recolour it, so the
+    source colour is irrelevant. Returns None on a missing/bad asset — a status
+    glyph must never crash the render loop. None caches too (no repeated disk hits)."""
+    if net in _icon_cache:
+        return _icon_cache[net]
+    img = None
+    try:
+        src = Image.open(os.path.join(ICON_DIR, f"{net}.png")).convert("RGBA")
+        w = max(1, round(src.width * NET_ICON_H / src.height))
+        src = src.resize((w, NET_ICON_H), Image.LANCZOS)
+        img = Image.new("RGBA", src.size, NET_ICON_FILL + (0,))
+        img.putalpha(src.split()[-1])
+    except Exception as e:
+        print("net icon load failed:", e)
+    _icon_cache[net] = img
+    return img
 
 def placeholder_art(text, size):
     h = hashlib.md5(text.encode()).digest()
@@ -76,11 +104,18 @@ def draw_progress(d, position, duration):
                                 radius=3, fill=(150,170,205))
 
 def compose(title, artist, album=None, year=None, art=None, status=None,
-            position=None, duration=None):
+            position=None, duration=None, net=None):
     img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
     d = ImageDraw.Draw(img)
     m = 40
-    d.text((m, 28), "NOW PLAYING", font=font("DejaVuSans-Bold.ttf", 20), fill=(110,110,110))
+    lf = font("DejaVuSans-Bold.ttf", 20)
+    d.text((m, 28), "NOW PLAYING", font=lf, fill=(110,110,110))
+    # uplink status glyph, top-right, vertically centred on the label row
+    icon = net_icon_img(net) if net else None
+    if icon is not None:
+        lbb = d.textbbox((m, 28), "NOW PLAYING", font=lf)
+        cy = (lbb[1] + lbb[3]) // 2
+        img.paste(icon, (CANVAS_W - m - icon.width, cy - icon.height//2), icon)
     art_size = CANVAS_W - 2*m
     art = placeholder_art(f"{artist} {title}", art_size) if art is None \
           else art.convert("RGB").resize((art_size, art_size))
@@ -199,8 +234,8 @@ def to_fb(img):
         f.write(rgb565.tobytes())
 
 def show(title, artist, album=None, year=None, art=None, status=None,
-         position=None, duration=None):
-    to_fb(compose(title, artist, album, year, art, status, position, duration))
+         position=None, duration=None, net=None):
+    to_fb(compose(title, artist, album, year, art, status, position, duration, net))
 
 def show_setup(ap_ssid, status=None):
     to_fb(compose_setup(ap_ssid, status))
@@ -236,8 +271,13 @@ if __name__ == "__main__":
                             status="WAITING FOR WIFI")
         what = "setup card"
     else:
+        # NP_NET=wifi|eth|off previews the top-right uplink glyph (default wifi);
+        # there's no radio off-Pi, so this is the only way to eyeball each variant.
+        net = (os.environ.get("NP_NET", "wifi") or "").strip().lower() or None
+        if net in ("off", "none"):
+            net = None
         img = compose(title, artist, album="Random Access Memories", year="2013",
-                      position=83, duration=225)
+                      position=83, duration=225, net=net)
         what = f"{title!r} - {artist!r}"
     if out:
         img.save(out)

@@ -10,8 +10,10 @@ PI="${1:-np}"
 DEST="now-playing"
 cd "$(dirname "$0")"
 
-echo "-> copying *.py to ${PI}:~/${DEST}/"
+echo "-> copying *.py + assets to ${PI}:~/${DEST}/"
 scp -q np_progress.py np_setup.py np_display.py np_show.py np_splash.py recognizer.py nowplaying.py "${PI}:~/${DEST}/"
+ssh "${PI}" "mkdir -p ~/${DEST}/assets"
+scp -q assets/wifi.png assets/eth.png "${PI}:~/${DEST}/assets/"
 
 echo "-> restarting nowplaying.service (sudo on the Pi)"
 ssh -t "${PI}" "sudo systemctl restart nowplaying && sleep 2 && systemctl --no-pager --lines=0 status nowplaying"

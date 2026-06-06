@@ -107,6 +107,18 @@ def get_wifi_ssid():
     return None
 
 
+def net_kind():
+    """Which uplink glyph the now-playing card should show: 'wifi', 'eth', or
+    None. One non-root nmcli read of the active connections → has_ethernet / any
+    active wifi → np_setup.net_icon (ethernet wins when both). Cheap enough to
+    refresh on the existing NET_CHECK cadence; '' on nmcli error → None glyph."""
+    active = _nmcli(["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
+    wifi = np_setup.ap_conn_from_nmcli(active)
+    mode = _nmcli(["-g", "802-11-wireless.mode", "connection", "show", wifi]).strip() if wifi else None
+    has_wifi = np_setup.is_client_wifi(mode)   # the comitup AP (mode 'ap') is not an uplink
+    return np_setup.net_icon(np_setup.has_ethernet(active), has_wifi)
+
+
 def get_ap_ssid():
     """The setup QR's SSID: the active hotspot ssid, or the NP_AP_SSID/'Now
     Playing' fallback when the hotspot isn't up yet."""
@@ -143,14 +155,15 @@ def load_art(url):
         return None
 
 
-def render(info, art, status=None, position=None, duration=None):
+def render(info, art, status=None, position=None, duration=None, net=None):
     if info:
         np_display.show(info.get("title") or "Unknown", info.get("artist") or "",
                         album=info.get("album"), year=info.get("year"),
-                        art=art, status=status, position=position, duration=duration)
+                        art=art, status=status, position=position, duration=duration,
+                        net=net)
     else:
         np_display.show("Listening…", "tap RE-CHECK to identify",
-                        art=None, status=status)
+                        art=None, status=status, net=net)
 
 
 def setup_loop():
@@ -196,10 +209,13 @@ def now_playing_loop():
         strikes += 1
         return strikes < OFFLINE_CONFIRM
 
+    net = net_kind()
     while still_online():
+        net = net_kind()
         # ---- identify (blocks ~CAPTURE_SECONDS) ----
         render(info, art, status="LISTENING…",
-               position=pos if playing else None, duration=dur if playing else None)
+               position=pos if playing else None, duration=dur if playing else None,
+               net=net)
         req_start = time.monotonic()
         try:
             new = recognizer.identify(CAPTURE_SECONDS)
@@ -241,9 +257,11 @@ def now_playing_loop():
                 pos = np_progress.live_position(pos, dur, now - last)
             last = now
             render(info, art, status=None,
-                   position=pos if playing else None, duration=dur if playing else None)
+                   position=pos if playing else None, duration=dur if playing else None,
+                   net=net)
             if now >= next_net:               # WiFi dropped mid-song? → setup screen
                 next_net = now + NET_CHECK_SECONDS
+                net = net_kind()              # keep the uplink glyph fresh too
                 if not still_online():
                     return
             left = deadline - time.monotonic()

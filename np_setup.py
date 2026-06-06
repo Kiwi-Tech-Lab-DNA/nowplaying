@@ -44,6 +44,16 @@ def nmcli_is_online(connectivity):
     return (connectivity or "").strip().lower() == "full"
 
 
+def is_client_wifi(wifi_mode):
+    """True when an active wifi connection is a real joined network (a client
+    uplink) rather than the comitup onboarding hotspot. `wifi_mode` is the active
+    802-11-wireless connection's mode ('infrastructure' joined, 'ap' hotspot), or
+    None when no wifi is up. An unknown/blank mode is treated as a client (not the
+    AP). Pure/testable — the single source of truth for the mode!='ap' test used
+    by both is_online and the uplink-glyph picker."""
+    return wifi_mode is not None and (wifi_mode or "").strip().lower() != "ap"
+
+
 def is_online(connectivity, has_eth, wifi_mode):
     """Decide 'run the now-playing loop' from NM connectivity + uplink shape.
 
@@ -67,7 +77,7 @@ def is_online(connectivity, has_eth, wifi_mode):
     if c == "limited":
         if has_eth:
             return True
-        return wifi_mode is not None and wifi_mode.strip().lower() != "ap"
+        return is_client_wifi(wifi_mode)
     return False
 
 
@@ -125,6 +135,21 @@ def ap_conn_from_nmcli(text):
 PHASE_SETUP = "setup"
 PHASE_CONNECTING = "connecting"
 PHASE_ONLINE = "online"
+
+
+def net_icon(has_eth, has_wifi):
+    """Which uplink glyph the now-playing card shows: 'eth', 'wifi', or None.
+
+    The card only renders while online, so this is really 'which kind of uplink
+    is carrying us'. Ethernet wins when both are up (a wired box is wired even if
+    the radio is also associated). None means no active uplink → draw nothing.
+    Pure (booleans in, string out) so it's unit-testable without NetworkManager.
+    """
+    if has_eth:
+        return "eth"
+    if has_wifi:
+        return "wifi"
+    return None
 
 
 def parse_general(text):

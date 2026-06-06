@@ -32,10 +32,11 @@ echo "==> [1/6] apt deps (system site packages for the venv + capture tools)"
     alsa-utils'
 
 echo "==> [2/6] code -> ~/now-playing/"
-"${SSH[@]}" "$HOST" 'mkdir -p ~/now-playing'
+"${SSH[@]}" "$HOST" 'mkdir -p ~/now-playing/assets'
 "${SCP[@]}" np_progress.py np_setup.py np_display.py np_show.py np_splash.py \
             recognizer.py nowplaying.py requirements.txt \
             systemd/nowplaying-prep.sh systemd/clean-nm-keyfiles.sh "$HOST:~/now-playing/"
+"${SCP[@]}" assets/wifi.png assets/eth.png "$HOST:~/now-playing/assets/"
 "${SSH[@]}" "$HOST" 'chmod +x ~/now-playing/nowplaying-prep.sh ~/now-playing/clean-nm-keyfiles.sh'
 
 echo "==> [3/6] python venv (reuses apt numpy/PIL/evdev) + pip deps"

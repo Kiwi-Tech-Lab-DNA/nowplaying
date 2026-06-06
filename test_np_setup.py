@@ -124,6 +124,24 @@ def test_has_ethernet():
     assert s.has_ethernet(None) is False
 
 
+def test_is_client_wifi():
+    # a real joined network is a client uplink; the comitup hotspot (mode 'ap')
+    # and "no wifi at all" (None) are not.
+    assert s.is_client_wifi("infrastructure") is True
+    assert s.is_client_wifi("") is True          # unknown/blank mode != ap → treat as client
+    assert s.is_client_wifi("ap") is False
+    assert s.is_client_wifi(" AP ") is False
+    assert s.is_client_wifi(None) is False
+
+
+def test_net_icon_picks_uplink():
+    # which status glyph the now-playing card shows for the active uplink.
+    assert s.net_icon(has_eth=False, has_wifi=True) == "wifi"
+    assert s.net_icon(has_eth=True, has_wifi=False) == "eth"
+    assert s.net_icon(has_eth=True, has_wifi=True) == "eth"   # wired wins when both
+    assert s.net_icon(has_eth=False, has_wifi=False) is None  # nothing to show
+
+
 def test_force_setup_truthy_values():
     for v in ("1", "true", "TRUE", "yes", "on", " on "):
         assert s.force_setup({"NP_FORCE_SETUP": v}) is True
