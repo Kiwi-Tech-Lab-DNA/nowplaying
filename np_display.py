@@ -93,6 +93,29 @@ def wrap(draw, text, fnt, max_w):
 def _center(d, y, text, fnt, fill):
     d.text(((CANVAS_W - d.textlength(text, font=fnt))/2, y), text, font=fnt, fill=fill)
 
+def _header(img, d, label, net=None, m=40):
+    """The top-left section label + the optional top-right uplink glyph, shared
+    by the now-playing and idle cards so both wear the same chrome."""
+    lf = font("DejaVuSans-Bold.ttf", 20)
+    d.text((m, 28), label, font=lf, fill=(110,110,110))
+    icon = net_icon_img(net) if net else None
+    if icon is not None:
+        lbb = d.textbbox((m, 28), label, font=lf)
+        cy = (lbb[1] + lbb[3]) // 2
+        img.paste(icon, (CANVAS_W - m - icon.width, cy - icon.height//2), icon)
+
+def _button(d, status=None):
+    """The RE-CHECK button, or a status pill in its footprint while busy. Shared
+    by the now-playing and idle cards — RE-CHECK stays live in both."""
+    x0,y0,x1,y1 = BUTTON
+    busy = status is not None
+    d.rounded_rectangle(BUTTON, radius=14, fill=(28,28,30),
+                        outline=(70,70,78) if busy else (95,95,102), width=2)
+    label = status if busy else "RE-CHECK"
+    lf = font("DejaVuSans-Bold.ttf", 24)
+    d.text(((x0+x1)/2 - d.textlength(label, font=lf)/2, (y0+y1)/2 - 16),
+           label, font=lf, fill=(150,170,205) if busy else (215,215,215))
+
 def draw_progress(d, position, duration):
     """A thin track-progress bar with elapsed / total times, on one row:
         m:ss [=========------] m:ss
@@ -123,14 +146,7 @@ def compose(title, artist, album=None, year=None, art=None, status=None,
     img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
     d = ImageDraw.Draw(img)
     m = 40
-    lf = font("DejaVuSans-Bold.ttf", 20)
-    d.text((m, 28), "NOW PLAYING", font=lf, fill=(110,110,110))
-    # uplink status glyph, top-right, vertically centred on the label row
-    icon = net_icon_img(net) if net else None
-    if icon is not None:
-        lbb = d.textbbox((m, 28), "NOW PLAYING", font=lf)
-        cy = (lbb[1] + lbb[3]) // 2
-        img.paste(icon, (CANVAS_W - m - icon.width, cy - icon.height//2), icon)
+    _header(img, d, "NOW PLAYING", net)
     art_size = CANVAS_W - 2*m
     art = placeholder_art(f"{artist} {title}", art_size) if art is None \
           else art.convert("RGB").resize((art_size, art_size))
@@ -152,14 +168,7 @@ def compose(title, artist, album=None, year=None, art=None, status=None,
     # track progress (only when a duration was resolved)
     draw_progress(d, position, duration)
     # re-check button (or a status while busy)
-    x0,y0,x1,y1 = BUTTON
-    busy = status is not None
-    d.rounded_rectangle(BUTTON, radius=14, fill=(28,28,30),
-                        outline=(70,70,78) if busy else (95,95,102), width=2)
-    label = status if busy else "RE-CHECK"
-    lf = font("DejaVuSans-Bold.ttf", 24)
-    d.text(((x0+x1)/2 - d.textlength(label, font=lf)/2, (y0+y1)/2 - 16),
-           label, font=lf, fill=(150,170,205) if busy else (215,215,215))
+    _button(d, status)
     return img
 
 def _qr_image(data, box_px):
@@ -238,6 +247,54 @@ def compose_connected(ssid=None):
     _center(d, cy+r+92, sub, font("DejaVuSans.ttf", 24), (170,170,170))
     return img
 
+MOSAIC_TOP = 92          # mosaic grid top, CANVAS coords (just below the header)
+PULSE_Y = 588            # centre of the breathing dot, CANVAS coords
+
+def _mosaic(img, arts, top=MOSAIC_TOP, cols=3, m=40, gap=12):
+    """Tile up to cols*cols covers into a square grid from `top`, newest first.
+    Cells are sized to fill the canvas width; a short list just leaves the tail
+    of the grid empty. Returns the y just below the last drawn row."""
+    cell = (CANVAS_W - 2*m - (cols-1)*gap) // cols
+    shown = arts[:cols*cols]
+    for n, art in enumerate(shown):
+        r, c = divmod(n, cols)
+        x = m + c*(cell+gap)
+        y = top + r*(cell+gap)
+        img.paste(art.convert("RGB").resize((cell, cell)), (x, y))
+    rows = (len(shown) + cols - 1) // cols
+    return top + rows*(cell+gap)
+
+def _pulse(d, level):
+    """A soft dot that grows and brightens with `level` (0..1) plus a caption, so
+    the idle screen visibly breathes and never reads as frozen — the same cue
+    whether the room is silent or a talking-head video is playing non-music."""
+    lv = max(0.0, min(1.0, level))
+    r = 6 + 12*lv
+    cx = CANVAS_W // 2
+    v = int(70 + 150*lv)
+    d.ellipse((cx-r, PULSE_Y-r, cx+r, PULSE_Y+r), fill=(v, v, min(255, int(v*1.15))))
+    _center(d, PULSE_Y + 26, "Listening for music…", font("DejaVuSans.ttf", 22), (150,150,150))
+
+def compose_idle(arts, level=0.0, net=None, status=None):
+    """The no-music card: the RECENTLY PLAYED mosaic of recent covers, a
+    breathing 'listening' pulse, and the live RE-CHECK button. Wears the same
+    header + uplink glyph as the now-playing card. `arts` is newest-first PIL
+    covers (None entries are dropped); when empty a placeholder explains the
+    blank panel until the first song is heard. `level` (0..1) drives the pulse."""
+    img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
+    d = ImageDraw.Draw(img)
+    _header(img, d, "RECENTLY PLAYED", net)
+    arts = [a for a in (arts or []) if a is not None]
+    if arts:
+        _mosaic(img, arts)
+    else:
+        _center(d, 300, "No music yet", font("DejaVuSans-Bold.ttf", 30), (180,180,180))
+        _center(d, 348, "covers you hear will collect here",
+                font("DejaVuSans.ttf", 20), (110,110,110))
+    _pulse(d, level)
+    _button(d, status)
+    return img
+
 def to_fb(img):
     if ROTATE == 90:   img = img.rotate(-90, expand=True)   # clockwise
     elif ROTATE == 270: img = img.rotate(90, expand=True)   # counter-clockwise
@@ -261,6 +318,9 @@ def show_connecting(ssid=None):
 def show_connected(ssid=None):
     to_fb(compose_connected(ssid))
 
+def show_idle(arts, level=0.0, net=None, status=None):
+    to_fb(compose_idle(arts, level, net, status))
+
 def panel_to_canvas(fx, fy):
     """Map a touch point in panel pixels (800x480) to portrait canvas (480x800)."""
     if ROTATE == 90:
@@ -279,19 +339,35 @@ if __name__ == "__main__":
     artist = sys.argv[2] if len(sys.argv) > 2 else "Daft Punk"
     # NP_PNG=path renders the portrait canvas to a file instead of /dev/fb0
     # (handy for eyeballing layout off the Pi). NP_FORCE_SETUP previews the
-    # OFFLINE setup/QR card instead of the now-playing card.
+    # OFFLINE setup/QR card; NP_IDLE previews the no-music mosaic.
     out = os.environ.get("NP_PNG")
+    # NP_NET=wifi|eth|wifi-off|eth-off|off previews the top-right uplink glyph
+    # (default wifi; '-off' = confirmed-outage variant, 'off'/'none' = no glyph).
+    # No radio off-Pi, so this is the only way to eyeball each variant.
+    net = (os.environ.get("NP_NET", "wifi") or "").strip().lower() or None
+    if net in ("off", "none"):
+        net = None
     if np_setup.force_setup(os.environ):
         img = compose_setup(os.environ.get("NP_AP_SSID", "Now Playing 042"),
                             status="WAITING FOR WIFI")
         what = "setup card"
+    elif os.environ.get("NP_IDLE"):
+        # NP_IDLE=<n> previews the idle mosaic with n dummy covers (NP_IDLE=0 →
+        # the empty-panel placeholder). The pulse is frozen mid-breath here since
+        # a PNG can't animate; on the panel idle_level() drives it live.
+        try:
+            count = int(os.environ.get("NP_IDLE"))
+        except ValueError:
+            count = 5
+        titles = ["Get Lucky / Daft Punk", "Black Star / Radiohead",
+                  "Teardrop / Massive Attack", "Redbone / Childish Gambino",
+                  "Svefn-g-englar / Sigur Rós", "Glory Box / Portishead",
+                  "Roygbiv / Boards of Canada", "Avril 14th / Aphex Twin",
+                  "Strobe / deadmau5"]
+        arts = [placeholder_art(t, 300) for t in titles[:count]]
+        img = compose_idle(arts, level=0.85, net=net)
+        what = f"idle mosaic ({len(arts)} covers)"
     else:
-        # NP_NET=wifi|eth|wifi-off|eth-off|off previews the top-right uplink glyph
-        # (default wifi; '-off' = confirmed-outage variant, 'off'/'none' = no
-        # glyph). No radio off-Pi, so this is the only way to eyeball each variant.
-        net = (os.environ.get("NP_NET", "wifi") or "").strip().lower() or None
-        if net in ("off", "none"):
-            net = None
         img = compose(title, artist, album="Random Access Memories", year="2013",
                       position=83, duration=225, net=net)
         what = f"{title!r} - {artist!r}"
