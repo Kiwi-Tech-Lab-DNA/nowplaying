@@ -24,6 +24,8 @@ ICON_DIR = os.environ.get("NP_ICON_DIR",
                           os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets"))
 NET_ICON_H = 28                                  # uplink glyph display height, CANVAS px
 NET_ICON_FILL = (150, 150, 150)                  # tint (slightly brighter than the label)
+NET_ICON_DOWN_FILL = (90, 90, 90)                # dimmer tint for a confirmed outage
+                                                 # ('-off' glyph): slash shape + dim
 PROGRESS_Y = 676                                 # progress row top, CANVAS coords
 BUTTON = (80, 712, 400, 772)                     # re-check button, CANVAS coords
 
@@ -33,22 +35,35 @@ def font(name, size):
 _icon_cache = {}
 
 def net_icon_img(net):
-    """The uplink status glyph for `net` ('wifi'|'eth'), tinted to NET_ICON_FILL
-    and scaled to NET_ICON_H, cached. The committed PNGs are black-on-transparent
-    (see assets/render-icons.sh); we keep only their alpha and recolour it, so the
-    source colour is irrelevant. Returns None on a missing/bad asset — a status
-    glyph must never crash the render loop. None caches too (no repeated disk hits)."""
+    """The uplink status glyph for `net`, tinted and scaled to NET_ICON_H, cached.
+
+    `net` is 'wifi'|'eth' for a healthy uplink, or 'wifi-off'|'eth-off' for a
+    confirmed internet outage (drawn dimmer — NET_ICON_DOWN_FILL — and with the
+    slashed asset where one exists). An '-off' key prefers its slashed PNG
+    (wifi-off.png) but falls back to the plain icon dimmed, so ethernet — which
+    ships no slashed variant — still degrades visibly.
+
+    The committed PNGs are black-on-transparent (see assets/render-icons.sh); we
+    keep only their alpha and recolour it, so the source colour is irrelevant.
+    Returns None on a missing/bad asset — a status glyph must never crash the
+    render loop. None caches too (no repeated disk hits)."""
     if net in _icon_cache:
         return _icon_cache[net]
+    down = net.endswith("-off")
+    fill = NET_ICON_DOWN_FILL if down else NET_ICON_FILL
+    # the slashed '-off' asset first, then the plain icon dimmed as a fallback
+    names = [net] + ([net[:-len("-off")]] if down else [])
     img = None
-    try:
-        src = Image.open(os.path.join(ICON_DIR, f"{net}.png")).convert("RGBA")
-        w = max(1, round(src.width * NET_ICON_H / src.height))
-        src = src.resize((w, NET_ICON_H), Image.LANCZOS)
-        img = Image.new("RGBA", src.size, NET_ICON_FILL + (0,))
-        img.putalpha(src.split()[-1])
-    except Exception as e:
-        print("net icon load failed:", e)
+    for name in names:
+        try:
+            src = Image.open(os.path.join(ICON_DIR, f"{name}.png")).convert("RGBA")
+            w = max(1, round(src.width * NET_ICON_H / src.height))
+            src = src.resize((w, NET_ICON_H), Image.LANCZOS)
+            img = Image.new("RGBA", src.size, fill + (0,))
+            img.putalpha(src.split()[-1])
+            break
+        except Exception as e:
+            print("net icon load failed:", e)
     _icon_cache[net] = img
     return img
 
@@ -271,8 +286,9 @@ if __name__ == "__main__":
                             status="WAITING FOR WIFI")
         what = "setup card"
     else:
-        # NP_NET=wifi|eth|off previews the top-right uplink glyph (default wifi);
-        # there's no radio off-Pi, so this is the only way to eyeball each variant.
+        # NP_NET=wifi|eth|wifi-off|eth-off|off previews the top-right uplink glyph
+        # (default wifi; '-off' = confirmed-outage variant, 'off'/'none' = no
+        # glyph). No radio off-Pi, so this is the only way to eyeball each variant.
         net = (os.environ.get("NP_NET", "wifi") or "").strip().lower() or None
         if net in ("off", "none"):
             net = None

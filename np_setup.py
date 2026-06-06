@@ -152,6 +152,30 @@ def net_icon(has_eth, has_wifi):
     return None
 
 
+def should_probe(connectivity):
+    """True only when NM connectivity is 'limited' — the lone ambiguous state.
+
+    'full' (online) and 'none'/'portal'/'unknown' (offline) are already decisive,
+    so the active HTTP-204 reachability probe is wasted on them; it runs only to
+    disambiguate 'limited' (a working wifi NM mis-reported vs. a real ISP outage).
+    Pure, so the probe-scoping rule is unit-testable without nmcli."""
+    return (connectivity or "").strip().lower() == "limited"
+
+
+def net_glyph(kind, reachable):
+    """Decorate an uplink glyph key with the confirmed-outage variant.
+
+    `kind` is net_icon's output ('eth'|'wifi'|None). When the internet is
+    confirmed unreachable (reachable=False) and an uplink exists, return the
+    '-off' variant ('wifi-off'/'eth-off') the card renders dimmed/slashed.
+    A reachable link, or no link at all (None), is unchanged. Pure (the probe
+    I/O and its debounce live in nowplaying) so the down-state mapping is
+    unit-testable."""
+    if kind is None or reachable:
+        return kind
+    return kind + "-off"
+
+
 def parse_general(text):
     """Parse one line of `nmcli -t -f STATE,CONNECTIVITY g` into
     (state, connectivity), e.g. 'connected:full' -> ('connected', 'full').

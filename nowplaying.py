@@ -35,6 +35,21 @@ NET_CHECK_SECONDS = 3   # while a song plays, re-check connectivity this often s
                         # whole song (the inner wait deadline can be minutes long)
 OFFLINE_CONFIRM = 2     # require this many consecutive offline reads before
                         # flipping to setup, so a momentary blip doesn't flicker
+PROBE_SECONDS = 20      # while a song plays, re-probe *real* internet reachability
+                        # (the HTTP-204 check below) at most this often — much
+                        # slower than the uplink-glyph refresh so a down probe's
+                        # timeout can't stutter the animation every frame; it only
+                        # drives the cosmetic glyph, so it has no urgency.
+DOWN_CONFIRM = 2        # consecutive probe failures before the glyph shows "down"
+                        # (mirrors OFFLINE_CONFIRM — one blip shouldn't flip it)
+PROBE_TIMEOUT = 2       # a down probe blocks the loop at most this long, once per
+                        # PROBE_SECONDS
+# A generic HTTP-204 reachability endpoint (returns 204 No Content when the box
+# can really reach the internet). Used ONLY to disambiguate NM's ambiguous
+# 'limited' for the uplink glyph — never feeds online(), so a transient ISP blip
+# degrades the glyph but never bounces a configured box to the setup QR.
+PROBE_URL = os.environ.get("NP_PROBE_URL",
+                           "https://connectivitycheck.gstatic.com/generate_204")
 
 # Fallback AP name for the setup screen when the live hotspot SSID can't be read
 # from NetworkManager (see get_ap_ssid). NP_AP_SSID also lets the setup card be
@@ -119,6 +134,23 @@ def net_kind():
     return np_setup.net_icon(np_setup.has_ethernet(active), has_wifi)
 
 
+def probe_204(url=PROBE_URL, timeout=PROBE_TIMEOUT):
+    """True if the generic HTTP-204 endpoint confirms real internet reachability.
+
+    A successful 204 means the box can actually reach the internet; any failure
+    (timeout, DNS, connection refused, a non-204 captive-portal redirect) is a
+    clean False so the caller can debounce. Never raises — like the glyph loader,
+    it must never throw into the render loop. This drives the uplink glyph's
+    'down' state only; it is deliberately NOT consulted by online()."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "now-playing/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status == 204
+    except Exception as e:
+        print("reachability probe failed:", e)
+        return False
+
+
 def get_ap_ssid():
     """The setup QR's SSID: the active hotspot ssid, or the NP_AP_SSID/'Now
     Playing' fallback when the hotspot isn't up yet."""
@@ -198,6 +230,7 @@ def now_playing_loop():
     pos = dur = 0.0
     playing = False
     strikes = 0
+    down_strikes = 0
 
     def still_online():
         """online() with debounce: one full read clears it; only OFFLINE_CONFIRM
@@ -209,9 +242,28 @@ def now_playing_loop():
         strikes += 1
         return strikes < OFFLINE_CONFIRM
 
-    net = net_kind()
+    def reachable():
+        """Debounced internet reachability for the uplink glyph ONLY — never
+        online(), so a transient outage degrades the glyph but can't bounce a
+        configured box to the setup QR. Probe ONLY on NM 'limited' (full /
+        none / portal are already decisive); DOWN_CONFIRM consecutive failures
+        confirm a 'down' glyph and any success (or a non-limited read) clears it.
+        Synchronous, but called on the slow PROBE_SECONDS cadence with a short
+        timeout, so an outage adds a brief stutter only every PROBE_SECONDS."""
+        nonlocal down_strikes
+        if not np_setup.should_probe(_general()[1]):
+            down_strikes = 0
+            return True
+        if probe_204():
+            down_strikes = 0
+        else:
+            down_strikes += 1
+        return down_strikes < DOWN_CONFIRM
+
+    reach = reachable()
+    net = np_setup.net_glyph(net_kind(), reach)
     while still_online():
-        net = net_kind()
+        net = np_setup.net_glyph(net_kind(), reach)
         # ---- identify (blocks ~CAPTURE_SECONDS) ----
         render(info, art, status="LISTENING…",
                position=pos if playing else None, duration=dur if playing else None,
@@ -251,6 +303,7 @@ def now_playing_loop():
         deadline = time.monotonic() + wait_total
         last = time.monotonic()
         next_net = last + NET_CHECK_SECONDS
+        next_probe = last + PROBE_SECONDS
         while True:
             now = time.monotonic()
             if playing and dur:
@@ -259,9 +312,13 @@ def now_playing_loop():
             render(info, art, status=None,
                    position=pos if playing else None, duration=dur if playing else None,
                    net=net)
+            if now >= next_probe:             # confirmed ISP outage? → 'down' glyph
+                next_probe = now + PROBE_SECONDS
+                reach = reachable()
+                net = np_setup.net_glyph(net_kind(), reach)
             if now >= next_net:               # WiFi dropped mid-song? → setup screen
                 next_net = now + NET_CHECK_SECONDS
-                net = net_kind()              # keep the uplink glyph fresh too
+                net = np_setup.net_glyph(net_kind(), reach)  # keep the glyph fresh
                 if not still_online():
                     return
             left = deadline - time.monotonic()

@@ -142,6 +142,29 @@ def test_net_icon_picks_uplink():
     assert s.net_icon(has_eth=False, has_wifi=False) is None  # nothing to show
 
 
+def test_should_probe_only_on_limited():
+    # the HTTP-204 reachability probe runs only to disambiguate 'limited';
+    # every other connectivity word is already decisive.
+    assert s.should_probe("limited") is True
+    assert s.should_probe(" LIMITED\n") is True
+    for c in ("full", "none", "portal", "unknown", "", None):
+        assert s.should_probe(c) is False
+
+
+def test_net_glyph_marks_confirmed_outage():
+    # reachable link → plain glyph; confirmed-down → the '-off' variant.
+    assert s.net_glyph("wifi", reachable=True) == "wifi"
+    assert s.net_glyph("eth", reachable=True) == "eth"
+    assert s.net_glyph("wifi", reachable=False) == "wifi-off"
+    assert s.net_glyph("eth", reachable=False) == "eth-off"
+
+
+def test_net_glyph_none_uplink_is_never_decorated():
+    # no uplink → no glyph, reachable or not (nothing to mark down).
+    assert s.net_glyph(None, reachable=True) is None
+    assert s.net_glyph(None, reachable=False) is None
+
+
 def test_force_setup_truthy_values():
     for v in ("1", "true", "TRUE", "yes", "on", " on "):
         assert s.force_setup({"NP_FORCE_SETUP": v}) is True

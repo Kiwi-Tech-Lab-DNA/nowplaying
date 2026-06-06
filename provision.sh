@@ -36,7 +36,7 @@ echo "==> [2/6] code -> ~/now-playing/"
 "${SCP[@]}" np_progress.py np_setup.py np_display.py np_show.py np_splash.py \
             recognizer.py nowplaying.py requirements.txt \
             systemd/nowplaying-prep.sh systemd/clean-nm-keyfiles.sh "$HOST:~/now-playing/"
-"${SCP[@]}" assets/wifi.png assets/eth.png "$HOST:~/now-playing/assets/"
+"${SCP[@]}" assets/wifi.png assets/wifi-off.png assets/eth.png "$HOST:~/now-playing/assets/"
 "${SSH[@]}" "$HOST" 'chmod +x ~/now-playing/nowplaying-prep.sh ~/now-playing/clean-nm-keyfiles.sh'
 
 echo "==> [3/6] python venv (reuses apt numpy/PIL/evdev) + pip deps"

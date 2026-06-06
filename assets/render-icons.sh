@@ -9,14 +9,15 @@
 # it at runtime via the alpha channel, so the stroke colour here doesn't matter.
 #
 # Source glyphs: Lucide (https://lucide.dev), ISC licence.
-#   wifi  -> lucide "wifi"
-#   eth   -> lucide "ethernet-port"
+#   wifi      -> lucide "wifi"
+#   wifi-off  -> lucide "wifi-off"   (confirmed-outage variant of the wifi glyph)
+#   eth       -> lucide "ethernet-port"
 set -euo pipefail
 cd "$(dirname "$0")"
 SIZE="${1:-96}"   # square source size; np_display downscales to the display size
 
 command -v rsvg-convert >/dev/null || { echo "need rsvg-convert (pkg: librsvg)"; exit 1; }
-for name in wifi eth; do
+for name in wifi wifi-off eth; do
   rsvg-convert -w "$SIZE" -h "$SIZE" -b none "${name}.svg" -o "${name}.png"
   echo "rendered ${name}.png (${SIZE}x${SIZE})"
 done
