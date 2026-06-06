@@ -17,12 +17,15 @@ from evdev import ecodes
 from PIL import Image
 
 import np_display
+import np_idle
 import np_progress
 import np_setup
 import recognizer
 
 POLL_SECONDS = 25       # fallback re-identify cadence when no duration is known
 CAPTURE_SECONDS = 10    # mic capture window per identification
+IDLE_AFTER = 3          # consecutive identify misses before the no-music screen
+IDLE_POLL_SECONDS = 20  # re-identify cadence while idle, so resumed music is caught
 TICK_SECONDS = 1.0      # progress-bar redraw cadence between identifications
 MIN_REMAINING = 20      # never re-identify sooner than this (matches the web app)
 POST_SONG_MARGIN = 2    # wait this long past a song's end before re-identifying
@@ -57,6 +60,10 @@ PROBE_URL = os.environ.get("NP_PROBE_URL",
 AP_SSID = os.environ.get("NP_AP_SSID", "Now Playing")
 
 recheck = threading.Event()
+
+# Newest-first [(info, art), …] of recognized tracks, for the idle mosaic. The
+# only state the daemon keeps across identifies (in-memory; not reboot-survived).
+recent = []
 
 
 def _general():
@@ -229,6 +236,8 @@ def now_playing_loop():
     info, art = None, None
     pos = dur = 0.0
     playing = False
+    idle = False
+    misses = 0
     strikes = 0
     down_strikes = 0
 
@@ -260,14 +269,26 @@ def now_playing_loop():
             down_strikes += 1
         return down_strikes < DOWN_CONFIRM
 
+    def show_idle(status=None):
+        """Render the no-music mosaic at the current breath + uplink glyph. The
+        recent covers and `net` are read live each call so the pulse animates and
+        the glyph stays fresh while idle. `status` surfaces the LISTENING pill in
+        the button footprint during a capture, matching the now-playing card."""
+        np_display.show_idle([a for _, a in recent],
+                             level=np_idle.idle_level(time.monotonic()), net=net,
+                             status=status)
+
     reach = reachable()
     net = np_setup.net_glyph(net_kind(), reach)
     while still_online():
         net = np_setup.net_glyph(net_kind(), reach)
         # ---- identify (blocks ~CAPTURE_SECONDS) ----
-        render(info, art, status="LISTENING…",
-               position=pos if playing else None, duration=dur if playing else None,
-               net=net)
+        if idle:
+            show_idle(status="LISTENING…")     # mosaic + LISTENING pill during capture
+        else:
+            render(info, art, status="LISTENING…",
+                   position=pos if playing else None, duration=dur if playing else None,
+                   net=net)
         req_start = time.monotonic()
         try:
             new = recognizer.identify(CAPTURE_SECONDS)
@@ -275,11 +296,13 @@ def now_playing_loop():
             print("identify error:", e)
             new = None
         if new and new.get("title"):
+            misses, idle = 0, False           # music is back → leave idle
             changed = (new.get("title"), new.get("artist")) != \
                       ((info or {}).get("title"), (info or {}).get("artist"))
             if changed:
                 art = load_art(new.get("artwork"))
                 info = new
+                np_idle.remember(recent, info, art)   # feed the idle mosaic
                 print(f"now playing: {info.get('title')} - {info.get('artist')} "
                       f"(dur={new.get('duration')} off={new.get('offset')})")
             # (re-)sync the live progress estimate from this match
@@ -292,9 +315,16 @@ def now_playing_loop():
                 pos, playing = 0.0, True      # known length, unknown position
             else:
                 playing = False               # no duration → no bar this round
+        else:
+            # ---- a miss: debounce a run of them into the no-music screen ----
+            misses += 1
+            if not idle and misses >= IDLE_AFTER:
+                idle, playing = True, False   # stop ticking the last song's bar
 
         # ---- how long until the next identify ----
-        if playing and dur:
+        if idle:
+            wait_total = IDLE_POLL_SECONDS
+        elif playing and dur:
             wait_total = max(dur - pos, MIN_REMAINING) + POST_SONG_MARGIN
         else:
             wait_total = POLL_SECONDS
@@ -309,9 +339,12 @@ def now_playing_loop():
             if playing and dur:
                 pos = np_progress.live_position(pos, dur, now - last)
             last = now
-            render(info, art, status=None,
-                   position=pos if playing else None, duration=dur if playing else None,
-                   net=net)
+            if idle:
+                show_idle()                   # breathe the pulse between identifies
+            else:
+                render(info, art, status=None,
+                       position=pos if playing else None, duration=dur if playing else None,
+                       net=net)
             if now >= next_probe:             # confirmed ISP outage? → 'down' glyph
                 next_probe = now + PROBE_SECONDS
                 reach = reachable()
