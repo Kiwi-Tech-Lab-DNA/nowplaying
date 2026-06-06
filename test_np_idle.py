@@ -88,6 +88,30 @@ def test_idle_level_rest_is_half():
     assert i.idle_level(0, period=3) == 0.5
 
 
+# ---- mosaic_arts(): drop the now-playing tile when its strip is shown ----
+
+def test_mosaic_arts_returns_all_covers_without_info():
+    recent = [(_alb("T1", "Alb1"), "art1"), (_alb("T2", "Alb2"), "art2")]
+    assert i.mosaic_arts(recent) == ["art1", "art2"]
+
+
+def test_mosaic_arts_drops_top_tile_when_it_is_the_now_track():
+    # newest tile is the now-playing album → drop it so the strip doesn't dup it.
+    recent = [(_alb("T1", "Alb1"), "art1"), (_alb("T2", "Alb2"), "art2")]
+    assert i.mosaic_arts(recent, _alb("T1", "Alb1")) == ["art2"]
+
+
+def test_mosaic_arts_keeps_all_when_now_track_not_on_top():
+    # now-playing isn't the newest tile (shouldn't happen in practice, but the
+    # guard is by album-key equality on recent[0] only) → mosaic unchanged.
+    recent = [(_alb("T1", "Alb1"), "art1"), (_alb("T2", "Alb2"), "art2")]
+    assert i.mosaic_arts(recent, _alb("T2", "Alb2")) == ["art1", "art2"]
+
+
+def test_mosaic_arts_empty_ring():
+    assert i.mosaic_arts([], _info("X")) == []
+
+
 def test_idle_level_swings_full_range():
     p = 4
     assert abs(i.idle_level(p / 4, period=p) - 1.0) < 1e-9     # quarter -> peak

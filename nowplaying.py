@@ -7,6 +7,7 @@ panel; tapping the RE-CHECK button forces an immediate re-identification.
 """
 import io
 import os
+import queue
 import subprocess
 import threading
 import time
@@ -24,6 +25,7 @@ import np_progress
 import np_setup
 import np_silence
 import np_store
+import np_view
 import recognizer
 
 POLL_SECONDS = 25       # fallback re-identify cadence when no duration is known
@@ -98,7 +100,12 @@ SILENCE_HOLD_SECONDS = float(np_config.get("detection", "silence", "hold_seconds
 SILENCE_DEBUG = bool(np_config.get("debug", "silence", default=False))
 CHANGE_DEBUG = bool(np_config.get("debug", "change", default=False))
 
-recheck = threading.Event()
+# Touch taps, posted by the touch thread and drained by the wait loop. Each item
+# is a region name: "button" (always RE-CHECK), "tab_now"/"tab_recent" (select a
+# header tab), or "strip" (tap the now-playing strip to jump back to the card). A
+# queue (not a bare Event) so the loop can tell the zones apart and wake promptly
+# on any — a view change must re-render without re-identifying.
+taps = queue.Queue()
 
 # Newest-first [(info, art), …] of recognized tracks, for the idle mosaic. The
 # only state the daemon keeps across identifies (in-memory; not reboot-survived).
@@ -217,8 +224,16 @@ def touch_listener():
             elif ev.code in (ecodes.ABS_Y, ecodes.ABS_MT_POSITION_Y):
                 y = ev.value
         elif ev.type == ecodes.EV_KEY and ev.code == ecodes.BTN_TOUCH and ev.value == 1:
-            if x is not None and y is not None and np_display.in_button(x, y):
-                recheck.set()
+            if x is None or y is None:
+                continue
+            if np_display.in_button(x, y):     # the zones are disjoint
+                taps.put("button")
+            elif np_display.in_strip(x, y):
+                taps.put("strip")
+            else:
+                tab = np_display.header_tab(x, y)   # 'now' | 'recent' | None
+                if tab:
+                    taps.put("tab_" + tab)
 
 
 def load_art(url):
@@ -276,6 +291,8 @@ def now_playing_loop():
     pos = dur = 0.0
     playing = False
     idle = False
+    view = np_view.VIEW_NOW   # the screen the user chose to look at; only matters
+                              # while a track plays (idle forces RECENTLY-PLAYED)
     misses = 0
     strikes = 0
     down_strikes = 0
@@ -310,26 +327,33 @@ def now_playing_loop():
             down_strikes += 1
         return down_strikes < DOWN_CONFIRM
 
-    def show_idle(status=None):
-        """Render the no-music mosaic at the current breath + uplink glyph. The
-        recent covers and `net` are read live each call so the pulse animates and
-        the glyph stays fresh while idle. `status` surfaces the LISTENING pill in
-        the button footprint during a capture, matching the now-playing card."""
-        np_display.show_idle([a for _, a in recent],
-                             level=np_idle.idle_level(time.monotonic()), net=net,
-                             status=status)
+    def paint(status=None):
+        """The single render funnel: pick the screen from (view, idle, has-track)
+        and draw it. NOW-PLAYING is the full card (or the cold-start 'Listening…'
+        placeholder); RECENTLY-PLAYED is the mosaic, carrying either the breathing
+        pulse or — when the user flipped here mid-song — a compact now-playing
+        strip (tap it to flip back). The strip's track is dropped from the mosaic
+        so its cover never shows twice. `recent`, `net`, and the breath are read
+        live each call so the screen stays fresh between identifies. `status`
+        surfaces the LISTENING/NEW TRACK pill in the button footprint."""
+        has_track = info is not None
+        if np_view.screen(view, idle, has_track) == np_view.VIEW_NOW:
+            render(info, art, status=status,
+                   position=pos if playing else None,
+                   duration=dur if playing else None, net=net)
+        else:
+            now = ((info, art, pos if playing else None, dur if playing else None)
+                   if np_view.shows_now_strip(view, idle, has_track) else None)
+            np_display.show_idle(np_idle.mosaic_arts(recent, info if now else None),
+                                 level=np_idle.idle_level(time.monotonic()), net=net,
+                                 status=status, now=now)
 
     reach = reachable()
     net = np_setup.net_glyph(net_kind(), reach)
     while still_online():
         net = np_setup.net_glyph(net_kind(), reach)
         # ---- identify (blocks for the capture window) ----
-        if idle:
-            show_idle(status="LISTENING…")     # mosaic + LISTENING pill during capture
-        else:
-            render(info, art, status="LISTENING…",
-                   position=pos if playing else None, duration=dur if playing else None,
-                   net=net)
+        paint(status="LISTENING…")             # current screen + LISTENING pill
         req_start = time.monotonic()
         try:
             if idle:
@@ -350,6 +374,9 @@ def now_playing_loop():
             # were we showing an actual song card (vs idle/first play)? decides
             # whether the swap gets the brief "NEW TRACK…" hand-off beat below.
             was_showing_song = not idle and info is not None
+            if idle:
+                view = np_view.VIEW_NOW       # music resumed after a stop → snap
+                                              # back to the full card for the new song
             misses, idle = 0, False           # music is back → leave idle
             changed = (new.get("title"), new.get("artist")) != \
                       ((info or {}).get("title"), (info or {}).get("artist"))
@@ -412,12 +439,8 @@ def now_playing_loop():
             if playing and dur:
                 pos = np_progress.live_position(pos, dur, now - last)
             last = now
-            if idle:
-                show_idle()                   # breathe the pulse between identifies
-            else:
-                render(info, art, status=None,
-                       position=pos if playing else None, duration=dur if playing else None,
-                       net=net)
+            paint()                           # redraw the current screen (animates
+                                              # the bar / breathes the pulse)
             if now >= next_probe:             # confirmed ISP outage? → 'down' glyph
                 next_probe = now + PROBE_SECONDS
                 reach = reachable()
@@ -484,9 +507,18 @@ def now_playing_loop():
             left = deadline - time.monotonic()
             if left <= 0:
                 break
-            if recheck.wait(timeout=min(TICK_SECONDS, left)):
-                recheck.clear()               # tapped RE-CHECK → re-identify now
-                break
+            try:                              # sleep until the next tick or a tap
+                region = taps.get(timeout=min(TICK_SECONDS, left))
+            except queue.Empty:
+                continue
+            has_track = info is not None
+            if region in ("tab_now", "tab_recent"):   # select a tab (re-renders)
+                view = np_view.tab_action(region[4:])
+                continue
+            if region == "strip":             # tap the now-strip → back to full card
+                view = np_view.strip_action(view, idle, has_track)
+                continue
+            break                             # button → RE-CHECK, re-identify now
 
 
 def main():

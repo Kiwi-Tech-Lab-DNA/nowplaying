@@ -50,6 +50,18 @@ def remember(recent, info, art, cap=RECENT_MAX):
     del recent[cap:]
 
 
+def mosaic_arts(recent, info=None):
+    """Newest-first covers for the idle mosaic. When `info` is the now-playing
+    track and it owns the newest tile (same album, by _album_key), drop that tile
+    so the now-playing strip drawn beside the mosaic on the recently-played screen
+    doesn't show the same cover twice. With no `info` (music stopped, or the strip
+    isn't up) the whole ring tiles."""
+    arts = [a for _, a in recent]
+    if info and recent and _album_key(recent[0][0]) == _album_key(info):
+        return arts[1:]
+    return arts
+
+
 def idle_level(now, period=IDLE_BREATH_SECONDS):
     """A 0..1 "breath" for the idle pulse: a sine of `period` seconds driven by a
     monotonic clock `now`. 0.5 at rest, swinging to 1.0 (quarter period) and 0.0

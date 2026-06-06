@@ -2,7 +2,7 @@
 """Now-playing framebuffer display: portrait album-art card + re-check button.
 
 Library:  np_display.show(title, artist, album=, year=, art=PILImage, status=)
-Touch:    np_display.in_button(panel_x, panel_y) -> bool  (panel coords 800x480)
+Touch:    np_display.in_button / in_strip (panel_x, panel_y) -> bool; header_tab -> 'now'|'recent'|None  (panel 800x480)
 Run:      python3 np_display.py ["Title"] ["Artist"]
 Rotate:   NP_ROTATE=90 (default, CW) or 270 (CCW) to match the physical mount.
 """
@@ -27,7 +27,14 @@ NET_ICON_FILL = (150, 150, 150)                  # tint (slightly brighter than 
 NET_ICON_DOWN_FILL = (90, 90, 90)                # dimmer tint for a confirmed outage
                                                  # ('-off' glyph): slash shape + dim
 PROGRESS_Y = 676                                 # progress row top, CANVAS coords
-BUTTON = (80, 712, 400, 772)                     # re-check button, CANVAS coords
+BUTTON = (80, 712, 400, 772)                     # bottom button, CANVAS coords
+HEADER_H = 68                                    # header tab-bar height; a tap in
+                                                 # this top strip selects the NOW
+                                                 # PLAYING (left) or RECENTLY
+                                                 # PLAYED (right) tab — see header_tab
+TAB_ACTIVE = (150, 170, 205)                     # blue (matches the progress bar):
+                                                 # the tab/screen you're looking at
+TAB_INACTIVE = (110, 110, 110)                   # dim grey: the other tab
 
 def font(name, size):
     return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
@@ -93,25 +100,36 @@ def wrap(draw, text, fnt, max_w):
 def _center(d, y, text, fnt, fill):
     d.text(((CANVAS_W - d.textlength(text, font=fnt))/2, y), text, font=fnt, fill=fill)
 
-def _header(img, d, label, net=None, m=40):
-    """The top-left section label + the optional top-right uplink glyph, shared
-    by the now-playing and idle cards so both wear the same chrome."""
+def _header(img, d, active, m=40):
+    """The top tab bar — NOW PLAYING (left) and RECENTLY PLAYED (right) — shared by
+    the now-playing and recently-played cards so both wear the same chrome. The
+    active tab is blue (matching the progress bar), the other dim. `active` is
+    'now' or 'recent': the card being drawn is itself the active tab. Tapping a tab
+    selects that view (see header_tab); the uplink glyph lives bottom-right now."""
     lf = font("DejaVuSans-Bold.ttf", 20)
-    d.text((m, 28), label, font=lf, fill=(110,110,110))
+    d.text((m, 28), "NOW PLAYING", font=lf,
+           fill=TAB_ACTIVE if active == "now" else TAB_INACTIVE)
+    rt = "RECENTLY PLAYED"
+    d.text((CANVAS_W - m - d.textlength(rt, font=lf), 28), rt, font=lf,
+           fill=TAB_ACTIVE if active == "recent" else TAB_INACTIVE)
+
+def _net_corner(img, net, m=24, cy=742):
+    """The uplink glyph in the bottom-right corner, level with the button. Shared
+    by the now-playing and recently-played cards; no-ops without a glyph."""
     icon = net_icon_img(net) if net else None
     if icon is not None:
-        lbb = d.textbbox((m, 28), label, font=lf)
-        cy = (lbb[1] + lbb[3]) // 2
         img.paste(icon, (CANVAS_W - m - icon.width, cy - icon.height//2), icon)
 
-def _button(d, status=None):
-    """The RE-CHECK button, or a status pill in its footprint while busy. Shared
-    by the now-playing and idle cards — RE-CHECK stays live in both."""
+def _button(d, status=None, label="RE-CHECK"):
+    """The bottom button, or a status pill in its footprint while busy. Shared by
+    the now-playing and recently-played cards. `label` is the idle caption —
+    "RE-CHECK" normally, "NOW PLAYING" on the recently-played card during playback
+    (a tap flips back to the full card); a `status` pill overrides it while busy."""
     x0,y0,x1,y1 = BUTTON
     busy = status is not None
     d.rounded_rectangle(BUTTON, radius=14, fill=(28,28,30),
                         outline=(70,70,78) if busy else (95,95,102), width=2)
-    label = status if busy else "RE-CHECK"
+    label = status if busy else label
     lf = font("DejaVuSans-Bold.ttf", 24)
     d.text(((x0+x1)/2 - d.textlength(label, font=lf)/2, (y0+y1)/2 - 16),
            label, font=lf, fill=(150,170,205) if busy else (215,215,215))
@@ -146,7 +164,7 @@ def compose(title, artist, album=None, year=None, art=None, status=None,
     img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
     d = ImageDraw.Draw(img)
     m = 40
-    _header(img, d, "NOW PLAYING", net)
+    _header(img, d, "now")
     art_size = CANVAS_W - 2*m
     art = placeholder_art(f"{artist} {title}", art_size) if art is None \
           else art.convert("RGB").resize((art_size, art_size))
@@ -169,6 +187,7 @@ def compose(title, artist, album=None, year=None, art=None, status=None,
     draw_progress(d, position, duration)
     # re-check button (or a status while busy)
     _button(d, status)
+    _net_corner(img, net)
     return img
 
 def _qr_image(data, box_px):
@@ -249,6 +268,11 @@ def compose_connected(ssid=None):
 
 MOSAIC_TOP = 92          # mosaic grid top, CANVAS coords (just below the header)
 PULSE_Y = 588            # centre of the breathing dot, CANVAS coords
+STRIP_TOP = 540          # now-playing strip top (replaces the pulse), CANVAS coords
+STRIP_THUMB = 100        # strip album thumbnail size, CANVAS px
+STRIP = (0, STRIP_TOP - 16, CANVAS_W, STRIP_TOP + STRIP_THUMB + 32)  # now-strip tap
+                         # zone (flips back to NOW PLAYING) — full width, a generous
+                         # band around the thumbnail + mini progress bar
 
 def _mosaic(img, arts, top=MOSAIC_TOP, cols=3, m=40, gap=12):
     """Tile up to cols*cols covers into a square grid from `top`, newest first.
@@ -275,15 +299,52 @@ def _pulse(d, level):
     d.ellipse((cx-r, PULSE_Y-r, cx+r, PULSE_Y+r), fill=(v, v, min(255, int(v*1.15))))
     _center(d, PULSE_Y + 26, "Listening for music…", font("DejaVuSans.ttf", 22), (150,150,150))
 
-def compose_idle(arts, level=0.0, net=None, status=None):
-    """The no-music card: the RECENTLY PLAYED mosaic of recent covers, a
-    breathing 'listening' pulse, and the live RE-CHECK button. Wears the same
-    header + uplink glyph as the now-playing card. `arts` is newest-first PIL
-    covers (None entries are dropped); when empty a placeholder explains the
-    blank panel until the first song is heard. `level` (0..1) drives the pulse."""
+def _now_strip(img, d, info, art, position=None, duration=None, m=40):
+    """A compact now-playing banner — thumbnail + title/artist + mini progress —
+    drawn in the pulse's footprint on the recently-played card while a track is
+    actually playing (the user flipped here from the full card). Reuses the same
+    placeholder art and progress styling as the full card, scaled down."""
+    info = info or {}
+    title = info.get("title") or "Unknown"
+    artist = info.get("artist") or ""
+    thumb = (placeholder_art(f"{artist} {title}", STRIP_THUMB) if art is None
+             else art.convert("RGB").resize((STRIP_THUMB, STRIP_THUMB)))
+    img.paste(thumb, (m, STRIP_TOP))
+    tx = m + STRIP_THUMB + 18
+    tw = CANVAS_W - m - tx
+    d.text((tx, STRIP_TOP + 2), "NOW PLAYING",
+           font=font("DejaVuSans-Bold.ttf", 15), fill=(120,140,175))
+    ty = STRIP_TOP + 26
+    tf = font("DejaVuSans-Bold.ttf", 26)
+    for line in wrap(d, title, tf, tw)[:1]:
+        d.text((tx, ty), line, font=tf, fill=(255,255,255)); ty += 32
+    af = font("DejaVuSans.ttf", 20)
+    for line in wrap(d, artist, af, tw)[:1]:
+        d.text((tx, ty), line, font=af, fill=(180,180,180))
+    # mini progress bar spanning the strip's full width, just under the thumbnail
+    if duration and duration > 0:
+        by = STRIP_TOP + STRIP_THUMB + 16
+        bx0, bx1 = m, CANVAS_W - m
+        d.rounded_rectangle((bx0, by-3, bx1, by+3), radius=3, fill=(55,55,60))
+        frac = max(0.0, min((position or 0)/duration, 1.0)) if position is not None else 0.0
+        if frac > 0:
+            d.rounded_rectangle((bx0, by-3, bx0 + (bx1-bx0)*frac, by+3),
+                                radius=3, fill=(150,170,205))
+
+def compose_idle(arts, level=0.0, net=None, status=None, now=None):
+    """The RECENTLY PLAYED card: a mosaic of recent covers over the same header +
+    uplink glyph as the now-playing card. `arts` is newest-first PIL covers (None
+    entries dropped); when empty a placeholder explains the blank panel.
+
+    Below the mosaic it shows one of two things:
+    - the breathing 'listening' pulse (`level` 0..1) when no music is playing, or
+    - a compact now-playing strip when `now` is given (the user flipped here while
+      a track plays) — `now` is (info, art, position, duration). Tapping the strip
+      flips back to the full card; the bottom button stays RE-CHECK.
+    A `status` pill replaces the button during a capture."""
     img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
     d = ImageDraw.Draw(img)
-    _header(img, d, "RECENTLY PLAYED", net)
+    _header(img, d, "recent")
     arts = [a for a in (arts or []) if a is not None]
     if arts:
         _mosaic(img, arts)
@@ -291,8 +352,12 @@ def compose_idle(arts, level=0.0, net=None, status=None):
         _center(d, 300, "No music yet", font("DejaVuSans-Bold.ttf", 30), (180,180,180))
         _center(d, 348, "covers you hear will collect here",
                 font("DejaVuSans.ttf", 20), (110,110,110))
-    _pulse(d, level)
+    if now is not None:
+        _now_strip(img, d, *now)
+    else:
+        _pulse(d, level)
     _button(d, status)
+    _net_corner(img, net)
     return img
 
 def to_fb(img):
@@ -318,8 +383,8 @@ def show_connecting(ssid=None):
 def show_connected(ssid=None):
     to_fb(compose_connected(ssid))
 
-def show_idle(arts, level=0.0, net=None, status=None):
-    to_fb(compose_idle(arts, level, net, status))
+def show_idle(arts, level=0.0, net=None, status=None, now=None):
+    to_fb(compose_idle(arts, level, net, status, now=now))
 
 def panel_to_canvas(fx, fy):
     """Map a touch point in panel pixels (800x480) to portrait canvas (480x800)."""
@@ -329,10 +394,28 @@ def panel_to_canvas(fx, fy):
         return (CANVAS_W - 1 - fy), fx
     return fx, fy
 
-def in_button(fx, fy):
+def _in_region(fx, fy, region):
     cx, cy = panel_to_canvas(fx, fy)
-    x0,y0,x1,y1 = BUTTON
+    x0,y0,x1,y1 = region
     return x0 <= cx <= x1 and y0 <= cy <= y1
+
+def in_button(fx, fy):
+    return _in_region(fx, fy, BUTTON)
+
+def header_tab(fx, fy):
+    """Which header tab a tap hits: 'now' (left half) or 'recent' (right half),
+    or None outside the top tab-bar strip. Split down the middle, so each tab has
+    a generous half-width target."""
+    cx, cy = panel_to_canvas(fx, fy)
+    if not (0 <= cy <= HEADER_H):
+        return None
+    return "now" if cx < CANVAS_W // 2 else "recent"
+
+def in_strip(fx, fy):
+    """A tap on the now-playing strip (only drawn on the recently-played screen
+    during playback) — flips back to the full NOW PLAYING card. Disjoint from the
+    header and button zones."""
+    return _in_region(fx, fy, STRIP)
 
 if __name__ == "__main__":
     title  = sys.argv[1] if len(sys.argv) > 1 else "Get Lucky"
@@ -365,8 +448,17 @@ if __name__ == "__main__":
                   "Roygbiv / Boards of Canada", "Avril 14th / Aphex Twin",
                   "Strobe / deadmau5"]
         arts = [placeholder_art(t, 300) for t in titles[:count]]
-        img = compose_idle(arts, level=0.85, net=net)
-        what = f"idle mosaic ({len(arts)} covers)"
+        # NP_NOW previews the recently-played card *while a track plays*: the
+        # compact now-playing strip replaces the pulse (tap the strip to flip back
+        # to the full card; the button stays RE-CHECK).
+        if os.environ.get("NP_NOW"):
+            now = ({"title": title, "artist": artist}, placeholder_art(f"{artist} {title}", 300),
+                   83, 225)
+            img = compose_idle(arts, net=net, now=now)
+            what = f"recently-played + now strip ({len(arts)} covers)"
+        else:
+            img = compose_idle(arts, level=0.85, net=net)
+            what = f"idle mosaic ({len(arts)} covers)"
     else:
         img = compose(title, artist, album="Random Access Memories", year="2013",
                       position=83, duration=225, net=net)
