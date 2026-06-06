@@ -1,0 +1,100 @@
+# Hardware, BOM, power & enclosure
+
+The physical appliance: a walnut-framed desk piece combining **Display 1** (the
+5" HDMI now-playing screen this repo drives) and **Display 2** (a diffused HUB75
+LED-matrix spectrum visualizer — see [led-visualizer.md](led-visualizer.md)),
+with vintage-style controls.
+
+**Decided as of 2026-06-04 unless noted.** Figures here are authoritative and
+supersede any scattered earlier numbers (e.g. an earlier 5V/5A supply or a
+"modulefans" screen).
+
+Form-factor inspiration: petrudesign.com's "Smart Now Playing Vinyl Record
+Stand" — walnut frame, diffused LED-matrix spectrum, knobs.
+
+## Bill of materials (personal build)
+
+| Part | Choice | ~Cost | Notes |
+|------|--------|------|-------|
+| Board | Raspberry Pi 3 B/B+ (already owned) | — | Supersedes the earlier Pi Zero 2 WH plan **for the personal build**. Chosen for full-size HDMI, USB-A (mic plugs straight in), soldered 40-pin header, 1GB RAM headroom. Matrix pinned to an isolated CPU core (`isolcpus`); recognition on the rest. |
+| LED matrix | Waveshare RGB-Matrix-P4-64×32 (P4 / 4mm pitch, ~256×128mm, HUB75, black PCB) | ~$33 | Buy **new** to avoid dead pixels. |
+| Matrix driver | Adafruit RGB Matrix Bonnet (PID 3211) | ~$15 | Level-shifts Pi 3.3V GPIO → 5V HUB75; 5V barrel input. Solder the 2×20 header. |
+| Screen (Display 1) | Hosyond 5" IPS 800×480 HDMI, capacitive touch over USB, USB-powered | ~$43 | HDMI + USB = **zero GPIO/bonnet conflict**; restockable. **Avoid** the Hosyond DSI variant and resistive eBay units (touch-over-GPIO collides with the bonnet). |
+| Power supply | Adafruit 5V/10A brick (PID 658) | ~$30 | Single brick feeds everything (peak draw ~7A). |
+| Mic | Adafruit Mini USB Mic (PID 3367) | ~$6 | + panel-mount USB-A (PID 908) for a clean exterior mic port. USB sidesteps the HUB75-timing-vs-onboard-audio (`snd_bcm2835`) conflict. |
+| Cooling | Adafruit heatsink (PID 3082) | — | **Passive, NO FAN** — fan noise would be picked up by the mic / heard near the hi-fi. Add enclosure vents. |
+| Standoffs | Adafruit M2.5 nylon set (PID 3299) | — | Stack to a ~5mm diffuser air gap. |
+| Power inlet | Panel-mount 2.1mm barrel jack (PID 610) | — | On the back; brick stays **external** (no mains inside the wood box). |
+| Aesthetic controls | Vintage brass/chrome bat-handle SPST toggle (rated ≥10A) + vintage "jewel" pilot lamp | — | Toggle on the **+5V rail**. Jewel lamp also on the 5V rail → instant "powered" feedback ahead of Pi boot. |
+
+## Power architecture
+
+```
+AC wall → external 5V/10A brick → back-panel barrel jack
+        → vintage SPST toggle on +5V → distribution
+distribution ─┬─ PANEL: its OWN thick harness (high current,
+              │         NOT through the thin barrel-squid/bonnet)
+              ├─ Pi:    via the bonnet barrel jack
+              └─ Screen: via barrel-to-USB
+```
+
+- The switch **must** be on the **5V DC side** (never mains) and rated **≥10A**.
+- The matrix panel gets its **own thick harness** straight from distribution —
+  do not run panel current through the thin barrel-squid / bonnet.
+- The brick stays **external**; no mains wiring inside the wood enclosure.
+
+**Why read-only root exists:** the brass toggle is a **hard power cut**. That is
+exactly why the read-only-overlay work in
+[appliance-onboarding-plan.md](appliance-onboarding-plan.md) exists — it makes
+hard cuts SD-safe with **no wiring change**.
+
+## Diffuser stack
+
+The "soft glowing squares on black" look. Front → back:
+
+1. **TAP Plastics Chemcast BLACK LED acrylic, 1/8"** (front face)
+2. **TAP frosted P95 "Lighting White" 69%-transmission, 1/8"** (diffuser)
+3. **~5mm air gap** (via the nylon standoffs)
+4. **The HUB75 panel**
+
+Run the panel **brighter** to compensate for the stack.
+
+**Key lessons (don't substitute the wrong material):**
+
+- The front must be **"Black LED" acrylic** (black when off, transmits when lit)
+  — **NOT "Black Opaque"** (0% transmission, blocks everything).
+- The diffuser must be **high-transmission Lighting White 69%** — **NOT** Matte
+  White 9% (too dim) and **NOT** clear (hotspots).
+- **Gray smoke** (Falken / SIBE-R #2074 dark) is the cheap/fast substitute for
+  the front face.
+- Tune softness via the **air-gap height**.
+
+## Productization / business notes
+
+Doug is considering selling these as small-volume, handmade "art-tech
+woodworking," via record-store consignment + Etsy.
+
+**Board:** the **product** board is the **Pi Zero 2 W** (the software is already
+designed for it); the **Pi 3 stays the personal/prototype rig**. ESP32-S3 was
+**rejected** — the margin win only pays off at volumes Doug isn't targeting, and
+the firmware/backend rewrite is negative ROI.
+
+**Two must-fixes for any sellable unit:**
+
+1. **Drop the unofficial Shazam path** — license a real recognition API (AudD or
+   ACRCloud). The reverse-engineered endpoint is a ToS + reliability bomb that
+   could brick fielded units.
+2. **Route recognition through Doug's own backend proxy** (he runs a SaaS) so the
+   API key isn't on an extractable SD and providers can be swapped server-side.
+
+**Economics (rough):** fully-loaded cost **~$258/unit** — materials incl.
+wood/finish/knobs/packaging ~$130 (**not** the ~$80 electronics-only figure) +
+~5 hand-built hr @ $25/hr ≈ $125 labor. At a $200–300 target this **loses money
+at $200–250**, **~breakeven at $300 on Etsy**, and **still negative on 30%
+consignment**. The real levers are **hours-per-unit** (jigs / CNC / batching to
+≤2 hr) and **price** ($300+, favor Etsy over consignment) — **not** the $16
+board.
+
+**Supply:** for product screens/panels, buy a **branded, restockable SKU**
+(Waveshare / Hosyond) — not mislabeled open-box generics. Supply consistency
+matters across a production run.
