@@ -20,15 +20,25 @@ import os
 import sys
 
 # RMS (0..32767 full-scale for S16) below which a sample counts as "silence".
-# Calibrated on the BRIO: a stopped room reads ~150-275, the quietest music ~560+
-# (typical music 800-1880), so 425 sits centred in that gap. Mic gain varies per
-# box, so it stays env-overridable — run `python3 np_silence.py` on a box (prints
-# live RMS for music vs quiet) and set NP_SILENCE_RMS between the two.
-SILENCE_RMS = float(os.environ.get("NP_SILENCE_RMS", "425"))
+# Calibrated on the BRIO: a stopped room reads ~150-275. Quiet *passages* of a
+# playing song dip well below the average music level (a soft bridge in "Today"
+# fell under the old 425 floor), so the floor sits just above the stopped-room
+# ceiling — not in the middle of the gap — and leans on a long hold (below) to
+# tell a brief quiet bridge from a real stop. Mic gain varies per box, so it
+# stays env-overridable — run `python3 np_silence.py` (prints live RMS for music
+# vs quiet) and set NP_SILENCE_RMS just above the stopped-room level.
+SILENCE_RMS = float(os.environ.get("NP_SILENCE_RMS", "300"))
 
 SILENCE_SAMPLE_SECONDS = 0.7   # mic window per silence probe (short, cheap)
 SILENCE_CHECK_SECONDS = 3      # how often the wait loop probes for silence
-SILENCE_HOLD_SECONDS = 9       # sustained quiet before we call the song stopped
+SILENCE_HOLD_SECONDS = 15      # sustained quiet before we call the song stopped.
+                               # Long on purpose: a real stop is silent forever, a
+                               # quiet passage is brief — time tells them apart far
+                               # more reliably than level alone (a playing track's
+                               # quietest dips measure ~270, indistinguishable from a
+                               # stopped room ~150-275). Calibrated on "Today", whose
+                               # soft verses stay quiet only ~6s at a time, so 15s
+                               # keeps a ~2.5x margin against a false stop.
 
 
 def rms_s16le(data):

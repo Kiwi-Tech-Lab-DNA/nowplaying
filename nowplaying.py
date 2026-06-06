@@ -61,6 +61,11 @@ PROBE_URL = os.environ.get("NP_PROBE_URL",
 # previewed off the hotspot with a realistic name.
 AP_SSID = os.environ.get("NP_AP_SSID", "Now Playing")
 
+# Log every silence probe's measured RMS (off by default — would be ~1 line/3s
+# per song otherwise). Set NP_SILENCE_DEBUG=1 to calibrate the floor against a
+# real track's quiet passages from journalctl.
+SILENCE_DEBUG = bool(os.environ.get("NP_SILENCE_DEBUG"))
+
 recheck = threading.Event()
 
 # Newest-first [(info, art), …] of recognized tracks, for the idle mosaic. The
@@ -370,6 +375,10 @@ def now_playing_loop():
                 pcm = recognizer.capture_pcm(np_silence.SILENCE_SAMPLE_SECONDS)
                 if pcm:                       # empty = capture failed → skip, never
                     level = np_silence.rms_s16le(pcm)   # phantom-silence a live song
+                    if SILENCE_DEBUG:
+                        print(f"silence probe rms={level:.0f} "
+                              f"(floor={np_silence.SILENCE_RMS:.0f}, "
+                              f"run {silent_runs}/{silence_needed})")
                     if np_silence.is_silence(level):
                         silent_runs += 1
                         if silent_runs >= silence_needed:
@@ -377,7 +386,9 @@ def now_playing_loop():
                                   f"~{np_silence.SILENCE_HOLD_SECONDS}s → re-identifying"
                                   f" '{(info or {}).get('title')}'")
                             playing = False   # stop ticking a stopped song's bar
-                            break             # re-identify now; misses → idle
+                            misses = IDLE_AFTER - 1   # sustained silence already
+                            break             # proved it stopped — one confirming
+                                              # miss flips to idle (speech still 3)
                     else:
                         silent_runs = 0
             left = deadline - time.monotonic()
