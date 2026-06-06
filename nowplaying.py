@@ -20,6 +20,7 @@ import np_display
 import np_idle
 import np_progress
 import np_setup
+import np_store
 import recognizer
 
 POLL_SECONDS = 25       # fallback re-identify cadence when no duration is known
@@ -303,6 +304,7 @@ def now_playing_loop():
                 art = load_art(new.get("artwork"))
                 info = new
                 np_idle.remember(recent, info, art)   # feed the idle mosaic
+                np_store.save_recent(recent)          # survive a reboot
                 print(f"now playing: {info.get('title')} - {info.get('artist')} "
                       f"(dur={new.get('duration')} off={new.get('offset')})")
             # (re-)sync the live progress estimate from this match
@@ -364,7 +366,8 @@ def now_playing_loop():
 
 def main():
     threading.Thread(target=touch_listener, daemon=True).start()
-    print("now-playing daemon up")
+    recent[:] = np_store.load_recent()        # repopulate the mosaic from last run
+    print(f"now-playing daemon up ({len(recent)} recent covers restored)")
     while True:                               # OFFLINE ⇄ ONLINE
         if not online():
             setup_loop()                      # blocks until WiFi is up

@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Tests for np_store: disk persistence of the idle-mode recent-plays ring.
+
+Needs PIL (covers are real JPEG thumbnails) but not the Pi. Each test uses its
+own temp dir passed straight to save_recent/load_recent, so nothing touches the
+real state layer; the state_dir() resolution is exercised separately via env.
+"""
+import os
+import tempfile
+
+from PIL import Image
+
+import np_idle
+import np_store as s
+
+
+def _info(title, artist="A"):
+    # distinct album per title so np_idle.remember (album-keyed) doesn't collapse
+    # these into one tile — these tests exercise persistence, not dedup.
+    return {"title": title, "artist": artist, "album": f"Album {title}", "year": 2020}
+
+
+def _art(color=(200, 30, 30), size=(600, 600)):
+    return Image.new("RGB", size, color)
+
+
+def _tmp():
+    return tempfile.mkdtemp(prefix="npstore-")
+
+
+def test_roundtrip_preserves_order_and_info():
+    d = _tmp()
+    recent = []
+    np_idle.remember(recent, _info("One"), _art())
+    np_idle.remember(recent, _info("Two"), _art((30, 200, 30)))
+    assert s.save_recent(recent, d) is True
+    loaded = s.load_recent(d)
+    assert [r[0]["title"] for r in loaded] == ["Two", "One"]
+    assert loaded[0][0]["album"] == "Album Two" and loaded[0][0]["year"] == 2020
+
+
+def test_loaded_art_is_usable_rgb_image():
+    d = _tmp()
+    s.save_recent([(_info("X"), _art(size=(640, 640)))], d)
+    (info, art), = s.load_recent(d)
+    assert isinstance(art, Image.Image) and art.mode == "RGB"
+    assert max(art.size) <= s.THUMB_PX            # downscaled to a thumbnail
+
+
+def test_skips_missing_info_or_art_on_save():
+    d = _tmp()
+    s.save_recent([(None, _art()), (_info("Real"), None)], d)
+    assert s.load_recent(d) == []
+
+
+def test_caps_to_recent_max():
+    d = _tmp()
+    recent = [(_info(f"t{n}"), _art()) for n in range(np_idle.RECENT_MAX + 6)]
+    s.save_recent(recent, d)
+    assert len(s.load_recent(d)) == np_idle.RECENT_MAX
+
+
+def test_missing_manifest_loads_empty():
+    assert s.load_recent(_tmp()) == []
+
+
+def test_corrupt_cover_is_skipped_not_fatal():
+    d = _tmp()
+    s.save_recent([(_info("Good"), _art()), (_info("Bad"), _art((0, 0, 255)))], d)
+    bad = os.path.join(d, f"cover_{s._key(_info('Bad'))}.jpg")
+    with open(bad, "wb") as f:
+        f.write(b"not a jpeg")
+    loaded = s.load_recent(d)
+    assert [r[0]["title"] for r in loaded] == ["Good"]
+
+
+def test_orphan_covers_are_pruned():
+    d = _tmp()
+    s.save_recent([(_info("A"), _art()), (_info("B"), _art((0, 255, 0)))], d)
+    s.save_recent([(_info("A"), _art())], d)      # B dropped from the ring
+    covers = [n for n in os.listdir(d) if n.startswith("cover_")]
+    assert covers == [f"cover_{s._key(_info('A'))}.jpg"]
+
+
+def test_existing_cover_not_rewritten():
+    d = _tmp()
+    s.save_recent([(_info("Keep"), _art())], d)
+    cover = os.path.join(d, f"cover_{s._key(_info('Keep'))}.jpg")
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(cover, "JPEG")   # stand-in marker
+    marker_size = os.path.getsize(cover)
+    s.save_recent([(_info("Keep"), _art())], d)   # same key -> must not clobber
+    assert os.path.getsize(cover) == marker_size
+
+
+def test_state_dir_honors_env_override():
+    d = _tmp()
+    old = os.environ.get("NP_STATE_DIR")
+    os.environ["NP_STATE_DIR"] = d
+    try:
+        assert s.state_dir() == d
+    finally:
+        if old is None:
+            del os.environ["NP_STATE_DIR"]
+        else:
+            os.environ["NP_STATE_DIR"] = old
+
+
+if __name__ == "__main__":
+    import sys
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    failed = 0
+    for fn in fns:
+        try:
+            fn()
+            print(f"  ok  {fn.__name__}")
+        except AssertionError as e:
+            failed += 1
+            print(f"FAIL  {fn.__name__}: {e}")
+    print(f"\n{len(fns) - failed}/{len(fns)} passed")
+    sys.exit(1 if failed else 0)

@@ -104,6 +104,10 @@ sudo mountpoint -q /data || sudo mount -o loop '$DATA_IMG' /data
 # bind-mount doesn't hide the existing config; preserve the 0600 root perms.
 sudo mkdir -p /data/nm-connections
 sudo cp -a $CREDS/. /data/nm-connections/ 2>/dev/null || true
+# persistent home for the idle-mode recent-plays mosaic; owned by the app user
+# (evaluated on the Pi) so the daemon can write it under the read-only overlay.
+sudo mkdir -p /data/now-playing
+sudo chown "\$(id -un):\$(id -gn)" /data/now-playing
 # fstab: loop mount first (nofail so a bad image never blocks boot), then bind
 # the creds dir onto it (requires /data to be mounted first).
 grep -q '^$DATA_IMG ' /etc/fstab || echo '$DATA_IMG /data ext4 loop,noatime,nofail 0 2' | sudo tee -a /etc/fstab >/dev/null
