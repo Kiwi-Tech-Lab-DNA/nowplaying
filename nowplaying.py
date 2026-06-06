@@ -20,6 +20,7 @@ import np_display
 import np_idle
 import np_progress
 import np_setup
+import np_silence
 import np_store
 import recognizer
 
@@ -241,6 +242,7 @@ def now_playing_loop():
     misses = 0
     strikes = 0
     down_strikes = 0
+    silence_needed = np_silence.needed_samples()   # consecutive quiet probes = stop
 
     def still_online():
         """online() with debounce: one full read clears it; only OFFLINE_CONFIRM
@@ -336,6 +338,8 @@ def now_playing_loop():
         last = time.monotonic()
         next_net = last + NET_CHECK_SECONDS
         next_probe = last + PROBE_SECONDS
+        next_silence = last + np_silence.SILENCE_CHECK_SECONDS
+        silent_runs = 0
         while True:
             now = time.monotonic()
             if playing and dur:
@@ -356,6 +360,26 @@ def now_playing_loop():
                 net = np_setup.net_glyph(net_kind(), reach)  # keep the glyph fresh
                 if not still_online():
                     return
+            # song actually stopped? sustained room silence breaks the long
+            # duration wait early so the bar stops advancing on a dead song.
+            # Only while a known-duration song is "playing" (the stale-card case);
+            # speech isn't silent, so this never trips on a talking head — and
+            # idle still flips on recognition misses below, never on silence.
+            if playing and dur and not idle and now >= next_silence:
+                next_silence = now + np_silence.SILENCE_CHECK_SECONDS
+                pcm = recognizer.capture_pcm(np_silence.SILENCE_SAMPLE_SECONDS)
+                if pcm:                       # empty = capture failed → skip, never
+                    level = np_silence.rms_s16le(pcm)   # phantom-silence a live song
+                    if np_silence.is_silence(level):
+                        silent_runs += 1
+                        if silent_runs >= silence_needed:
+                            print(f"silence (rms={level:.0f}) held "
+                                  f"~{np_silence.SILENCE_HOLD_SECONDS}s → re-identifying"
+                                  f" '{(info or {}).get('title')}'")
+                            playing = False   # stop ticking a stopped song's bar
+                            break             # re-identify now; misses → idle
+                    else:
+                        silent_runs = 0
             left = deadline - time.monotonic()
             if left <= 0:
                 break

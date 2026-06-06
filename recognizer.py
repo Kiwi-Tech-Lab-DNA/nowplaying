@@ -32,6 +32,32 @@ def capture(seconds, path):
     )
 
 
+_PCM_RATE = 44100
+
+
+def capture_pcm(seconds):
+    """Capture a short mono S16_LE clip from the mic to memory, raw bytes.
+
+    Used by the silence probe between identifies, so it skips the WAV file/header
+    (arecord -t raw to stdout) — np_silence.rms_s16le reads the bytes directly.
+    Sized with --samples, not -d, because arecord's -d is whole-seconds only and
+    the probe wants a sub-second window. Best-effort: returns b"" on any arecord
+    failure so a flaky mic degrades the stopped-song probe into a no-op rather
+    than throwing into the loop.
+    """
+    samples = max(1, int(seconds * _PCM_RATE))
+    try:
+        out = subprocess.run(
+            ["arecord", "-D", MIC, "-t", "raw", "-f", "S16_LE",
+             "-r", str(_PCM_RATE), "-c", "1", "--samples", str(samples)],
+            capture_output=True, check=False, timeout=seconds + 3,
+        )
+        return out.stdout or b""
+    except Exception as e:
+        print("pcm capture failed:", e)
+        return b""
+
+
 def apple_music_id(track):
     for action in ((track.get("hub") or {}).get("actions") or []):
         if action.get("type") == "applemusicplay" and action.get("id"):
