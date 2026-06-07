@@ -9,7 +9,11 @@ misses; this module owns the small bit of state that backs that screen.
 """
 import math
 
-RECENT_MAX = 9            # album covers kept for the 3x3 idle mosaic
+RECENT_MAX = 10          # album covers kept for the 3x3 mosaic — one more than the
+                         # 9 cells on purpose: when a track is playing its tile is
+                         # pulled out to the now-playing strip, so the spare backfills
+                         # the gap and the grid still shows a full 9 (np_display caps
+                         # the draw at 9; mosaic_entries supplies up to 9 after the drop)
 IDLE_BREATH_SECONDS = 3   # period of the "listening…" pulse, in seconds
 
 
@@ -50,16 +54,23 @@ def remember(recent, info, art, cap=RECENT_MAX):
     del recent[cap:]
 
 
-def mosaic_arts(recent, info=None):
-    """Newest-first covers for the idle mosaic. When `info` is the now-playing
-    track and it owns the newest tile (same album, by _album_key), drop that tile
-    so the now-playing strip drawn beside the mosaic on the recently-played screen
-    doesn't show the same cover twice. With no `info` (music stopped, or the strip
-    isn't up) the whole ring tiles."""
-    arts = [a for _, a in recent]
+def mosaic_entries(recent, info=None):
+    """The newest-first (info, art) pairs that back the idle mosaic, in the exact
+    order/length the tiles are drawn. When `info` is the now-playing track and it
+    owns the newest tile (same album, by _album_key), drop that tile so the
+    now-playing strip on the recently-played screen doesn't show the same cover
+    twice. With no `info` the whole ring tiles. The daemon hit-tests a tapped tile
+    against this list so tile N always maps to the album under it — sharing one
+    source of truth with mosaic_arts (which is just the covers from here)."""
     if info and recent and _album_key(recent[0][0]) == _album_key(info):
-        return arts[1:]
-    return arts
+        return recent[1:]
+    return list(recent)
+
+
+def mosaic_arts(recent, info=None):
+    """Newest-first covers for the idle mosaic — the covers of mosaic_entries (see
+    there for the now-playing-tile drop). np_display tiles these."""
+    return [a for _, a in mosaic_entries(recent, info)]
 
 
 def idle_level(now, period=IDLE_BREATH_SECONDS):

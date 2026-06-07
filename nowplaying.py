@@ -39,6 +39,8 @@ LONG_CAPTURE_SECONDS = int(np_config.get("identify", "long_capture_seconds",
 IDENTIFY_RETRIES = max(0, int(np_config.get("identify", "retries", default=1)))
 IDLE_AFTER = 3          # consecutive identify misses before the no-music screen
 IDLE_POLL_SECONDS = 20  # re-identify cadence while idle, so resumed music is caught
+DETAIL_DISMISS_SECONDS = 30  # auto-close the album-detail page if untouched, so
+                             # the appliance always returns to its live loop
 TICK_SECONDS = 1.0      # progress-bar redraw cadence between identifications
 TRANSITION_BEAT = 0.5   # minimum time the "NEW TRACK…" beat shows before the card
                         # swaps to the new song, so an A→B change reads as a
@@ -101,10 +103,12 @@ SILENCE_DEBUG = bool(np_config.get("debug", "silence", default=False))
 CHANGE_DEBUG = bool(np_config.get("debug", "change", default=False))
 
 # Touch taps, posted by the touch thread and drained by the wait loop. Each item
-# is a region name: "button" (always RE-CHECK), "tab_now"/"tab_recent" (select a
-# header tab), or "strip" (tap the now-playing strip to jump back to the card). A
-# queue (not a bare Event) so the loop can tell the zones apart and wake promptly
-# on any — a view change must re-render without re-identifying.
+# is a region name: "button" (always RE-CHECK, also the detail page's BACK),
+# "tab_now"/"tab_recent" (select a header tab), "strip" (tap the now-playing strip
+# to jump back to the card), or "tile_<n>" (tap mosaic cell n → open that album's
+# detail page, recently-played screen only). A queue (not a bare Event) so the loop
+# can tell the zones apart and wake promptly on any — a view change must re-render
+# without re-identifying.
 taps = queue.Queue()
 
 # Newest-first [(info, art), …] of recognized tracks, for the idle mosaic. The
@@ -234,6 +238,10 @@ def touch_listener():
                 tab = np_display.header_tab(x, y)   # 'now' | 'recent' | None
                 if tab:
                     taps.put("tab_" + tab)
+                else:
+                    cell = np_display.mosaic_cell(x, y)   # 0..8, or None off-grid
+                    if cell is not None:
+                        taps.put(f"tile_{cell}")
 
 
 def load_art(url):
@@ -257,6 +265,36 @@ def render(info, art, status=None, position=None, duration=None, net=None):
     else:
         np_display.show("Listening…", "tap RE-CHECK to identify",
                         art=None, status=status, net=net)
+
+
+def _detail_screen(entry):
+    """Modal album-detail page for one (info, art) entry: a larger cover + the
+    album's tracklist (heard track highlighted), reachable by tapping a tile on the
+    recently-played mosaic.
+
+    Renders immediately for instant feedback, then fetches the tracklist (blocking
+    but short + cached; None → the card's 'unavailable' note). Stays up until the
+    BACK button (the bottom-button zone, posting 'button') is tapped or
+    DETAIL_DISMISS_SECONDS pass untouched; tab/strip/other-tile taps are ignored.
+    Identification is paused for its lifetime — the caller's loop is parked here —
+    which is intended (the user is reading a tracklist, not listening)."""
+    info, art = entry
+    np_display.show_detail(info, art, None)        # instant feedback while we fetch
+    tracks = recognizer.lookup_tracklist(
+        info.get("apple_id"), info.get("artist"), info.get("title"))
+    np_display.show_detail(info, art, tracks)
+    deadline = time.monotonic() + DETAIL_DISMISS_SECONDS
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return                                 # auto-dismiss back to the mosaic
+        try:
+            region = taps.get(timeout=left)
+        except queue.Empty:
+            return
+        if region == "button":                     # '‹ BACK' → mosaic
+            return
+        # tab / strip / other tile taps are ignored; stay on the detail page
 
 
 def setup_loop():
@@ -517,6 +555,17 @@ def now_playing_loop():
                 continue
             if region == "strip":             # tap the now-strip → back to full card
                 view = np_view.strip_action(view, idle, has_track)
+                continue
+            if region.startswith("tile_"):   # tap a mosaic tile → album detail page
+                # only meaningful on the recently-played screen; resolve the tile
+                # against the SAME entries paint() drew (the now-playing tile is
+                # dropped during the strip, shifting indices) so it maps right.
+                if np_view.screen(view, idle, has_track) == np_view.VIEW_RECENT:
+                    drop = info if np_view.shows_now_strip(view, idle, has_track) else None
+                    entries = np_idle.mosaic_entries(recent, drop)
+                    n = int(region[5:])
+                    if n < len(entries):
+                        _detail_screen(entries[n])   # modal; fall through afterward
                 continue
             break                             # button → RE-CHECK, re-identify now
 

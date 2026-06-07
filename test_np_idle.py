@@ -112,6 +112,27 @@ def test_mosaic_arts_empty_ring():
     assert i.mosaic_arts([], _info("X")) == []
 
 
+# ---- mosaic_entries(): the (info, art) pairs behind the mosaic, for tile taps ----
+
+def test_mosaic_entries_match_arts_and_carry_info():
+    # entries are the same length/order as arts (so a tapped tile N maps to the
+    # album under it), but keep the info dict the detail page needs.
+    recent = [(_alb("T1", "Alb1"), "art1"), (_alb("T2", "Alb2"), "art2")]
+    entries = i.mosaic_entries(recent)
+    assert [a for _, a in entries] == i.mosaic_arts(recent)
+    assert entries[0][0]["title"] == "T1"
+
+
+def test_mosaic_entries_drop_aligns_with_arts():
+    # when the now-track's top tile is dropped, entries[N] still lines up with the
+    # drawn arts[N] — so tile 0 resolves to the second album, not the hidden one.
+    recent = [(_alb("T1", "Alb1"), "art1"), (_alb("T2", "Alb2"), "art2")]
+    now = _alb("T1", "Alb1")
+    entries = i.mosaic_entries(recent, now)
+    assert [a for _, a in entries] == i.mosaic_arts(recent, now) == ["art2"]
+    assert entries[0][0]["title"] == "T2"
+
+
 def test_idle_level_swings_full_range():
     p = 4
     assert abs(i.idle_level(p / 4, period=p) - 1.0) < 1e-9     # quarter -> peak

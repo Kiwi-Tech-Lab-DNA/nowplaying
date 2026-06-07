@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import np_album
 import np_progress
 import np_silence
 
@@ -23,6 +24,11 @@ MIC = os.environ.get("NP_MIC", "plughw:CARD=BRIO,DEV=0")
 # don't re-hit Apple. Key: apple_id, else "artist|title". Value: seconds or None.
 _DURATION_CACHE = {}
 _DURATION_TIMEOUT = 4  # seconds; never block recognition on this lookup
+
+# Album tracklists for the detail page, cached the same way (the page is only
+# opened by hand, so a hit is common). Key: apple_id, else "artist|title".
+# Value: list[track dict] or None (offline / not found — drawn as "unavailable").
+_TRACKLIST_CACHE = {}
 
 
 def capture(seconds, path):
@@ -146,6 +152,65 @@ def lookup_duration(apple_id, artist, title):
     secs = np_progress.clamp_duration(ms)
     _DURATION_CACHE[key] = secs
     return secs
+
+
+def _lookup(params):
+    """One itunes.apple.com query -> parsed JSON, or {} on any failure. Never
+    raises — every tracklist hop is best-effort, a miss just means no tracklist."""
+    try:
+        return _itunes_json("https://itunes.apple.com/" + params)
+    except Exception as e:        # network / JSON / timeout — all best-effort
+        print("itunes lookup failed:", e)
+        return {}
+
+
+def _resolve_collection_id(apple_id, artist, title):
+    """The Apple Music collection (album) id for a heard track, or None.
+
+    Shazam's apple_id is usually a song adamId, but sometimes already a
+    collection (the quirk lookup_duration documents). So: look the id up; if it's
+    a collection use it directly, if it's a song follow its collectionId; and if
+    the id resolves nothing, fall back to a song search by artist+title (the same
+    fallback lookup_duration uses). Each hop is guarded — returns None on a total
+    miss rather than raising."""
+    if apple_id:
+        results = _lookup("lookup?id=" + urllib.parse.quote(str(apple_id))).get("results") or []
+        if results:
+            first = results[0]
+            if first.get("wrapperType") == "collection":
+                return first.get("collectionId") or apple_id
+            if first.get("collectionId"):
+                return first.get("collectionId")
+    if artist or title:
+        term = urllib.parse.quote(f"{artist or ''} {title or ''}".strip())
+        return np_album.collection_id(
+            _lookup(f"search?term={term}&entity=song&limit=1"))
+    return None
+
+
+def lookup_tracklist(apple_id, artist, title):
+    """Best-effort album tracklist for a heard track, or None.
+
+    Resolves the track to its album, then fetches the album's songs and parses
+    them via np_album.parse_tracklist. Cached (the detail page reopens often) and
+    never raises — a None result is the page's "Tracklist unavailable" case.
+    `entity=song` is required: a bare collection lookup returns only the album
+    row, not its tracks."""
+    key = apple_id or f"{artist}|{title}"
+    if key in _TRACKLIST_CACHE:
+        return _TRACKLIST_CACHE[key]
+    tracks = None
+    try:
+        coll_id = _resolve_collection_id(apple_id, artist, title)
+        if coll_id:
+            parsed = np_album.parse_tracklist(
+                _lookup("lookup?id=" + urllib.parse.quote(str(coll_id)) + "&entity=song"))
+            tracks = parsed or None
+    except Exception as e:        # defensive: the page must never crash the loop
+        print("tracklist lookup failed:", e)
+        tracks = None
+    _TRACKLIST_CACHE[key] = tracks
+    return tracks
 
 
 async def _recognize(path):

@@ -10,6 +10,7 @@ import os, sys, hashlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+import np_album
 import np_progress
 import np_setup
 
@@ -274,19 +275,43 @@ STRIP = (0, STRIP_TOP - 16, CANVAS_W, STRIP_TOP + STRIP_THUMB + 32)  # now-strip
                          # zone (flips back to NOW PLAYING) — full width, a generous
                          # band around the thumbnail + mini progress bar
 
-def _mosaic(img, arts, top=MOSAIC_TOP, cols=3, m=40, gap=12):
+MOSAIC_COLS = 3          # 3x3 grid of recent covers
+MOSAIC_M = 40            # left/right margin, CANVAS px (matches the cards' `m`)
+MOSAIC_GAP = 12          # gap between cells, CANVAS px
+
+def _mosaic_cell_rect(n, top=MOSAIC_TOP, cols=MOSAIC_COLS, m=MOSAIC_M, gap=MOSAIC_GAP):
+    """(x0,y0,x1,y1) of tile index `n` (row-major, newest-first) in the mosaic
+    grid. The single source of cell geometry, shared by render and hit-test
+    (mosaic_cell) so the drawn tiles and the tap targets can never drift."""
+    cell = (CANVAS_W - 2*m - (cols-1)*gap) // cols
+    r, c = divmod(n, cols)
+    x = m + c*(cell+gap)
+    y = top + r*(cell+gap)
+    return (x, y, x+cell, y+cell)
+
+def _mosaic(img, arts, top=MOSAIC_TOP, cols=MOSAIC_COLS, m=MOSAIC_M, gap=MOSAIC_GAP):
     """Tile up to cols*cols covers into a square grid from `top`, newest first.
     Cells are sized to fill the canvas width; a short list just leaves the tail
     of the grid empty. Returns the y just below the last drawn row."""
-    cell = (CANVAS_W - 2*m - (cols-1)*gap) // cols
     shown = arts[:cols*cols]
     for n, art in enumerate(shown):
-        r, c = divmod(n, cols)
-        x = m + c*(cell+gap)
-        y = top + r*(cell+gap)
-        img.paste(art.convert("RGB").resize((cell, cell)), (x, y))
+        x0, y0, x1, y1 = _mosaic_cell_rect(n, top, cols, m, gap)
+        img.paste(art.convert("RGB").resize((x1-x0, y1-y0)), (x0, y0))
+    cell = (CANVAS_W - 2*m - (cols-1)*gap) // cols
     rows = (len(shown) + cols - 1) // cols
     return top + rows*(cell+gap)
+
+def mosaic_cell(fx, fy):
+    """Which mosaic tile (0..8, row-major) a panel touch falls in, or None if it's
+    outside every cell (gaps included). Pure geometry over all 9 cells — the daemon
+    validates the index against how many covers are actually drawn (and only acts
+    on the recently-played screen). Mirrors in_button / in_strip (panel coords)."""
+    cx, cy = panel_to_canvas(fx, fy)
+    for n in range(MOSAIC_COLS*MOSAIC_COLS):
+        x0, y0, x1, y1 = _mosaic_cell_rect(n)
+        if x0 <= cx <= x1 and y0 <= cy <= y1:
+            return n
+    return None
 
 def _pulse(d, level):
     """A soft dot that grows and brightens with `level` (0..1) plus a caption, so
@@ -360,6 +385,91 @@ def compose_idle(arts, level=0.0, net=None, status=None, now=None):
     _net_corner(img, net)
     return img
 
+# --- album detail page (drill-down from a tapped recently-played tile) ---
+DETAIL_COVER_PX = 150               # small header cover edge, CANVAS px
+DETAIL_BODY_TOP = 250               # tracklist body top (below the cover header)
+DETAIL_ROW_H = 30                   # tracklist row pitch, CANVAS px
+
+def _ellipsize(d, text, fnt, max_w):
+    """`text` clipped with a trailing … so it fits max_w px (whole-char clip)."""
+    if d.textlength(text, font=fnt) <= max_w:
+        return text
+    while text and d.textlength(text + "…", font=fnt) > max_w:
+        text = text[:-1]
+    return (text + "…") if text else "…"
+
+def compose_detail(info, art, tracks):
+    """The album-detail card: a small cover + album/artist/year header, then the
+    numbered tracklist with the heard track highlighted (a '▸' marker, brighter),
+    a '…+N more' line when a long album is windowed, and a '‹ BACK' button in the
+    bottom-button footprint. `tracks` is np_album's parsed list, or None when it
+    couldn't be fetched (offline / not found) — then the body shows a centred
+    'Tracklist unavailable' note. Dismiss is the bottom button (it posts the same
+    'button' tap the loop already knows), so the page needs no new touch zone."""
+    img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
+    d = ImageDraw.Draw(img)
+    m = 40
+    d.text((m, 28), "ALBUM", font=font("DejaVuSans-Bold.ttf", 20), fill=(110,110,110))
+    title = info.get("title") or ""
+    artist = info.get("artist") or ""
+    album = info.get("album") or ""
+    # small cover, top-left
+    cover_top = 72
+    cover = placeholder_art(f"{artist} {album or title}", DETAIL_COVER_PX) if art is None \
+            else art.convert("RGB").resize((DETAIL_COVER_PX, DETAIL_COVER_PX))
+    img.paste(cover, (m, cover_top))
+    # album / artist / year, to the right of the cover
+    tx = m + DETAIL_COVER_PX + 20
+    tw = CANVAS_W - tx - m
+    ty = cover_top + 4
+    af = font("DejaVuSans-Bold.ttf", 26)
+    for line in wrap(d, album or title, af, tw)[:2]:
+        d.text((tx, ty), line, font=af, fill=(255,255,255)); ty += 32
+    ty += 4
+    for line in wrap(d, artist, font("DejaVuSans.ttf", 22), tw)[:1]:
+        d.text((tx, ty), line, font=font("DejaVuSans.ttf", 22), fill=(185,185,185)); ty += 28
+    if info.get("year"):
+        d.text((tx, ty), str(info.get("year")), font=font("DejaVuSans.ttf", 20),
+               fill=(125,125,125))
+    # body
+    if tracks is None:
+        _center(d, 420, "Tracklist unavailable",
+                font("DejaVuSans-Bold.ttf", 26), (160,160,160))
+        _center(d, 462, "no internet, or no match found",
+                font("DejaVuSans.ttf", 18), (110,110,110))
+    else:
+        _draw_tracklist(d, info, tracks)
+    _button(d, label="‹ BACK")
+    return img
+
+def _draw_tracklist(d, info, tracks):
+    """Numbered track rows from DETAIL_BODY_TOP down to the button, the heard row
+    highlighted, windowed (with a '…+N more' tail) when the album is long."""
+    body_bottom = BUTTON[1] - 16
+    fits = max(1, (body_bottom - DETAIL_BODY_TOP) // DETAIL_ROW_H)
+    heard = np_album.heard_index(tracks, info.get("title"), info.get("apple_id"))
+    # reserve a row for the '…+N more' tail when the list won't fully fit
+    rows = fits if len(tracks) <= fits else fits - 1
+    start, end, more_after = np_album.tracklist_window(len(tracks), heard, rows)
+    tf = font("DejaVuSans.ttf", 22)
+    nf = font("DejaVuSans-Bold.ttf", 22)
+    nx = 40 + 24                     # number/title column (after the ▸ gutter)
+    y = DETAIL_BODY_TOP
+    for i in range(start, end):
+        t = tracks[i]
+        num = t.get("num")
+        label = f"{num:>2}.  {t.get('title') or ''}" if num else (t.get("title") or "")
+        is_heard = (i == heard)
+        rf = nf if is_heard else tf
+        if is_heard:
+            d.text((40, y), "▸", font=rf, fill=(150,170,205))
+        d.text((nx, y), _ellipsize(d, label, rf, CANVAS_W - nx - 40), font=rf,
+               fill=(235,240,255) if is_heard else (185,185,185))
+        y += DETAIL_ROW_H
+    if more_after > 0:
+        d.text((nx, y), f"…+{more_after} more", font=font("DejaVuSans.ttf", 20),
+               fill=(110,110,110))
+
 def to_fb(img):
     if ROTATE == 90:   img = img.rotate(-90, expand=True)   # clockwise
     elif ROTATE == 270: img = img.rotate(90, expand=True)   # counter-clockwise
@@ -385,6 +495,9 @@ def show_connected(ssid=None):
 
 def show_idle(arts, level=0.0, net=None, status=None, now=None):
     to_fb(compose_idle(arts, level, net, status, now=now))
+
+def show_detail(info, art, tracks):
+    to_fb(compose_detail(info, art, tracks))
 
 def panel_to_canvas(fx, fy):
     """Map a touch point in panel pixels (800x480) to portrait canvas (480x800)."""
@@ -459,6 +572,26 @@ if __name__ == "__main__":
         else:
             img = compose_idle(arts, level=0.85, net=net)
             what = f"idle mosaic ({len(arts)} covers)"
+    elif os.environ.get("NP_DETAIL"):
+        # NP_DETAIL previews the album-detail drill-down. NP_DETAIL=none|0 forces
+        # the "Tracklist unavailable" fallback; any other value shows a dummy album
+        # (16 tracks, so the …+N more truncation is exercised) with the heard track
+        # matched by track_id to the apple_id (the feat.-suffix case).
+        info = {"title": "Get Lucky", "artist": "Daft Punk",
+                "album": "Random Access Memories", "year": "2013",
+                "apple_id": "1440857789"}
+        names = ["Give Life Back to Music", "The Game of Love", "Giorgio by Moroder",
+                 "Within", "Instant Crush (feat. Julian Casablancas)",
+                 "Lose Yourself to Dance", "Touch (feat. Paul Williams)",
+                 "Get Lucky (feat. Pharrell Williams & Nile Rodgers)", "Beyond",
+                 "Motherboard", "Fragments of Time", "Doin' It Right", "Contact",
+                 "Horizon", "GLBTM (Studio Outtakes)", "Touch (Reprise)"]
+        tracks = [{"num": i+1, "disc": 1, "title": t, "millis": 0,
+                   "track_id": 1440857781 + i + 1} for i, t in enumerate(names)]
+        if os.environ.get("NP_DETAIL", "").strip().lower() in ("none", "0"):
+            tracks = None
+        img = compose_detail(info, None, tracks)
+        what = "album detail" + (" (no tracklist)" if tracks is None else "")
     else:
         img = compose(title, artist, album="Random Access Memories", year="2013",
                       position=83, duration=225, net=net)
