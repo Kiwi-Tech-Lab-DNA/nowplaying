@@ -20,7 +20,7 @@ Key knobs (in `nowplaying.py` / `np_idle.py`):
 | `IDLE_AFTER` | 3 | consecutive identify misses before flipping to idle |
 | `IDLE_POLL_SECONDS` | 20 | how often idle re-identifies (to catch resumed music) |
 | `CAPTURE_SECONDS` | 10 | mic window per identify (so ~3 × ~12s ≈ 30–45s to flip) |
-| `RECENT_MAX` | 9 | covers kept for the 3×3 mosaic |
+| `RECENT_MAX` | 90 | covers kept (mosaic shows 9/page; swipe left/right for more) |
 | `IDLE_BREATH_SECONDS` | 3 | pulse period |
 
 > Tier 2 (real mic-RMS-driven pulse) is **out of scope** for this pass. The pulse
@@ -36,9 +36,12 @@ venv (PIL/numpy), pointing `NP_FONT_DIR` at wherever DejaVu lives:
 ```bash
 . .venv-preview/bin/activate
 export NP_FONT_DIR=/usr/share/fonts/TTF   # or /usr/share/fonts/truetype/dejavu on the Pi
-NP_IDLE=9 NP_NET=eth  NP_PNG=/tmp/idle-full.png  python3 np_display.py
-NP_IDLE=5 NP_NET=wifi NP_PNG=/tmp/idle-some.png  python3 np_display.py
-NP_IDLE=0             NP_PNG=/tmp/idle-empty.png python3 np_display.py
+NP_IDLE=9  NP_NET=eth  NP_PNG=/tmp/idle-full.png  python3 np_display.py
+NP_IDLE=5  NP_NET=wifi NP_PNG=/tmp/idle-some.png  python3 np_display.py
+NP_IDLE=0              NP_PNG=/tmp/idle-empty.png python3 np_display.py
+# paging: 25 covers = 3 pages; preview page 0 and page 2 (dots show position)
+NP_IDLE=25 NP_PAGE=0   NP_PNG=/tmp/idle-p0.png    python3 np_display.py
+NP_IDLE=25 NP_PAGE=2   NP_PNG=/tmp/idle-p2.png    python3 np_display.py
 ```
 
 Open the PNGs and confirm:
@@ -53,6 +56,9 @@ Open the PNGs and confirm:
 - [ ] `NP_IDLE=0` (empty) shows the **"No music yet / covers you hear will collect
       here"** placeholder instead of a blank grid; pulse + button still present.
 - [ ] `RE-CHECK` button renders identically to the now-playing card.
+- [ ] `NP_IDLE=25 NP_PAGE=0` shows a row of **page dots** below the grid, the first
+      one blue; `NP_PAGE=2` shows the last page (7 covers) with the **third** dot
+      blue. `NP_IDLE=9` (one page) shows **no dots**.
 
 (`NP_IDLE`'s pulse is frozen mid-breath in a PNG — animation is checked on the
 panel in step 8.)
@@ -113,8 +119,28 @@ between is fine.
       tiles of it (consecutive-dedup) — the count grows only on a *new* song.
 - [ ] A song that comes round **again later** (with a different song in between)
       *is* allowed to appear a second time.
-- [ ] After more than 9 distinct songs, the mosaic caps at **9** and drops the
-      oldest.
+- [ ] After more than 9 distinct songs, page dots appear and the 10th spills onto
+      **page 2** (the grid still shows the newest 9; the oldest are a swipe away).
+- [ ] After more than `RECENT_MAX` (90) distinct songs, the ring caps and drops the
+      oldest (the last page never grows past 90 total).
+
+---
+
+## 6b. Swipe paging (the new gesture)
+
+With more than 9 albums remembered (see step 6), on the **recently-played screen**:
+
+1. [ ] **Swipe left** on the mosaic → it pages to **older** covers; the active page
+       dot advances one to the right. Swiping past the last page is a no-op (clamps).
+2. [ ] **Swipe right** → pages back toward newer covers; past page 1 is a no-op.
+3. [ ] A swipe must **not** open an album tile — a horizontal drag pages; only a
+       *tap* (little movement) opens the tile under it.
+4. [ ] On a later page, **tap a tile** → it opens the correct album's detail page
+       (the tapped cover, not page 0's), confirming the page offset is applied.
+5. [ ] While a track plays and you've flipped to the recently-played screen (the
+       now-strip is up), swiping still pages the grid; the strip stays put.
+6. [ ] A **new track** being recognized snaps the mosaic back to **page 1** (the
+       newest album is visible again) — you don't get stranded on an old page.
 
 ---
 

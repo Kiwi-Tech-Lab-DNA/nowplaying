@@ -30,7 +30,7 @@ There is no pytest config and no linter — tests are plain `pytest` over `test_
 
 The central design rule: **rendering/audio/filesystem IO is quarantined from logic so the logic is unit-testable on any machine** (no PIL, numpy, evdev, ALSA, or framebuffer needed). When adding a feature, put the decision/math in a pure module and the IO in the matching heavy one.
 
-- **Pure, dependency-free (stdlib only), have `test_*.py`:** `np_progress.py` (progress-bar timing), `np_idle.py` (recent-plays ring + listening-pulse level), `np_setup.py` (WiFi-QR payload + online/offline decision), `np_silence.py` (RMS + "is it stopped" debounce).
+- **Pure, dependency-free (stdlib only), have `test_*.py`:** `np_progress.py` (progress-bar timing), `np_idle.py` (recent-plays ring + listening-pulse level), `np_pager.py` (recently-played mosaic paging + swipe-gesture classification), `np_setup.py` (WiFi-QR payload + online/offline decision), `np_silence.py` (RMS + "is it stopped" debounce).
 - **Heavy IO, no host-runnable tests:** `np_display.py` (composes the portrait canvas with Pillow, rotates to 800×480, packs RGB565, writes `/dev/fb0`; owns touch→canvas coordinate mapping), `np_store.py` (mirrors the idle ring to disk as JPEG thumbs + a JSON manifest), `np_splash.py`, `recognizer.py` (ALSA `arecord` capture + shazamio; shazamio imported lazily so parsing/duration helpers test without it).
 
 ### The daemon (`nowplaying.py`)

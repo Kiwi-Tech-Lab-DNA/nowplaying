@@ -21,6 +21,7 @@ import np_change
 import np_config
 import np_display
 import np_idle
+import np_pager
 import np_progress
 import np_setup
 import np_silence
@@ -102,13 +103,14 @@ SILENCE_HOLD_SECONDS = float(np_config.get("detection", "silence", "hold_seconds
 SILENCE_DEBUG = bool(np_config.get("debug", "silence", default=False))
 CHANGE_DEBUG = bool(np_config.get("debug", "change", default=False))
 
-# Touch taps, posted by the touch thread and drained by the wait loop. Each item
-# is a region name: "button" (always RE-CHECK, also the detail page's BACK),
+# Touch events, posted by the touch thread and drained by the wait loop. Each item
+# is a region/gesture name: "button" (always RE-CHECK, also the detail page's BACK),
 # "tab_now"/"tab_recent" (select a header tab), "strip" (tap the now-playing strip
-# → the playing album's detail page), or "tile_<n>" (tap mosaic cell n → open that
-# album's detail page, recently-played screen only). A queue (not a bare Event) so the loop
-# can tell the zones apart and wake promptly on any — a view change must re-render
-# without re-identifying.
+# → the playing album's detail page), "tile_<n>" (tap mosaic cell n → open that
+# album's detail page, recently-played screen only), or "swipe_next"/"swipe_prev"
+# (a horizontal drag → page the recently-played mosaic to older/newer covers). A
+# queue (not a bare Event) so the loop can tell the events apart and wake promptly
+# on any — a view/page change must re-render without re-identifying.
 taps = queue.Queue()
 
 # Newest-first [(info, art), …] of recognized tracks, for the idle mosaic. The
@@ -214,6 +216,35 @@ def get_ap_ssid():
     return get_wifi_ssid() or AP_SSID
 
 
+def _dispatch_tap(x, y):
+    """Route a tap at panel (x, y) to its zone's queue item — the zones are
+    disjoint, so the first hit wins. A no-op when the tap lands outside every
+    zone (bare mosaic gaps, dead margins)."""
+    if np_display.in_button(x, y):
+        taps.put("button")
+    elif np_display.in_strip(x, y):
+        taps.put("strip")
+    else:
+        tab = np_display.header_tab(x, y)       # 'now' | 'recent' | None
+        if tab:
+            taps.put("tab_" + tab)
+        else:
+            cell = np_display.mosaic_cell(x, y)  # 0..8, or None off-grid
+            if cell is not None:
+                taps.put(f"tile_{cell}")
+
+
+def _swipe(down, up):
+    """A page swipe ('swipe_next'/'swipe_prev') from a touch's down→up *panel*
+    points, or None when the drag is really a tap. The delta is measured in CANVAS
+    space (the user-facing axis, post-rotation) so a left/right drag on the visible
+    portrait screen pages the mosaic regardless of how the panel is mounted."""
+    cx0, cy0 = np_display.panel_to_canvas(*down)
+    cx1, cy1 = np_display.panel_to_canvas(*up)
+    direction = np_pager.gesture(cx1 - cx0, cy1 - cy0)
+    return ("swipe_" + direction) if direction else None
+
+
 def touch_listener():
     try:
         dev = evdev.InputDevice("/dev/input/event0")
@@ -221,27 +252,24 @@ def touch_listener():
         print("touch: no device:", e)
         return
     x = y = None
+    down = None                                  # finger-down point (panel px)
     for ev in dev.read_loop():
         if ev.type == ecodes.EV_ABS:
             if ev.code in (ecodes.ABS_X, ecodes.ABS_MT_POSITION_X):
                 x = ev.value
             elif ev.code in (ecodes.ABS_Y, ecodes.ABS_MT_POSITION_Y):
                 y = ev.value
-        elif ev.type == ecodes.EV_KEY and ev.code == ecodes.BTN_TOUCH and ev.value == 1:
-            if x is None or y is None:
-                continue
-            if np_display.in_button(x, y):     # the zones are disjoint
-                taps.put("button")
-            elif np_display.in_strip(x, y):
-                taps.put("strip")
-            else:
-                tab = np_display.header_tab(x, y)   # 'now' | 'recent' | None
-                if tab:
-                    taps.put("tab_" + tab)
+        elif ev.type == ecodes.EV_KEY and ev.code == ecodes.BTN_TOUCH:
+            if ev.value == 1:                    # finger down: remember the start
+                down = (x, y) if x is not None and y is not None else None
+            elif ev.value == 0 and down is not None:   # finger up: swipe or tap?
+                up = (x, y) if x is not None and y is not None else down
+                swipe = _swipe(down, up)         # classify the whole drag on release,
+                if swipe:                        # so a horizontal drag pages instead
+                    taps.put(swipe)              # of opening whatever tile it began on
                 else:
-                    cell = np_display.mosaic_cell(x, y)   # 0..8, or None off-grid
-                    if cell is not None:
-                        taps.put(f"tile_{cell}")
+                    _dispatch_tap(*down)
+                down = None
 
 
 def load_art(url):
@@ -332,6 +360,8 @@ def now_playing_loop():
     idle = False
     view = np_view.VIEW_NOW   # the screen the user chose to look at; only matters
                               # while a track plays (idle forces RECENTLY-PLAYED)
+    page = 0                  # which mosaic page the recently-played screen shows;
+                              # swipes step it, a new track resets it to 0 (newest)
     misses = 0
     strikes = 0
     down_strikes = 0
@@ -368,15 +398,27 @@ def now_playing_loop():
             down_strikes += 1
         return down_strikes < DOWN_CONFIRM
 
+    def recent_entries():
+        """The newest-first (info, art) entries backing the recently-played mosaic
+        right now — the now-playing tile dropped when its strip is up. One source of
+        truth that paint() pages over and tile/swipe taps resolve against, so the
+        drawn tiles and the tap targets can never drift."""
+        has_track = info is not None
+        drop = info if np_view.shows_now_strip(view, idle, has_track) else None
+        return np_idle.mosaic_entries(recent, drop)
+
     def paint(status=None):
         """The single render funnel: pick the screen from (view, idle, has-track)
         and draw it. NOW-PLAYING is the full card (or the cold-start 'Listening…'
         placeholder); RECENTLY-PLAYED is the mosaic, carrying either the breathing
         pulse or — when the user flipped here mid-song — a compact now-playing
         strip (tap it to flip back). The strip's track is dropped from the mosaic
-        so its cover never shows twice. `recent`, `net`, and the breath are read
-        live each call so the screen stays fresh between identifies. `status`
-        surfaces the LISTENING/NEW TRACK pill in the button footprint."""
+        so its cover never shows twice. The mosaic shows one 9-cover `page` of the
+        ring (swipe to page), with dots when there's more than one. `recent`, `net`,
+        and the breath are read live each call so the screen stays fresh between
+        identifies. `status` surfaces the LISTENING/NEW TRACK pill in the button
+        footprint."""
+        nonlocal page
         has_track = info is not None
         if np_view.screen(view, idle, has_track) == np_view.VIEW_NOW:
             render(info, art, status=status,
@@ -385,22 +427,32 @@ def now_playing_loop():
         else:
             now = ((info, art, pos if playing else None, dur if playing else None)
                    if np_view.shows_now_strip(view, idle, has_track) else None)
-            np_display.show_idle(np_idle.mosaic_arts(recent, info if now else None),
-                                 level=np_idle.idle_level(time.monotonic()), net=net,
-                                 status=status, now=now)
+            entries = recent_entries()
+            page = np_pager.clamp_page(page, len(entries))   # ring/strip may have shrunk it
+            pages = np_pager.page_count(len(entries))
+            arts = [a for _, a in np_pager.page_slice(entries, page)]
+            np_display.show_idle(arts, level=np_idle.idle_level(time.monotonic()),
+                                 net=net, status=status, now=now,
+                                 page=page, pages=pages)
 
     def handle_tap(region):
-        """Service one touch region against the current view; returns 'recheck'
-        when it's the RE-CHECK button (caller should re-identify now), else 'view'
-        (a tab/strip/tile tap, already handled here). Shared by the inter-identify
-        wait AND the live-listen pump, so a tile/strip tap opens the album page the
-        moment it's touched — even mid-capture — instead of waiting for the listen
-        to finish. Sets `detail_shown` when it opens a modal so a stale post-modal
-        capture can be dropped."""
-        nonlocal view, detail_shown
+        """Service one touch region/gesture against the current view; returns
+        'recheck' when it's the RE-CHECK button (caller should re-identify now), else
+        'view' (a tab/strip/tile tap or a page swipe, already handled here). Shared
+        by the inter-identify wait AND the live-listen pump, so a tile/strip tap (or
+        a swipe) lands the moment it's touched — even mid-capture — instead of
+        waiting for the listen to finish. Sets `detail_shown` when it opens a modal
+        so a stale post-modal capture can be dropped."""
+        nonlocal view, detail_shown, page
         has_track = info is not None
         if region in ("tab_now", "tab_recent"):    # select a tab (re-renders)
             view = np_view.tab_action(region[4:])
+            return "view"
+        if region in ("swipe_next", "swipe_prev"):  # page the recently-played mosaic
+            # only meaningful on the recently-played screen; a swipe on the full
+            # card is a harmless no-op re-render.
+            if np_view.screen(view, idle, has_track) == np_view.VIEW_RECENT:
+                page = np_pager.step(page, region[6:], len(recent_entries()))
             return "view"
         if region == "strip":                       # now-strip → its tracklist
             # the strip stands in for the playing album (whose mosaic tile is
@@ -411,12 +463,12 @@ def now_playing_loop():
                 _detail_screen((info, art))         # modal
             return "view"
         if region.startswith("tile_"):              # mosaic tile → album detail
-            # resolve the tile against the SAME entries paint() drew (the now-
-            # playing tile is dropped during the strip, shifting indices).
+            # resolve the tile against the SAME entries paint() drew, offset by the
+            # current page (the now-playing tile is dropped during the strip,
+            # shifting indices — recent_entries() owns that).
             if np_view.screen(view, idle, has_track) == np_view.VIEW_RECENT:
-                drop = info if np_view.shows_now_strip(view, idle, has_track) else None
-                entries = np_idle.mosaic_entries(recent, drop)
-                n = int(region[5:])
+                entries = recent_entries()
+                n = page * np_pager.PER_PAGE + int(region[5:])
                 if n < len(entries):
                     detail_shown = True
                     _detail_screen(entries[n])      # modal
@@ -496,6 +548,7 @@ def now_playing_loop():
                 info = new
                 np_idle.remember(recent, info, art)   # feed the idle mosaic
                 np_store.save_recent(recent)          # survive a reboot
+                page = 0                              # newest album back on page 0
                 print(f"now playing: {info.get('title')} - {info.get('artist')} "
                       f"(dur={new.get('duration')} off={new.get('offset')})")
                 if beat_start is not None:             # keep the beat visible even
@@ -517,6 +570,7 @@ def now_playing_loop():
             misses += 1
             if not idle and misses >= IDLE_AFTER:
                 idle, playing = True, False   # stop ticking the last song's bar
+                page = 0                      # land the recent screen on newest
 
         # ---- how long until the next identify ----
         if idle:

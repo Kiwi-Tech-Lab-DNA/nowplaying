@@ -9,11 +9,11 @@ misses; this module owns the small bit of state that backs that screen.
 """
 import math
 
-RECENT_MAX = 10          # album covers kept for the 3x3 mosaic — one more than the
-                         # 9 cells on purpose: when a track is playing its tile is
-                         # pulled out to the now-playing strip, so the spare backfills
-                         # the gap and the grid still shows a full 9 (np_display caps
-                         # the draw at 9; mosaic_entries supplies up to 9 after the drop)
+RECENT_MAX = 90          # album covers kept for the recently-played mosaic. The grid
+                         # shows 9 at a time (a 3x3 page); the rest are reachable by
+                         # swiping the mosaic left/right (np_pager pages over the
+                         # newest-first entries mosaic_entries returns). 90 = ten full
+                         # pages of history; np_store mirrors the same cap to disk.
 IDLE_BREATH_SECONDS = 3   # period of the "listening…" pulse, in seconds
 
 

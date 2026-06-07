@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 import np_album
+import np_pager
 import np_progress
 import np_setup
 
@@ -275,9 +276,13 @@ STRIP = (0, STRIP_TOP - 16, CANVAS_W, STRIP_TOP + STRIP_THUMB + 32)  # now-strip
                          # zone (flips back to NOW PLAYING) — full width, a generous
                          # band around the thumbnail + mini progress bar
 
-MOSAIC_COLS = 3          # 3x3 grid of recent covers
+MOSAIC_COLS = 3          # 3x3 grid of recent covers (one page; swipe for more)
 MOSAIC_M = 40            # left/right margin, CANVAS px (matches the cards' `m`)
 MOSAIC_GAP = 12          # gap between cells, CANVAS px
+PAGE_DOTS_Y = 518        # centre of the page-indicator dot row, in the gap between the
+                         # mosaic's bottom and the pulse/now-strip, CANVAS coords
+PAGE_DOT_R = 4           # page-dot radius, CANVAS px
+PAGE_DOT_GAP = 18        # centre-to-centre spacing between page dots, CANVAS px
 
 def _mosaic_cell_rect(n, top=MOSAIC_TOP, cols=MOSAIC_COLS, m=MOSAIC_M, gap=MOSAIC_GAP):
     """(x0,y0,x1,y1) of tile index `n` (row-major, newest-first) in the mosaic
@@ -312,6 +317,21 @@ def mosaic_cell(fx, fy):
         if x0 <= cx <= x1 and y0 <= cy <= y1:
             return n
     return None
+
+def _page_dots(d, page, pages, y=PAGE_DOTS_Y):
+    """A centred row of dots — one per mosaic page, the current one blue — so the
+    swipeable recently-played screen shows where you are and how many pages there
+    are. No-op for a single page (nothing to swipe), so a box with <=9 albums looks
+    exactly as before."""
+    if pages <= 1:
+        return
+    span = (pages - 1) * PAGE_DOT_GAP
+    x0 = CANVAS_W / 2 - span / 2
+    for i in range(pages):
+        cx = x0 + i * PAGE_DOT_GAP
+        fill = TAB_ACTIVE if i == page else (80, 80, 86)
+        d.ellipse((cx - PAGE_DOT_R, y - PAGE_DOT_R, cx + PAGE_DOT_R, y + PAGE_DOT_R),
+                  fill=fill)
 
 def _pulse(d, level):
     """A soft dot that grows and brightens with `level` (0..1) plus a caption, so
@@ -356,10 +376,13 @@ def _now_strip(img, d, info, art, position=None, duration=None, m=40):
             d.rounded_rectangle((bx0, by-3, bx0 + (bx1-bx0)*frac, by+3),
                                 radius=3, fill=(150,170,205))
 
-def compose_idle(arts, level=0.0, net=None, status=None, now=None):
+def compose_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages=1):
     """The RECENTLY PLAYED card: a mosaic of recent covers over the same header +
-    uplink glyph as the now-playing card. `arts` is newest-first PIL covers (None
-    entries dropped); when empty a placeholder explains the blank panel.
+    uplink glyph as the now-playing card. `arts` is the newest-first PIL covers for
+    the *current page* (None entries dropped); when empty a placeholder explains the
+    blank panel. `page`/`pages` drive the page-indicator dots — a row only drawn when
+    there's more than one page (the box has remembered >9 albums and the user can
+    swipe the mosaic to reach older ones).
 
     Below the mosaic it shows one of two things:
     - the breathing 'listening' pulse (`level` 0..1) when no music is playing, or
@@ -373,6 +396,7 @@ def compose_idle(arts, level=0.0, net=None, status=None, now=None):
     arts = [a for a in (arts or []) if a is not None]
     if arts:
         _mosaic(img, arts)
+        _page_dots(d, page, pages)
     else:
         _center(d, 300, "No music yet", font("DejaVuSans-Bold.ttf", 30), (180,180,180))
         _center(d, 348, "covers you hear will collect here",
@@ -503,8 +527,8 @@ def show_connecting(ssid=None):
 def show_connected(ssid=None):
     to_fb(compose_connected(ssid))
 
-def show_idle(arts, level=0.0, net=None, status=None, now=None):
-    to_fb(compose_idle(arts, level, net, status, now=now))
+def show_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages=1):
+    to_fb(compose_idle(arts, level, net, status, now=now, page=page, pages=pages))
 
 def show_detail(info, art, tracks):
     to_fb(compose_detail(info, art, tracks))
@@ -559,29 +583,36 @@ if __name__ == "__main__":
         what = "setup card"
     elif os.environ.get("NP_IDLE"):
         # NP_IDLE=<n> previews the idle mosaic with n dummy covers (NP_IDLE=0 →
-        # the empty-panel placeholder). The pulse is frozen mid-breath here since
-        # a PNG can't animate; on the panel idle_level() drives it live.
+        # the empty-panel placeholder). NP_PAGE=<p> previews a later swipe page (the
+        # page dots show position once n>9). The pulse is frozen mid-breath here
+        # since a PNG can't animate; on the panel idle_level() drives it live.
         try:
             count = int(os.environ.get("NP_IDLE"))
         except ValueError:
             count = 5
+        # enough distinct dummy covers to fill several pages (cycled past 9)
         titles = ["Get Lucky / Daft Punk", "Black Star / Radiohead",
                   "Teardrop / Massive Attack", "Redbone / Childish Gambino",
                   "Svefn-g-englar / Sigur Rós", "Glory Box / Portishead",
                   "Roygbiv / Boards of Canada", "Avril 14th / Aphex Twin",
                   "Strobe / deadmau5"]
-        arts = [placeholder_art(t, 300) for t in titles[:count]]
+        all_arts = [placeholder_art(f"{titles[i % len(titles)]} #{i}", 300)
+                    for i in range(count)]
+        page = int(os.environ.get("NP_PAGE", "0") or "0")
+        pages = np_pager.page_count(len(all_arts))
+        arts = np_pager.page_slice(all_arts, page)
+        page = np_pager.clamp_page(page, len(all_arts))
         # NP_NOW previews the recently-played card *while a track plays*: the
         # compact now-playing strip replaces the pulse (tap the strip to flip back
         # to the full card; the button stays RE-CHECK).
         if os.environ.get("NP_NOW"):
             now = ({"title": title, "artist": artist}, placeholder_art(f"{artist} {title}", 300),
                    83, 225)
-            img = compose_idle(arts, net=net, now=now)
-            what = f"recently-played + now strip ({len(arts)} covers)"
+            img = compose_idle(arts, net=net, now=now, page=page, pages=pages)
+            what = f"recently-played + now strip ({len(all_arts)} covers, page {page+1}/{pages})"
         else:
-            img = compose_idle(arts, level=0.85, net=net)
-            what = f"idle mosaic ({len(arts)} covers)"
+            img = compose_idle(arts, level=0.85, net=net, page=page, pages=pages)
+            what = f"idle mosaic ({len(all_arts)} covers, page {page+1}/{pages})"
     elif os.environ.get("NP_DETAIL"):
         # NP_DETAIL previews the album-detail drill-down. NP_DETAIL=none|0 forces
         # the "Tracklist unavailable" fallback; any other value shows a dummy album
