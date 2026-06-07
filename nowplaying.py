@@ -335,6 +335,8 @@ def now_playing_loop():
     misses = 0
     strikes = 0
     down_strikes = 0
+    detail_shown = False      # an album page was opened during the last listen →
+                              # that capture is stale, so the loop re-identifies
     silence_needed = np_silence.needed_samples(   # consecutive quiet probes = stop
         hold_seconds=SILENCE_HOLD_SECONDS)
 
@@ -387,28 +389,89 @@ def now_playing_loop():
                                  level=np_idle.idle_level(time.monotonic()), net=net,
                                  status=status, now=now)
 
+    def handle_tap(region):
+        """Service one touch region against the current view; returns 'recheck'
+        when it's the RE-CHECK button (caller should re-identify now), else 'view'
+        (a tab/strip/tile tap, already handled here). Shared by the inter-identify
+        wait AND the live-listen pump, so a tile/strip tap opens the album page the
+        moment it's touched — even mid-capture — instead of waiting for the listen
+        to finish. Sets `detail_shown` when it opens a modal so a stale post-modal
+        capture can be dropped."""
+        nonlocal view, detail_shown
+        has_track = info is not None
+        if region in ("tab_now", "tab_recent"):    # select a tab (re-renders)
+            view = np_view.tab_action(region[4:])
+            return "view"
+        if region == "strip":                       # now-strip → its tracklist
+            # the strip stands in for the playing album (whose mosaic tile is
+            # dropped while the strip is up), so this is the only way to reach that
+            # album's detail page. Flipping back to the full card is the NOW tab.
+            if np_view.shows_now_strip(view, idle, has_track):
+                detail_shown = True
+                _detail_screen((info, art))         # modal
+            return "view"
+        if region.startswith("tile_"):              # mosaic tile → album detail
+            # resolve the tile against the SAME entries paint() drew (the now-
+            # playing tile is dropped during the strip, shifting indices).
+            if np_view.screen(view, idle, has_track) == np_view.VIEW_RECENT:
+                drop = info if np_view.shows_now_strip(view, idle, has_track) else None
+                entries = np_idle.mosaic_entries(recent, drop)
+                n = int(region[5:])
+                if n < len(entries):
+                    detail_shown = True
+                    _detail_screen(entries[n])      # modal
+            return "view"
+        return "recheck"                            # button → re-identify now
+
+    def listen(fn):
+        """Run a blocking identify `fn` in a worker thread while keeping the UI
+        live: animate the LISTENING screen and service taps until it finishes, so
+        the mosaic never freezes during the ~Ns capture (the reported bug — a tile
+        tap used to sit dead until 'listening' was done). Only the worker touches
+        the mic, so there's no arecord contention. Returns fn()'s result; RE-CHECK
+        taps are ignored (we're already listening)."""
+        nonlocal detail_shown
+        detail_shown = False
+        result = {"new": None}
+        def worker():
+            try:
+                result["new"] = fn()
+            except Exception as e:
+                print("identify error:", e)
+                result["new"] = None
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        while t.is_alive():
+            paint(status="LISTENING…")              # animates the pulse/bar + pill
+            try:
+                region = taps.get(timeout=TICK_SECONDS)
+            except queue.Empty:
+                continue
+            handle_tap(region)
+        t.join()
+        return result["new"]
+
     reach = reachable()
     net = np_setup.net_glyph(net_kind(), reach)
     while still_online():
         net = np_setup.net_glyph(net_kind(), reach)
-        # ---- identify (blocks for the capture window) ----
-        paint(status="LISTENING…")             # current screen + LISTENING pill
+        # ---- identify (runs in a worker; the UI stays live for taps) ----
         req_start = time.monotonic()
-        try:
-            if idle:
-                # re-acquiring from silence: one longer listen, so a dense track
-                # that a short clip can't fingerprint is still caught — same poll
-                # cadence as before, just a longer window (no extra Shazam calls).
-                new = recognizer.identify(LONG_CAPTURE_SECONDS)
-            else:
-                # short listen first (fast, common case); on a miss while audio is
-                # playing, re-listen longer like the phone app does on hard tracks.
-                new = recognizer.identify_listening(
-                    CAPTURE_SECONDS, LONG_CAPTURE_SECONDS, IDENTIFY_RETRIES,
-                    SILENCE_RMS)
-        except Exception as e:
-            print("identify error:", e)
-            new = None
+        if idle:
+            # re-acquiring from silence: one longer listen, so a dense track
+            # that a short clip can't fingerprint is still caught — same poll
+            # cadence as before, just a longer window (no extra Shazam calls).
+            new = listen(lambda: recognizer.identify(LONG_CAPTURE_SECONDS))
+        else:
+            # short listen first (fast, common case); on a miss while audio is
+            # playing, re-listen longer like the phone app does on hard tracks.
+            new = listen(lambda: recognizer.identify_listening(
+                CAPTURE_SECONDS, LONG_CAPTURE_SECONDS, IDENTIFY_RETRIES,
+                SILENCE_RMS))
+        if detail_shown:
+            # the user opened an album page mid-listen; this capture may be many
+            # seconds stale now → drop it and re-identify fresh next iteration.
+            continue
         if new and new.get("title"):
             # were we showing an actual song card (vs idle/first play)? decides
             # whether the swap gets the brief "NEW TRACK…" hand-off beat below.
@@ -550,30 +613,9 @@ def now_playing_loop():
                 region = taps.get(timeout=min(TICK_SECONDS, left))
             except queue.Empty:
                 continue
-            has_track = info is not None
-            if region in ("tab_now", "tab_recent"):   # select a tab (re-renders)
-                view = np_view.tab_action(region[4:])
-                continue
-            if region == "strip":             # tap the now-strip → its tracklist
-                # the strip stands in for the playing album (whose mosaic tile is
-                # dropped while the strip is up), so this is the only way to reach
-                # that album's detail page. Flipping back to the full card is the
-                # NOW header tab. Guarded: the strip zone is only live when drawn.
-                if np_view.shows_now_strip(view, idle, has_track):
-                    _detail_screen((info, art))   # modal; fall through afterward
-                continue
-            if region.startswith("tile_"):   # tap a mosaic tile → album detail page
-                # only meaningful on the recently-played screen; resolve the tile
-                # against the SAME entries paint() drew (the now-playing tile is
-                # dropped during the strip, shifting indices) so it maps right.
-                if np_view.screen(view, idle, has_track) == np_view.VIEW_RECENT:
-                    drop = info if np_view.shows_now_strip(view, idle, has_track) else None
-                    entries = np_idle.mosaic_entries(recent, drop)
-                    n = int(region[5:])
-                    if n < len(entries):
-                        _detail_screen(entries[n])   # modal; fall through afterward
-                continue
-            break                             # button → RE-CHECK, re-identify now
+            if handle_tap(region) == "recheck":   # button → re-identify now
+                break
+            # tab/strip/tile were serviced (view change or a modal) → keep waiting
 
 
 def main():
