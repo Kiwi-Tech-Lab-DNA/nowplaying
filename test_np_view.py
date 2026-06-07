@@ -29,21 +29,6 @@ def test_tab_action_selects_the_tapped_view():
     assert v.tab_action("recent") == v.VIEW_RECENT
 
 
-# ---- strip_action(): tapping the now-strip flips back to the full card ----
-
-def test_strip_flips_back_to_now_when_strip_is_up():
-    # the strip is only drawn on the recently-played screen during playback;
-    # tapping it returns to the full NOW-PLAYING card.
-    assert v.strip_action(v.VIEW_RECENT, idle=False, has_track=True) == v.VIEW_NOW
-
-
-def test_strip_noop_when_no_strip():
-    # anywhere the strip isn't drawn, a strip tap can't happen — and is a no-op.
-    assert v.strip_action(v.VIEW_NOW, idle=False, has_track=True) == v.VIEW_NOW
-    assert v.strip_action(v.VIEW_RECENT, idle=True, has_track=True) == v.VIEW_RECENT
-    assert v.strip_action(v.VIEW_RECENT, idle=False, has_track=False) == v.VIEW_RECENT
-
-
 # ---- shows_now_strip(): the compact strip replaces the pulse in one state only ----
 
 def test_now_strip_only_on_recent_while_playing():

@@ -15,8 +15,9 @@ This module reconciles the two:
 The header is a two-tab bar — NOW PLAYING (left) and RECENTLY PLAYED (right), the
 active one drawn blue — and tapping a tab selects that view. On the recently-
 played screen during playback a compact now-playing strip replaces the
-"listening" pulse, and tapping that strip jumps back to the full card. The bottom
-button is always RE-CHECK (re-identify), on every screen.
+"listening" pulse, and tapping that strip opens the playing album's detail page
+(the full card is the NOW tab). The bottom button is always RE-CHECK
+(re-identify), on every screen.
 """
 
 VIEW_NOW = "now"        # the full now-playing card
@@ -45,13 +46,6 @@ def tab_action(tab):
     RECENTLY-PLAYED, so a 'now' tap merely pre-selects the card for when music
     resumes — never an error."""
     return VIEW_NOW if tab == "now" else VIEW_RECENT
-
-
-def strip_action(view, idle, has_track):
-    """New `view` after a tap on the now-playing strip — flips back to the full
-    card. The strip is only drawn (and only hittable) on the recently-played
-    screen during playback, so anywhere else this is a no-op."""
-    return VIEW_NOW if shows_now_strip(view, idle, has_track) else view
 
 
 def shows_now_strip(view, idle, has_track):

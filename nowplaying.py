@@ -105,8 +105,8 @@ CHANGE_DEBUG = bool(np_config.get("debug", "change", default=False))
 # Touch taps, posted by the touch thread and drained by the wait loop. Each item
 # is a region name: "button" (always RE-CHECK, also the detail page's BACK),
 # "tab_now"/"tab_recent" (select a header tab), "strip" (tap the now-playing strip
-# to jump back to the card), or "tile_<n>" (tap mosaic cell n → open that album's
-# detail page, recently-played screen only). A queue (not a bare Event) so the loop
+# → the playing album's detail page), or "tile_<n>" (tap mosaic cell n → open that
+# album's detail page, recently-played screen only). A queue (not a bare Event) so the loop
 # can tell the zones apart and wake promptly on any — a view change must re-render
 # without re-identifying.
 taps = queue.Queue()
@@ -270,7 +270,8 @@ def render(info, art, status=None, position=None, duration=None, net=None):
 def _detail_screen(entry):
     """Modal album-detail page for one (info, art) entry: a larger cover + the
     album's tracklist (heard track highlighted), reachable by tapping a tile on the
-    recently-played mosaic.
+    recently-played mosaic — or its now-playing strip, which opens the detail page
+    for the album currently playing.
 
     Renders immediately for instant feedback, then fetches the tracklist (blocking
     but short + cached; None → the card's 'unavailable' note). Stays up until the
@@ -553,8 +554,13 @@ def now_playing_loop():
             if region in ("tab_now", "tab_recent"):   # select a tab (re-renders)
                 view = np_view.tab_action(region[4:])
                 continue
-            if region == "strip":             # tap the now-strip → back to full card
-                view = np_view.strip_action(view, idle, has_track)
+            if region == "strip":             # tap the now-strip → its tracklist
+                # the strip stands in for the playing album (whose mosaic tile is
+                # dropped while the strip is up), so this is the only way to reach
+                # that album's detail page. Flipping back to the full card is the
+                # NOW header tab. Guarded: the strip zone is only live when drawn.
+                if np_view.shows_now_strip(view, idle, has_track):
+                    _detail_screen((info, art))   # modal; fall through afterward
                 continue
             if region.startswith("tile_"):   # tap a mosaic tile → album detail page
                 # only meaningful on the recently-played screen; resolve the tile
