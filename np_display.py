@@ -442,15 +442,25 @@ def compose_detail(info, art, tracks):
     _button(d, label="‹ BACK")
     return img
 
+def _heard_idents(info):
+    """Heard-track identities for this album: the accumulated 'heard' list
+    (np_idle.remember builds it), falling back to the tile's own track for older
+    persisted entries saved before the list existed."""
+    return info.get("heard") or [{"apple_id": info.get("apple_id"),
+                                  "title": info.get("title")}]
+
 def _draw_tracklist(d, info, tracks):
-    """Numbered track rows from DETAIL_BODY_TOP down to the button, the heard row
-    highlighted, windowed (with a '…+N more' tail) when the album is long."""
+    """Numbered track rows from DETAIL_BODY_TOP down to the button, every heard
+    track highlighted, windowed (with a '…+N more' tail) when the album is long."""
     body_bottom = BUTTON[1] - 16
     fits = max(1, (body_bottom - DETAIL_BODY_TOP) // DETAIL_ROW_H)
-    heard = np_album.heard_index(tracks, info.get("title"), info.get("apple_id"))
+    heard = set(np_album.heard_indices(tracks, _heard_idents(info)))
+    # anchor the window (when truncating) on the first heard track so at least it
+    # stays visible; most albums fit and aren't windowed at all.
+    anchor = min(heard) if heard else None
     # reserve a row for the '…+N more' tail when the list won't fully fit
     rows = fits if len(tracks) <= fits else fits - 1
-    start, end, more_after = np_album.tracklist_window(len(tracks), heard, rows)
+    start, end, more_after = np_album.tracklist_window(len(tracks), anchor, rows)
     tf = font("DejaVuSans.ttf", 22)
     nf = font("DejaVuSans-Bold.ttf", 22)
     nx = 40 + 24                     # number/title column (after the ▸ gutter)
@@ -459,7 +469,7 @@ def _draw_tracklist(d, info, tracks):
         t = tracks[i]
         num = t.get("num")
         label = f"{num:>2}.  {t.get('title') or ''}" if num else (t.get("title") or "")
-        is_heard = (i == heard)
+        is_heard = (i in heard)
         rf = nf if is_heard else tf
         if is_heard:
             d.text((40, y), "▸", font=rf, fill=(150,170,205))
@@ -579,7 +589,11 @@ if __name__ == "__main__":
         # matched by track_id to the apple_id (the feat.-suffix case).
         info = {"title": "Get Lucky", "artist": "Daft Punk",
                 "album": "Random Access Memories", "year": "2013",
-                "apple_id": "1440857789"}
+                "apple_id": "1440857789",
+                # several heard tracks (by track_id) → all highlighted
+                "heard": [{"apple_id": "1440857789", "title": "Get Lucky"},
+                          {"apple_id": "1440857785", "title": "Within"},
+                          {"apple_id": "1440857783", "title": "The Game of Love"}]}
         names = ["Give Life Back to Music", "The Game of Love", "Giorgio by Moroder",
                  "Within", "Instant Crush (feat. Julian Casablancas)",
                  "Lose Yourself to Dance", "Touch (feat. Paul Williams)",

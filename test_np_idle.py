@@ -68,6 +68,26 @@ def test_remember_singles_without_album_still_tile_separately():
     assert len(recent) == 2
 
 
+def test_remember_accumulates_heard_tracks_per_album():
+    # several tracks off one album collapse to one tile but each is recorded on
+    # the tile's 'heard' list, so the detail page can highlight all of them.
+    recent = []
+    i.remember(recent, _alb("Track 1", "Kind of Blue"), object())
+    i.remember(recent, _alb("Track 2", "Kind of Blue"), object())
+    i.remember(recent, _alb("Track 1", "Kind of Blue"), object())  # re-heard -> no dup
+    heard = recent[0][0]["heard"]
+    assert [h["title"] for h in heard] == ["Track 1", "Track 2"]    # both, once each
+
+
+def test_remember_heard_dedupes_by_apple_id():
+    recent = []
+    a = {"title": "T", "artist": "A", "album": "Alb", "apple_id": "111"}
+    b = {"title": "T (Remastered)", "artist": "A", "album": "Alb", "apple_id": "111"}
+    i.remember(recent, a, object())
+    i.remember(recent, b, object())                # same apple_id -> one heard entry
+    assert len(recent[0][0]["heard"]) == 1
+
+
 def test_remember_caps_to_cap():
     recent = []
     for n in range(20):

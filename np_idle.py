@@ -29,6 +29,30 @@ def _album_key(info):
     return ("track", artist, (info.get("title") or "").strip().lower())
 
 
+def _heard_ident(info):
+    """The minimal identity used to match a heard track against an album's
+    tracklist later: its Apple id (== iTunes trackId) and title."""
+    return {"apple_id": info.get("apple_id"), "title": info.get("title")}
+
+
+def _same_heard(a, b):
+    """Two heard identities are the same track: by Apple id when both have one,
+    else by case/space-normalized title (so re-hearing one track doesn't pile up
+    duplicates in the heard list)."""
+    if a.get("apple_id") and b.get("apple_id"):
+        return str(a["apple_id"]) == str(b["apple_id"])
+    return (a.get("title") or "").strip().lower() == (b.get("title") or "").strip().lower()
+
+
+def _add_heard(info, ident):
+    """Record `ident` in `info`'s accumulated 'heard' list (de-duped). The list
+    lives on the tile's representative info dict, so np_store persists it for free
+    and the detail page can highlight every heard track off the album."""
+    heard = info.setdefault("heard", [])
+    if not any(_same_heard(h, ident) for h in heard):
+        heard.append(ident)
+
+
 def remember(recent, info, art, cap=RECENT_MAX):
     """Push a just-recognized (info, art) onto the newest-first `recent` ring.
 
@@ -38,18 +62,23 @@ def remember(recent, info, art, cap=RECENT_MAX):
     by album (see _album_key): a track from an album already in the ring moves
     that album's existing tile to the top rather than adding a duplicate cover
     (so a song spanning several identifies, or another track off the same record,
-    never repeats the artwork). The moved tile keeps its first-seen (info, art),
-    so persisted covers don't churn. A brand-new album inserts a tile; trims to
-    `cap`.
+    never repeats the artwork). The moved tile keeps its first-seen (info, art) —
+    so persisted covers don't churn — but every distinct heard track is recorded
+    on that tile's 'heard' list (see _add_heard), so the album-detail page can
+    highlight all of them, not just the first. A brand-new album inserts a tile;
+    trims to `cap`.
     """
     if not info or art is None:
         return
     key = _album_key(info)
+    ident = _heard_ident(info)
     for idx, (existing, _art) in enumerate(recent):
         if _album_key(existing) == key:
+            _add_heard(existing, ident)             # note this track as heard
             if idx:
                 recent.insert(0, recent.pop(idx))   # move existing tile to top
             return
+    _add_heard(info, ident)
     recent.insert(0, (info, art))
     del recent[cap:]
 

@@ -82,6 +82,21 @@ def heard_index(tracks, heard_title, heard_track_id=None):
     return None
 
 
+def heard_indices(tracks, heard):
+    """The indices in `tracks` of every track the listener has heard off this
+    album, sorted ascending. `heard` is an iterable of identity dicts shaped
+    {'apple_id', 'title'} (the daemon accumulates one per distinct heard track);
+    each is matched through heard_index (track_id first, then title), and the
+    matches are de-duped — so the detail page highlights all heard tracks, not
+    just the last one. Empty/None `heard` → []."""
+    out = set()
+    for h in (heard or []):
+        i = heard_index(tracks, (h or {}).get("title"), (h or {}).get("apple_id"))
+        if i is not None:
+            out.add(i)
+    return sorted(out)
+
+
 def tracklist_window(n_tracks, heard_idx, max_rows):
     """Pick the visible slice of a tracklist that fits `max_rows` rows.
 

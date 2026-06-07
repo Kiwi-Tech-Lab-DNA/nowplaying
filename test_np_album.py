@@ -117,6 +117,30 @@ def test_heard_index_no_match_returns_none():
     assert na.heard_index(tracks, "", 99999999) is None
 
 
+# ---- heard_indices: highlight every heard track, not just one ----
+
+def test_heard_indices_collects_all_heard():
+    tracks = na.parse_tracklist(_itunes_lookup())     # ids collection+1..13
+    heard = [{"apple_id": 1440857789, "title": "x"},   # Get Lucky -> idx 7 (by id)
+             {"apple_id": None, "title": "Within"},     # by title -> idx 3
+             {"apple_id": 1440857783, "title": "y"}]    # The Game of Love -> idx 1
+    assert na.heard_indices(tracks, heard) == [1, 3, 7]   # sorted, de-duped
+
+
+def test_heard_indices_dedupes_and_skips_misses():
+    tracks = na.parse_tracklist(_itunes_lookup())
+    heard = [{"apple_id": None, "title": "Get Lucky"},        # idx 7
+             {"apple_id": 1440857789, "title": "Get Lucky"},  # same track -> dup
+             {"apple_id": None, "title": "Not On This Album"}]  # miss -> skipped
+    assert na.heard_indices(tracks, heard) == [7]
+
+
+def test_heard_indices_empty():
+    tracks = na.parse_tracklist(_itunes_lookup())
+    assert na.heard_indices(tracks, []) == []
+    assert na.heard_indices(tracks, None) == []
+
+
 # ---- tracklist_window ----
 
 def test_window_no_truncation_shows_everything():
