@@ -365,6 +365,9 @@ def now_playing_loop():
     misses = 0
     strikes = 0
     down_strikes = 0
+    idle_quiet = False        # while idle, is the room currently silent? gates the
+                              # Shazam poll (a quiet room has nothing to identify) and
+                              # tracks the silent⇄audible edge for a single log line
     detail_shown = False      # an album page was opened during the last listen →
                               # that capture is stale, so the loop re-identifies
     silence_needed = np_silence.needed_samples(   # consecutive quiet probes = stop
@@ -510,10 +513,31 @@ def now_playing_loop():
         # ---- identify (runs in a worker; the UI stays live for taps) ----
         req_start = time.monotonic()
         if idle:
-            # re-acquiring from silence: one longer listen, so a dense track
-            # that a short clip can't fingerprint is still caught — same poll
-            # cadence as before, just a longer window (no extra Shazam calls).
-            new = listen(lambda: recognizer.identify(LONG_CAPTURE_SECONDS))
+            # A truly silent room has nothing to recognize, so don't burn a Shazam
+            # call into it — gate the network identify behind a cheap *local* mic
+            # probe (the same np_silence machinery the wait loop uses). Below the
+            # audible floor: skip the call, just keep probing cheaply until sound
+            # returns. This is what stops an overnight-silent box from polling
+            # Shazam every ~20s forever. Speech-safe: idle flips on recognition
+            # *misses*, not silence, so a talking-head video (audible, non-music)
+            # stays above the floor and keeps polling exactly as before — only a
+            # genuinely quiet room pauses. An empty probe (mic read failed) counts
+            # as audible so a flaky mic degrades to polling, never phantom-silence.
+            pcm = recognizer.capture_pcm(np_silence.SILENCE_SAMPLE_SECONDS)
+            quiet = bool(pcm) and np_silence.is_silence(
+                np_silence.rms_s16le(pcm), floor=SILENCE_RMS)
+            if quiet != idle_quiet:                # log only the silent⇄audible edge
+                print("idle: room went silent → pausing Shazam polls until sound returns"
+                      if quiet else "idle: sound is back → resuming identify")
+                idle_quiet = quiet
+            if quiet:
+                detail_shown = False               # no capture ran → nothing stale
+                new = None                         # treated as a miss; stays idle
+            else:
+                # re-acquiring from silence: one longer listen, so a dense track
+                # that a short clip can't fingerprint is still caught — same poll
+                # cadence as before, just a longer window (no extra Shazam calls).
+                new = listen(lambda: recognizer.identify(LONG_CAPTURE_SECONDS))
         else:
             # short listen first (fast, common case); on a miss while audio is
             # playing, re-listen longer like the phone app does on hard tracks.
@@ -532,6 +556,7 @@ def now_playing_loop():
                 view = np_view.VIEW_NOW       # music resumed after a stop → snap
                                               # back to the full card for the new song
             misses, idle = 0, False           # music is back → leave idle
+            idle_quiet = False                # reset the silent-room edge tracker
             changed = (new.get("title"), new.get("artist")) != \
                       ((info or {}).get("title"), (info or {}).get("artist"))
             if changed:
