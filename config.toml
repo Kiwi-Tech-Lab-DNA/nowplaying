@@ -70,7 +70,7 @@ silence = false       # default false
 [visualizer]
 # Display 2 — the HUB75 LED-matrix spectrum visualizer (np_matrix.py + np_viz.py),
 # a separate process from the now-playing screen. See docs/led-visualizer.md.
-mode = 8              # 1..10; see np_viz.MODE_NAMES (8 = Fine Spectrum). default 8
+mode = 10             # 1..10; see np_viz.MODE_NAMES (10 = Album Embers). default 8
 gain = 1.0            # spectrum amplification (the songid Gain slider). default 1.0
 brightness = 1.0      # software dim of the rendered colors, 0..1. default 1.0
 fps = 30.0            # render/redraw cap. default 30
