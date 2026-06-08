@@ -36,6 +36,31 @@ _DURATION_TIMEOUT = 4  # seconds; never block recognition on this lookup
 _TRACKLIST_CACHE = {}
 
 
+def set_capture_gain():
+    """Raise the mic's ALSA capture level at startup, from config.toml [audio].
+
+    C-Media USB mics (the product mic) power up near 0% capture gain, which the
+    daemon hears as silence — it then parks in the silence-gated "room silent"
+    state and never identifies. ALSA mixer state isn't persisted across a reboot
+    or re-plug, so we re-apply on every start. Best-effort: a wrong control name
+    or missing amixer must degrade to a no-op, never stop the daemon launching.
+    """
+    gain = np_config.get("audio", "mic_gain", default="100%")
+    if not gain:                          # "" explicitly disables mixer management
+        return
+    control = np_config.get("audio", "mic_control", default="Mic")
+    card = MIC.split("CARD=", 1)[1].split(",", 1)[0] if "CARD=" in MIC else "Device"
+    try:
+        r = subprocess.run(["amixer", "-c", card, "sset", control, str(gain)],
+                           capture_output=True, text=True, check=False)
+        if r.returncode == 0:
+            print(f"mic gain: set {control} on card {card} to {gain}")
+        else:
+            print(f"mic gain: amixer returned {r.returncode} ({r.stderr.strip()})")
+    except Exception as e:
+        print("mic gain: skipped (amixer failed):", e)
+
+
 def capture(seconds, path):
     subprocess.run(
         ["arecord", "-D", MIC, "-f", "S16_LE", "-r", "44100", "-c", "1",

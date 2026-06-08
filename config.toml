@@ -14,6 +14,13 @@
 # desktop BRIO was the old dev default. Override per-session for calibration with
 # the NP_MIC env var (e.g. NP_MIC=plughw:CARD=Other,DEV=0 python3 np_silence.py).
 mic = "plughw:CARD=Device,DEV=0"   # default plughw:CARD=Device,DEV=0
+# The Adafruit/C-Media USB mic powers up with its ALSA capture level near 0% — too
+# quiet for the room mic, so every probe reads as silence and the daemon parks in
+# "room silent". ALSA mixer state isn't persisted across reboot/replug, so the
+# daemon re-applies this level on every start (amixer sset on the mic's card).
+# Set "" to leave the mixer untouched (e.g. a mic with its own fixed gain).
+mic_gain = "100%"                  # default 100%
+mic_control = "Mic"                # ALSA capture control name; default "Mic"
 
 [identify]
 # First listen for each identification — short so an easy track matches fast and

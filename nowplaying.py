@@ -245,9 +245,30 @@ def _swipe(down, up):
     return ("swipe_" + direction) if direction else None
 
 
+def _find_touch_device():
+    """The touchscreen, located by capability (EV_ABS with ABS_X/ABS_Y) rather
+    than a fixed /dev/input/eventN. USB devices renumber the event nodes — the
+    C-Media USB mic registers an HID keyboard and grabs event0, pushing the panel
+    to event1 — so a hardcoded path silently binds to the wrong device and touch
+    goes dead. Falls back to event0 if nothing advertises absolute axes."""
+    for path in evdev.list_devices():
+        try:
+            dev = evdev.InputDevice(path)
+        except Exception:
+            continue
+        abs_codes = [c if isinstance(c, int) else c[0]
+                     for c in dev.capabilities().get(ecodes.EV_ABS, [])]
+        if ecodes.ABS_X in abs_codes and ecodes.ABS_Y in abs_codes:
+            print(f"touch: using {path} ({dev.name})")
+            return dev
+        dev.close()
+    print("touch: no ABS device found; falling back to event0")
+    return evdev.InputDevice("/dev/input/event0")
+
+
 def touch_listener():
     try:
-        dev = evdev.InputDevice("/dev/input/event0")
+        dev = _find_touch_device()
     except Exception as e:
         print("touch: no device:", e)
         return
@@ -698,6 +719,7 @@ def now_playing_loop():
 
 
 def main():
+    recognizer.set_capture_gain()             # USB mic powers up muted; un-mute it
     threading.Thread(target=touch_listener, daemon=True).start()
     recent[:] = np_store.load_recent()        # repopulate the mosaic from last run
     print(f"now-playing daemon up ({len(recent)} recent covers restored)")
