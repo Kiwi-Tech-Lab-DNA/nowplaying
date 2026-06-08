@@ -43,15 +43,19 @@ echo "==> [3/6] python venv (reuses apt numpy/PIL/evdev) + pip deps"
 "${SSH[@]}" "$HOST" 'test -d ~/now-playing/venv || python3 -m venv --system-site-packages ~/now-playing/venv; \
   ~/now-playing/venv/bin/pip install -q -r ~/now-playing/requirements.txt'
 
-echo "==> [4/6] systemd units (prep + splash + app + keyfile cleanup) + console/sudo hardening"
+echo "==> [4/6] systemd units (prep + splash + app + keyfile cleanup) + ALSA dsnoop + console/sudo hardening"
 "${SCP[@]}" systemd/nowplaying-prep.service systemd/nowplaying-splash.service \
-            systemd/nowplaying.service systemd/nm-keyfile-cleanup.service "$HOST:/tmp/"
+            systemd/nowplaying.service systemd/nm-keyfile-cleanup.service asound.conf "$HOST:/tmp/"
 "${SSH[@]}" "$HOST" 'sudo cp /tmp/nowplaying-prep.service /tmp/nowplaying-splash.service \
     /tmp/nowplaying.service /tmp/nm-keyfile-cleanup.service /etc/systemd/system/ && \
-  rm -f /tmp/nowplaying-*.service /tmp/nm-keyfile-cleanup.service && \
+  sudo cp /tmp/asound.conf /etc/asound.conf && \
+  rm -f /tmp/nowplaying-*.service /tmp/nm-keyfile-cleanup.service /tmp/asound.conf && \
   sudo systemctl daemon-reload && \
   sudo systemctl enable nowplaying-prep.service nowplaying-splash.service nowplaying.service \
     nm-keyfile-cleanup.service'
+# /etc/asound.conf defines the `dsnoop` mic share so the recognizer and the LED
+# visualizer can capture the one USB mic simultaneously (see asound.conf). It's a
+# static system file, so it bakes into the read-only root before harden.sh locks.
 # Persist passwordless sudo (Imager/cloud-init can drop it after the first reboot,
 # which breaks re-provisioning + harden.sh), and keep the Linux console, its login
 # prompt, and the blinking cursor OFF the panel framebuffer (the app owns /dev/fb0).
