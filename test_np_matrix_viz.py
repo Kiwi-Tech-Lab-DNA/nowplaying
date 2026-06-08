@@ -1,0 +1,73 @@
+"""Equivalence tests: np_matrix.VizRenderer (numpy) must match np_viz.render.
+
+np_viz is the stdlib-only *reference* renderer the visuals are specified against
+(test_np_viz.py). VizRenderer is the vectorized numpy twin that actually drives
+the panel — it has to produce the same frame, modulo +-1/255 float rounding at
+channel boundaries. These tests need numpy (the same dep np_matrix's live path
+needs) but no PIL/mic/matrix.
+
+Run on the host with numpy:
+    python3 -m pytest test_np_matrix_viz.py
+    # or the inline runner (no pytest):
+    python3 -c "import inspect,test_np_matrix_viz as t; \
+[f() for n,f in inspect.getmembers(t,inspect.isfunction) if n.startswith('test_')]"
+"""
+import np_matrix
+import np_viz
+
+
+def _max_diff(a, b):
+    assert len(a) == len(b)
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+def _check(levels, mode, gain=1.0, brightness=1.0,
+           art0=np_viz.ART_DEFAULT0, art1=np_viz.ART_DEFAULT1):
+    ref = np_viz.render(levels, mode=mode, gain=gain, brightness=brightness,
+                        art0=art0, art1=art1)
+    got = np_matrix.VizRenderer(mode, gain=gain, brightness=brightness,
+                                art0=art0, art1=art1).render(levels)
+    assert len(got) == len(ref) == np_viz.WIDTH * np_viz.HEIGHT * 3
+    d = _max_diff(ref, got)
+    assert d <= 1, f"mode {mode} gain {gain} bri {brightness}: max channel diff {d}"
+
+
+def test_matches_reference_all_modes():
+    levels = np_viz.demo_spectrum()
+    for mode in np_viz.MODE_NAMES:
+        _check(levels, mode)
+
+
+def test_matches_on_silence_and_full():
+    silent = [0.0] * np_viz.AUDIO_SZ
+    full = [1.0] * np_viz.AUDIO_SZ
+    for mode in np_viz.MODE_NAMES:
+        _check(silent, mode)
+        _check(full, mode)
+
+
+def test_matches_across_phases():
+    # several "moving" spectra so head-dot / argmax / glow boundaries get exercised
+    for k in range(6):
+        levels = np_viz.log_gravity(np_viz.demo_spectrum(phase=k * 0.7))
+        for mode in np_viz.MODE_NAMES:
+            _check(levels, mode)
+
+
+def test_matches_with_gain_and_brightness():
+    levels = np_viz.demo_spectrum()
+    for mode in np_viz.MODE_NAMES:
+        _check(levels, mode, gain=0.5)
+        _check(levels, mode, gain=2.0)
+        _check(levels, mode, brightness=0.4)
+
+
+def test_album_embers_matches_with_art_color():
+    levels = np_viz.demo_spectrum()
+    _check(levels, 10, art0=(0.0, 0.2, 1.0), art1=(0.1, 0.0, 0.8))
+
+
+def test_render_returns_bytes():
+    levels = np_viz.demo_spectrum()
+    out = np_matrix.VizRenderer(8).render(levels)
+    assert isinstance(out, (bytes, bytearray))

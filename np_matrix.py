@@ -25,6 +25,7 @@ texture carried — so np_viz sees the same spectrum shape it did in the browser
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import np_config
@@ -75,6 +76,267 @@ class Spectrum:
             self.proc.terminate()
         except Exception:
             pass
+
+
+# --- capture thread: drain the mic regardless of render speed ---------------
+
+class SpectrumReader(threading.Thread):
+    """Pumps the mic on its own thread so the render loop never gates capture.
+
+    `arecord` streams PCM at a fixed rate; one FFT_SIZE window is ~46 ms
+    (2048/44.1 kHz). If the render loop read the mic inline (as it used to) and a
+    frame took longer than that to draw, arecord's buffer overflowed -> repeated
+    `overrun!!!` and jumpy output. This thread does nothing but read()+bin into a
+    "latest levels" slot at the audio cadence, so the pipe is always drained; the
+    render loop samples the slot at its own pace (dropping/repeating frames as
+    needed) and overruns can't happen however slow a frame is.
+
+    Gravity lives here too (log_gravity is per-read state): keeping it on the
+    audio cadence means bar fall-off stays correct regardless of render FPS.
+    """
+
+    def __init__(self, spec):
+        super().__init__(daemon=True)
+        self.spec = spec
+        self._lock = threading.Lock()
+        self._levels = [0.0] * np_viz.AUDIO_SZ
+        self._ended = False
+        self._stop = False
+
+    def run(self):
+        levels = [0.0] * np_viz.AUDIO_SZ
+        while not self._stop:
+            freq = self.spec.read()
+            if freq is None:                       # mic stream ended/closed
+                with self._lock:
+                    self._ended = True
+                return
+            levels = np_viz.log_gravity(freq, prev=levels)
+            with self._lock:
+                self._levels = levels
+
+    def snapshot(self):
+        """(latest levels list, stream_ended bool) for the render loop."""
+        with self._lock:
+            return self._levels, self._ended
+
+    def close(self):
+        self._stop = True
+        self.spec.close()
+
+
+# --- vectorized renderer: numpy twin of np_viz.render -----------------------
+
+def _vfract(np, x):
+    return x - np.floor(x)
+
+
+def _vhash(np, x, y):
+    return _vfract(np, np.sin(x * 127.1 + y * 311.7) * 43758.5453)
+
+
+def _vsmoothstep(np, e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _vhsv2rgb(np, h, s, v):
+    """Vectorized np_viz.hsv2rgb; h may be an array, s/v scalar or array."""
+    def chan(n):
+        return np.clip(np.abs(((h * 6.0 + n) % 6.0) - 3.0) - 1.0, 0.0, 1.0)
+    c = (chan(0.0), chan(4.0), chan(2.0))
+    return tuple(v * (1.0 + (ci - 1.0) * s) for ci in c)
+
+
+def _vaudio_read(np, lv, idx):
+    """Vectorized np_viz.audio_read: LINEAR + CLAMP_TO_EDGE sample of lv at idx
+    (idx an array in [0,1]); lv is the 1-D processed-spectrum array."""
+    n = lv.shape[0]
+    if n == 0:
+        return np.zeros_like(np.asarray(idx, dtype=float))
+    x = np.clip(idx, 0.0, 1.0)
+    pos = x * n - 0.5                              # texel centers at (i+0.5)/n
+    i0 = np.floor(pos)
+    frac = pos - i0
+    i0i = i0.astype(np.intp)
+    a = lv[np.clip(i0i, 0, n - 1)]
+    b = lv[np.clip(i0i + 1, 0, n - 1)]
+    return a + (b - a) * frac
+
+
+class VizRenderer:
+    """Vectorized numpy twin of np_viz.render for the live-panel hot path.
+
+    np_viz.render loops over every LED in pure Python — fine on a host, too slow
+    on a Pi 3 at panel resolution (2048 LEDs x trig/frame). This computes the
+    whole w*h*3 frame with numpy array ops, matching np_viz byte-for-byte (modulo
+    +-1/255 float rounding). np_viz stays the stdlib-only *reference* the tests
+    pin (test_np_viz.py); this is the parallel fast path the perf handoff asked
+    for, and equivalence is checked in test_np_matrix_viz.py.
+
+    mode/gain/brightness/art are fixed for a run, so every audio-independent grid
+    (cell indices, masks, per-cell hashes, hues) is precomputed once in __init__
+    and only the audio-reactive arithmetic runs per frame.
+    """
+
+    def __init__(self, mode, gain=1.0, brightness=1.0,
+                 art0=np_viz.ART_DEFAULT0, art1=np_viz.ART_DEFAULT1,
+                 w=np_viz.WIDTH, h=np_viz.HEIGHT):
+        import numpy as np                          # lazy: host preview needs none
+        self.np = np
+        self.mode = mode
+        self.gain = gain
+        self.brightness = brightness
+        self.art0, self.art1 = art0, art1
+        self.w, self.h = w, h
+        self._precompute()
+
+    def _precompute(self):
+        np = self.np
+        v = np_viz
+        w, h = self.w, self.h
+        COLS, ROWS, FD, M = v.COLS, v.ROWS, v.FINE_DENSITY, v.CELL_MARGIN
+
+        PX, PY = np.meshgrid(np.arange(w), np.arange(h))   # each (h, w)
+        X = PX + 0.5
+        Y = (h - 1 - PY) + 0.5                             # flip: shader y is up
+
+        cell_w, cell_h = w / COLS, h / ROWS
+        self.col = np.floor(X / cell_w).astype(np.intp)
+        self.row = np.floor(Y / cell_h).astype(np.intp)
+        self.in_range = ((self.col >= 0) & (self.col < COLS) &
+                         (self.row >= 0) & (self.row < ROWS))
+
+        fx, fy = _vfract(np, X / cell_w), _vfract(np, Y / cell_h)
+        # coarse modes 1-4 and snake (mode 5) share this cell-margin test
+        self.cell_margin = ((fx < M) | (fx > 1.0 - M) |
+                            (fy < M) | (fy > 1.0 - M))
+        self.hue_col = (self.col / (COLS - 1)) * v.HUE_MAX
+        self.coarse_idx = (self.col + 0.5) / COLS
+
+        # fine-cell grid (modes 6-10)
+        dimx, dimy = COLS * FD, ROWS * FD
+        cw, ch = w / dimx, h / dimy
+        self.dimx, self.dimy = dimx, dimy
+        self.cx = np.floor(X / cw).astype(np.intp)
+        self.cy = np.floor(Y / ch).astype(np.intp)
+        gx, gy = _vfract(np, X / cw), _vfract(np, Y / ch)
+        self.fine_visible = ~((gx < M) | (gx > 1.0 - M) |
+                              (gy < M) | (gy > 1.0 - M))
+
+        # per-cell static noise/hue used by the fine + snake modes
+        cx, cy = self.cx, self.cy
+        self.fbin = _vhash(np, cx, cy)
+        self.thr = v.EMBER_THRESHOLD * (0.5 + _vhash(np, cx + 7.0, cy + 7.0))
+        self.confetti_hue = _vhash(np, cx + 3.0, cy + 3.0)
+        self.art_pick = _vhash(np, cx + 11.0, cy + 11.0) < 0.5
+        self.col_frac = (cx + 0.5) / dimx
+        self.fx2, self.fy2 = cx / dimx, cy / dimy
+
+    def render(self, levels):
+        """levels -> packed RGB bytes (w*h*3, row-major top-left), like
+        np_viz.render but returning `bytes` ready for Image.frombytes."""
+        np = self.np
+        v = np_viz
+        lv = np.asarray(levels, dtype=float)
+        g, mode, h, w = self.gain, self.mode, self.h, self.w
+        ROWS = v.ROWS
+
+        if mode in (1, 2, 3, 4):                            # COARSE BARS
+            val = np.clip(_vaudio_read(np, lv, self.coarse_idx) * g, 0.0, 1.0)
+            lit_rows = val * ROWS
+            lit = self.row < lit_rows
+            if mode == 1:                                   # RAINBOW
+                cr, cg, cb = _vhsv2rgb(np, self.hue_col, 1.0, 1.0)
+            elif mode == 2:                                 # CLASSIC VU
+                f = np.clip(self.row / (ROWS - 1), 0.0, 1.0)
+                cr, cg, cb = _vhsv2rgb(np, 0.33 + (0.0 - 0.33) * f, 1.0, 1.0)
+            elif mode == 3:                                 # MONO
+                cr, cg, cb = v.MONO_COLOR
+            else:                                           # PEAK DOTS
+                top = self.row == (np.ceil(lit_rows) - 1)
+                hr, hg, hb = _vhsv2rgb(np, self.hue_col, 1.0, 1.0)
+                cr = np.where(top, 1.0, hr * 0.45)
+                cg = np.where(top, 1.0, hg * 0.45)
+                cb = np.where(top, 1.0, hb * 0.45)
+            R, G, B = self._with_base(np, lit, cr, cg, cb, v.EMBER_BASE)
+            black = self.cell_margin | ~self.in_range
+
+        elif mode == 5:                                     # SNAKE
+            COLS = v.COLS
+            sa = _vaudio_read(np, lv, (np.arange(COLS) + 0.5) / COLS)
+            slvl = np.clip(sa * g, 0.0, 1.0)
+            s_col = (ROWS - 1) * 0.5 + (slvl - v.SNAKE_BASE) * ROWS * v.SNAKE_WEAVE
+            col = self.col
+            s_h = s_col[col]
+            thick = 0.5 + 0.5 * np.abs(s_col[np.minimum(col + 1, COLS - 1)] -
+                                       s_col[np.maximum(col - 1, 0)])
+            dist = np.abs(self.row - s_h)
+            on = dist <= thick
+            head_col = int(np.argmax(sa))
+            cr, cg, cb = _vhsv2rgb(np, (col / (COLS - 1)) * v.HUE_MAX, 1.0, 1.0)
+            R, G, B = self._with_base(np, on, cr, cg, cb, v.EMBER_BASE)
+            head = on & (col == head_col) & (dist <= 0.9)
+            R, G, B = (np.where(head, 1.0, R), np.where(head, 1.0, G),
+                       np.where(head, 1.0, B))
+            black = self.cell_margin | ~self.in_range
+
+        else:                                               # FINE CELLS 6-10
+            if mode == 6:                                   # EMBERS
+                e = np.clip(_vaudio_read(np, lv, self.fbin) * g, 0.0, 1.0)
+                glow = _vsmoothstep(np, self.thr, 1.0, e)
+                hot = ((1.0, 0.25, 0.0), (1.0, 0.95, 0.75))
+                hr, hg, hb = (a + (b - a) * glow for a, b in zip(*hot))
+                R, G, B = (eb + (hc - eb) * glow for eb, hc in
+                           zip(v.EMBER_BASE, (hr, hg, hb)))
+            elif mode == 7:                                 # CONFETTI
+                e = np.clip(_vaudio_read(np, lv, self.fbin) * g, 0.0, 1.0)
+                glow = _vsmoothstep(np, v.CONFETTI_THRESHOLD, 1.0, e)
+                tr, tg, tb = _vhsv2rgb(np, self.confetti_hue, 1.0, 1.0)
+                R, G, B = (eb + (tc - eb) * glow for eb, tc in
+                           zip(v.EMBER_BASE, (tr, tg, tb)))
+            elif mode == 8:                                 # FINE SPECTRUM
+                slit = np.clip(_vaudio_read(np, lv, self.col_frac) * g,
+                               0.0, 1.0) * self.dimy
+                hr, hg, hb = _vhsv2rgb(np, self.col_frac * v.HUE_MAX, 1.0, 1.0)
+                on = self.cy < slit
+                R = np.where(on, hr, v.EMBER_BASE[0])
+                G = np.where(on, hg, v.EMBER_BASE[1])
+                B = np.where(on, hb, v.EMBER_BASE[2])
+            elif mode == 9:                                 # PLASMA
+                bass = max(0.0, min(1.0, v.audio_read(levels, 0.06) * g))
+                lvl = max(0.0, min(1.0, v.audio_read(levels, 0.45) * g))
+                hue = _vfract(np, 0.5 + 0.5 * np.sin(
+                    self.fx2 * v.PLASMA_SCALE +
+                    self.fy2 * v.PLASMA_SCALE * 0.6 + bass * v.PLASMA_FLOW))
+                R, G, B = _vhsv2rgb(np, hue, 1.0, 0.35 + 0.65 * lvl)
+            else:                                           # 10: ALBUM EMBERS
+                e = np.clip(_vaudio_read(np, lv, self.fbin) * g, 0.0, 1.0)
+                glow = _vsmoothstep(np, self.thr, 1.0, e)
+                R = self._ember_chan(np, glow, self.art0[0], self.art1[0])
+                G = self._ember_chan(np, glow, self.art0[1], self.art1[1])
+                B = self._ember_chan(np, glow, self.art0[2], self.art1[2])
+            black = ~self.fine_visible | ~self.in_range
+
+        R = np.where(black, 0.0, R)
+        G = np.where(black, 0.0, G)
+        B = np.where(black, 0.0, B)
+        frame = np.stack(np.broadcast_arrays(R, G, B), axis=-1) * self.brightness
+        return (np.clip(frame, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8).tobytes()
+
+    @staticmethod
+    def _with_base(np, mask, cr, cg, cb, base):
+        """Lit pixels take (cr,cg,cb); the rest glow `base` (EMBER_BASE)."""
+        return (np.where(mask, cr, base[0]),
+                np.where(mask, cg, base[1]),
+                np.where(mask, cb, base[2]))
+
+    def _ember_chan(self, np, glow, a0, a1):
+        """Mode 10 one-channel ember: pick art color per cell, glow to hot tip."""
+        base = np.where(self.art_pick, a0, a1)
+        hot = base + (base + (1.0 - base) * 0.65 - base) * glow   # mix(c, mix(c,1,.65), glow)
+        dark = base * 0.05
+        return dark + (hot - dark) * glow
 
 
 # --- config -----------------------------------------------------------------
@@ -153,27 +415,27 @@ def _run_panel():
     canvas = matrix.CreateFrameCanvas()
 
     mic = np_config.get("audio", "mic", default="plughw:CARD=Device,DEV=0")
-    spec = Spectrum(mic)
-    levels = [0.0] * np_viz.AUDIO_SZ
+    reader = SpectrumReader(Spectrum(mic))
+    reader.start()
+    renderer = VizRenderer(cfg["mode"], gain=cfg["gain"],
+                           brightness=cfg["brightness"],
+                           w=cfg["cols"], h=cfg["rows"])
     frame_dt = 1.0 / max(cfg["fps"], 1.0)
     print(f"visualizer up: mode {cfg['mode']} ({np_viz.MODE_NAMES[cfg['mode']]}), "
           f"{cfg['cols']}x{cfg['rows']} via {cfg['mapping']}")
     try:
         while True:
             t0 = time.monotonic()
-            freq = spec.read()
-            if freq is None:
+            levels, ended = reader.snapshot()
+            if ended:                              # mic stream gone
                 break
-            levels = np_viz.log_gravity(freq, prev=levels)
-            buf = np_viz.render(levels, mode=cfg["mode"], gain=cfg["gain"],
-                               brightness=cfg["brightness"],
-                               w=cfg["cols"], h=cfg["rows"])
-            img = Image.frombytes("RGB", (cfg["cols"], cfg["rows"]), bytes(buf))
+            img = Image.frombytes("RGB", (cfg["cols"], cfg["rows"]),
+                                  renderer.render(levels))
             canvas.SetImage(img)
             canvas = matrix.SwapOnVSync(canvas)
             time.sleep(max(0.0, frame_dt - (time.monotonic() - t0)))
     finally:
-        spec.close()
+        reader.close()
 
 
 def main():
