@@ -22,6 +22,7 @@ Blackman window, magnitude normalised by FFT size, EMA-smoothed by
 `smoothing`, then dB-scaled between `min_db`/`max_db` to the 0..1 the shader's
 texture carried — so np_viz sees the same spectrum shape it did in the browser.
 """
+import json
 import os
 import subprocess
 import sys
@@ -339,6 +340,105 @@ class VizRenderer:
         return dark + (hot - dark) * glow
 
 
+# --- Mode 10 "Album Embers": colors from the now-playing cover --------------
+
+# Mirrors np_store's on-disk contract (its MANIFEST), read directly rather than
+# importing np_store — that module pulls in PIL at import time, which np_matrix
+# keeps lazy so its host preview / equivalence tests run without PIL.
+_MANIFEST = "recent.json"
+
+
+def _cover_state_dir():
+    """Read-only resolver for the recent-plays dir the recognizer daemon wrote.
+
+    We can't just call np_store.state_dir(): the daemon runs as a different user,
+    so its `~` (and dir creation) differs from the root visualizer's. Instead we
+    mirror np_store's candidate order — NP_STATE_DIR, then the /data carve-out (a
+    hardened field unit, shared across users), then the XDG dir (the viz unit pins
+    HOME to the appliance user so this matches the daemon off-/data) — and return
+    the first that actually holds a manifest. None if nothing's been saved yet."""
+    env = os.environ.get("NP_STATE_DIR")
+    cands = [env] if env else []
+    cands += ["/data/now-playing",
+              os.path.expanduser("~/.local/share/nowplaying")]
+    for d in cands:
+        if d and os.path.exists(os.path.join(d, _MANIFEST)):
+            return d
+    return None
+
+
+def _newest_cover(state_dir):
+    """(path, cover_filename) of the manifest's newest cover (= current track),
+    or None if the manifest is empty/unreadable or its cover file is missing."""
+    try:
+        with open(os.path.join(state_dir, _MANIFEST)) as f:
+            items = json.load(f).get("items") or []
+    except (OSError, ValueError):
+        return None
+    cover = items[0].get("cover") if items else None
+    if not cover:
+        return None
+    path = os.path.join(state_dir, cover)
+    return (path, cover) if os.path.exists(path) else None
+
+
+def cover_palette(path):
+    """(art0, art1) ember colors for the cover JPEG at `path`.
+
+    Quantizes a small copy of the cover to a handful of dominant colors and lets
+    the pure np_viz.ember_palette pick the two vivid, well-separated ones (the
+    decision/math lives there, unit-tested; the PIL work lives here)."""
+    from PIL import Image
+    img = Image.open(path)
+    img.load()
+    img = img.convert("RGB")
+    img.thumbnail((64, 64))
+    q = img.quantize(colors=8, method=Image.Quantize.MEDIANCUT)
+    pal = q.getpalette() or []
+    candidates = []
+    for count, idx in (q.getcolors() or []):
+        rgb = tuple(c / 255.0 for c in pal[idx * 3:idx * 3 + 3])
+        if len(rgb) == 3:
+            candidates.append((count, rgb))
+    return np_viz.ember_palette(candidates)
+
+
+class CoverPalette:
+    """Keeps Mode 10's ember colors in step with the now-playing track's cover.
+
+    The recognizer daemon mirrors its recent-plays ring to disk (np_store); the
+    newest entry is the current track. This polls that manifest — throttled, since
+    the track turns over on the order of minutes, not frames — and when the newest
+    cover changes, extracts two colors and pushes them onto the live renderer
+    (whose art0/art1 are read per frame, so no re-precompute is needed). All
+    best-effort: a missing state dir or unreadable cover just leaves the previous
+    palette (initially np_viz's default fire embers) untouched."""
+
+    POLL_SECONDS = 2.0
+
+    def __init__(self, renderer):
+        self.renderer = renderer
+        self._last_cover = None
+        self._next_poll = 0.0
+
+    def maybe_update(self, now):
+        if now < self._next_poll:
+            return
+        self._next_poll = now + self.POLL_SECONDS
+        d = _cover_state_dir()
+        found = _newest_cover(d) if d else None
+        if not found or found[1] == self._last_cover:
+            return
+        path, cover = found
+        try:
+            self.renderer.art0, self.renderer.art1 = cover_palette(path)
+        except Exception as e:                  # unreadable/corrupt cover -> keep last
+            print("album embers: palette read failed:", e)
+            return
+        self._last_cover = cover
+        print(f"album embers: {cover} -> {self.renderer.art0}, {self.renderer.art1}")
+
+
 # --- config -----------------------------------------------------------------
 
 def _cfg():
@@ -420,12 +520,16 @@ def _run_panel():
     renderer = VizRenderer(cfg["mode"], gain=cfg["gain"],
                            brightness=cfg["brightness"],
                            w=cfg["cols"], h=cfg["rows"])
+    # Mode 10 alone tracks the now-playing cover's colors; no-op for other modes.
+    cover = CoverPalette(renderer) if cfg["mode"] == 10 else None
     frame_dt = 1.0 / max(cfg["fps"], 1.0)
     print(f"visualizer up: mode {cfg['mode']} ({np_viz.MODE_NAMES[cfg['mode']]}), "
           f"{cfg['cols']}x{cfg['rows']} via {cfg['mapping']}")
     try:
         while True:
             t0 = time.monotonic()
+            if cover:
+                cover.maybe_update(t0)
             levels, ended = reader.snapshot()
             if ended:                              # mic stream gone
                 break

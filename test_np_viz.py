@@ -132,6 +132,41 @@ def test_album_embers_uses_art_colors():
     assert blues > reds * 2 and blues > greens * 2
 
 
+def test_ember_palette_empty_and_black_fall_back():
+    fb = (np_viz.ART_DEFAULT0, np_viz.ART_DEFAULT1)
+    assert np_viz.ember_palette([]) == fb                       # nothing to pick
+    # all near-black candidates are unusable -> default fire palette
+    assert np_viz.ember_palette([(100, (0.0, 0.0, 0.0)),
+                                 (40, (0.05, 0.04, 0.05))]) == fb
+
+
+def test_ember_palette_picks_two_distinct_vivid_colors():
+    # red dominates by population+vividness; blue is the distinct second ember.
+    cand = [(100, (1.0, 0.0, 0.0)), (80, (0.0, 0.0, 1.0)), (5, (0.0, 0.0, 0.0))]
+    art0, art1 = np_viz.ember_palette(cand)
+    assert art0 == (1.0, 0.0, 0.0)                              # most vivid+populous
+    assert art1 == (0.0, 0.0, 1.0)                              # distinct hue
+    for c in (*art0, *art1):
+        assert 0.0 <= c <= 1.0
+
+
+def test_ember_palette_prefers_vivid_over_dull_majority():
+    # A washed-out gray is the most populous, but a saturated orange should win.
+    cand = [(500, (0.5, 0.5, 0.5)), (120, (1.0, 0.5, 0.0))]
+    art0, _ = np_viz.ember_palette(cand)
+    assert art0 == (1.0, 0.5, 0.0)
+
+
+def test_ember_palette_monochrome_brightens_second_tone():
+    # Two near-identical reds (no distinct hue) -> art1 is a brighter tint of art0.
+    cand = [(100, (0.8, 0.1, 0.1)), (90, (0.82, 0.12, 0.12))]
+    art0, art1 = np_viz.ember_palette(cand)
+    assert art1 != art0
+    assert max(art1) > max(art0)                                # brighter
+    for c in (*art0, *art1):
+        assert 0.0 <= c <= 1.0
+
+
 def test_demo_spectrum_range_and_length():
     s = np_viz.demo_spectrum()
     assert len(s) == np_viz.AUDIO_SZ

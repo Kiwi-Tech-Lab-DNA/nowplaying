@@ -29,6 +29,7 @@ What changed for a real LED matrix:
   step of the native rebuild (see docs/led-visualizer.md), not part of this
   first faithful pass.
 """
+import colorsys
 import math
 
 # --- spectrum geometry (from viz.js) ----------------------------------------
@@ -114,6 +115,56 @@ def audio_read(levels, idx):
     a = levels[int(_clamp(i0, 0, n - 1))]
     b = levels[int(_clamp(i0 + 1, 0, n - 1))]
     return _mix(a, b, frac)
+
+
+# --- album-embers palette (Mode 10 cover-art colors) ------------------------
+
+def _hue_sep(a, b):
+    """Circular distance between two hues in 0..1 (so 0.95 and 0.02 are close)."""
+    d = abs(a - b) % 1.0
+    return min(d, 1.0 - d)
+
+
+def _brighten(rgb):
+    """A brighter, less-saturated tint of `rgb` — the second ember tone used when
+    a cover is essentially one color, so Mode 10 still has two-tone depth."""
+    h, s, v = colorsys.rgb_to_hsv(*rgb)
+    return colorsys.hsv_to_rgb(h, s * 0.65, _clamp(v * 1.25 + 0.20, 0.0, 1.0))
+
+
+def ember_palette(candidates, fallback=(ART_DEFAULT0, ART_DEFAULT1)):
+    """Choose Mode 10's two ember colors (art0, art1) from cover-art `candidates`.
+
+    `candidates` is a list of `(weight, (r,g,b))` with r,g,b and the returned
+    colors all in 0..1 — typically the quantized palette of a cover thumbnail,
+    `weight` being each color's pixel population (np_matrix.cover_palette feeds
+    it). Picks the highest-scoring color as art0 — score favors vivid colors
+    (saturated and not too dark) over a merely-populous dull background — then the
+    best color a visibly different hue away as art1, brightening art0 instead when
+    the cover is ~monochrome. Returns `fallback` (the default fire palette) when
+    nothing is usable, so a missing / all-black / washed-out cover degrades to
+    plain Embers. Pure (stdlib colorsys only), so it's unit-tested in np_viz.
+    """
+    scored = []
+    for weight, rgb in candidates:
+        if weight <= 0:
+            continue
+        r, g, b = (_clamp(c, 0.0, 1.0) for c in rgb)
+        h, s, v = colorsys.rgb_to_hsv(r, g, b)
+        if v < 0.12:                       # essentially black — renders as nothing
+            continue
+        score = weight * (0.25 + 0.75 * s) * (0.4 + 0.6 * v)
+        scored.append((score, h, (r, g, b)))
+    if not scored:
+        return fallback
+    scored.sort(key=lambda t: t[0], reverse=True)
+    art0, h0 = scored[0][2], scored[0][1]
+    art1 = None
+    for _score, h, rgb in scored[1:]:
+        if _hue_sep(h, h0) > 0.08:         # ~29deg apart: a distinct second ember
+            art1 = rgb
+            break
+    return (art0, art1 if art1 is not None else _brighten(art0))
 
 
 # --- spectrum binning (port of viz.js processSpectrum) ----------------------

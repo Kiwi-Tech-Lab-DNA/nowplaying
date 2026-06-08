@@ -23,6 +23,11 @@ Wants=sound.target
 User=root
 WorkingDirectory=/home/doug/now-playing
 Environment=PYTHONUNBUFFERED=1
+# Mode 10 (Album Embers) reads the recognizer's recent-plays manifest for cover
+# colors. On a field unit both daemons share /data; off-/data (e.g. the dev box)
+# the daemon writes under the appliance user's XDG dir, so pin HOME to it — the
+# root visualizer would otherwise look in /root and never find the covers.
+Environment=HOME=/home/doug
 ExecStart=/usr/bin/python3 -u /home/doug/now-playing/np_matrix.py
 Restart=always
 RestartSec=3
