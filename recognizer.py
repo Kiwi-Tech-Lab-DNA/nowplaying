@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """On-Pi song recognition.
 
-Capture a few seconds from the USB mic (BRIO) via ALSA `arecord`, recognize it
+Capture a few seconds from the USB mic via ALSA `arecord`, recognize it
 with shazamio (pure-Python Shazam), and return the same info dict shape as
 songid.extract() — so np_display/np_show render it unchanged.
 """
@@ -15,10 +15,15 @@ import urllib.request
 from pathlib import Path
 
 import np_album
+import np_config
 import np_progress
 import np_silence
 
-MIC = os.environ.get("NP_MIC", "plughw:CARD=BRIO,DEV=0")
+# Card NAME, not number, so it survives onboard-audio blacklisting (see config.toml
+# [audio]). Env wins for one-off calibration, then config.toml, then the product
+# default (the Adafruit Mini USB mic enumerates as ALSA card "Device").
+MIC = os.environ.get("NP_MIC") or np_config.get(
+    "audio", "mic", default="plughw:CARD=Device,DEV=0")
 
 # Best-effort exact song length, cached so repeat identifies of the same track
 # don't re-hit Apple. Key: apple_id, else "artist|title". Value: seconds or None.

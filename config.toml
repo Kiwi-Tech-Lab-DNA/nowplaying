@@ -6,6 +6,15 @@
 # falls back to defaults rather than crashing the loop, so it's safe to hand-edit
 # on a live box.
 
+[audio]
+# ALSA capture device for the mic, passed to `arecord -D`. Selected by card NAME
+# (CARD=...) not number, so it survives card renumbering when onboard audio is
+# blacklisted (the HUB75 matrix requires snd_bcm2835 off). The product mic is the
+# Adafruit Mini USB Mic (C-Media), which enumerates as card name "Device"; the
+# desktop BRIO was the old dev default. Override per-session for calibration with
+# the NP_MIC env var (e.g. NP_MIC=plughw:CARD=Other,DEV=0 python3 np_silence.py).
+mic = "plughw:CARD=Device,DEV=0"   # default plughw:CARD=Device,DEV=0
+
 [identify]
 # First listen for each identification — short so an easy track matches fast and
 # a mid-song change is caught quickly.
