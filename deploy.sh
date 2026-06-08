@@ -18,4 +18,10 @@ scp -q assets/wifi.png assets/wifi-off.png assets/eth.png "${PI}:~/${DEST}/asset
 echo "-> restarting nowplaying.service (sudo on the Pi)"
 ssh -t "${PI}" "sudo systemctl restart nowplaying && sleep 2 && systemctl --no-pager --lines=0 status nowplaying"
 
+# Display 2 visualizer runs np_matrix.py as its own service; restart it too so a
+# code push reaches the panel. Best-effort: not every box has the HUB75 panel /
+# unit installed, so a missing unit is a no-op, never a deploy failure.
+echo "-> restarting nowplaying-viz.service if installed"
+ssh "${PI}" "sudo systemctl restart nowplaying-viz.service 2>/dev/null && echo '   viz restarted' || echo '   (no visualizer service installed; skipped)'"
+
 echo "ok. live logs:  ssh ${PI} 'journalctl -u nowplaying -f'"

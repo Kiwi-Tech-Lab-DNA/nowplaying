@@ -1,0 +1,31 @@
+[Unit]
+Description=Now-playing LED spectrum visualizer (Display 2: mic -> FFT -> HUB75)
+# Independent of the HDMI now-playing screen (Display 1) — different panel, no
+# shared framebuffer, so no nowplaying-prep dependency. Ordered after the
+# recognizer only so its startup sets the shared mic's capture gain first
+# (np_matrix doesn't manage the mixer); both then read the same dsnoop device.
+After=sound.target nowplaying.service
+Wants=sound.target
+
+[Service]
+# Drives the HUB75 panel over GPIO via rpi-rgb-led-matrix, which needs root to
+# init the GPIO/PWM — and keeps it: np_matrix sets drop_privileges=0 so the
+# post-init mic open isn't downgraded to user `daemon` (not in the audio group).
+# System python3 (NOT the venv): rgbmatrix is pip-installed into system python;
+# numpy+PIL are there too via apt. Reads `shared_mic` (asound.conf dsnoop) so it
+# captures alongside the recognizer.
+#
+# Smoothness comes from isolcpus=3 on the kernel cmdline (set by provision.sh):
+# that reserves CPU 3 from the scheduler, and rpi-rgb-led-matrix auto-pins its
+# high-priority refresh thread there while the Python capture/render threads run
+# on cores 0-2. No CPUAffinity here on purpose — isolcpus keeps general tasks off
+# core 3 and the lib does the pinning; constraining affinity would fight it.
+User=root
+WorkingDirectory=/home/doug/now-playing
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -u /home/doug/now-playing/np_matrix.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
