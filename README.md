@@ -11,9 +11,11 @@ This repo is the **canonical source**. The Pi runs deployed copies in
 ## Hardware
 - Raspberry Pi 3 Model B+ — Pi OS Lite 64-bit (Debian 13 / trixie)
 - Hosyond 5" IPS HDMI panel, 800×480, **capacitive touch over USB**, mounted portrait
-- USB mic — currently the Logitech BRIO standing in for the small USB mic in transit
-- (Coming) HUB75 LED matrix for the spectrum visualizer — a separate piece, not
-  this screen. See [docs/led-visualizer.md](docs/led-visualizer.md) ("Display 2")
+- USB mic — Adafruit Mini USB Mic (C-Media), ALSA card name "Device" (selected by
+  name in `config.toml`; the Logitech BRIO was the old dev stand-in)
+- HUB75 64×32 LED matrix (Waveshare P4) on an Adafruit RGB Matrix Bonnet — the
+  Display 2 spectrum visualizer, a separate panel from this screen, now built and
+  running. See [docs/led-visualizer.md](docs/led-visualizer.md) ("Display 2")
 
 Full bill of materials, power architecture, diffuser stack, and productization
 notes: [docs/hardware-bom.md](docs/hardware-bom.md).
@@ -53,13 +55,15 @@ USB mic ──arecord──▶ recognizer.py ──shazamio──▶ {title,arti
   reference; unused once recognition runs on the Pi.
 - **`touch_cal.py`** — one-off touch coordinate calibration helper.
 
-## Display 2 — LED visualizer (separate piece)
-This screen is **Display 1**. The full appliance is conceived as **two
-displays**: the 5" HDMI now-playing screen here, plus a **HUB75 LED matrix
-spectrum visualizer** (a Daft Punk-style dot-matrix panel) driven separately. A
-desktop GLava rig nailed down the aesthetic; the Pi visualizer is a native
-`rpi-rgb-led-matrix` reimplementation (mic → FFT → HUB75), not a GLava port.
-Details in [docs/led-visualizer.md](docs/led-visualizer.md); hardware in
+## Display 2 — LED visualizer
+This screen is **Display 1**. The appliance is **two displays**: the 5" HDMI
+now-playing screen here, plus a **HUB75 LED matrix spectrum visualizer** (a Daft
+Punk-style dot-matrix panel) — **built and running** as its own
+`nowplaying-viz.service`. A desktop GLava rig nailed down the aesthetic; the Pi
+visualizer is a native `rpi-rgb-led-matrix` reimplementation (mic → FFT → HUB75,
+`np_viz.py` + `np_matrix.py`), not a GLava port. Both displays share the one USB
+mic via an ALSA `dsnoop` device. Details in
+[docs/led-visualizer.md](docs/led-visualizer.md); hardware in
 [docs/hardware-bom.md](docs/hardware-bom.md).
 
 ## Pi setup (one-time)

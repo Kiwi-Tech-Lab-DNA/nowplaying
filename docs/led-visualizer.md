@@ -5,11 +5,27 @@ The appliance is conceived as a **two-display** device:
 1. **Display 1 — the 5" HDMI now-playing screen** this repo already drives
    (cover art + title/artist/album/year). See the [README](../README.md).
 2. **Display 2 — a HUB75 LED matrix spectrum visualizer**, a **separate piece**
-   that is *not* this screen and is not yet built into the product.
+   from the now-playing screen.
 
-This doc captures what's known about Display 2 so it doesn't stay trapped in
-conversational memory. The whole appliance combines two of Doug's projects: the
-audio visualizer (Display 2) + on-Pi song ID (Display 1).
+This doc captures the design intent / rationale for Display 2. The whole appliance
+combines two of Doug's projects: the audio visualizer (Display 2) + on-Pi song ID
+(Display 1).
+
+## Status: built (2026-06)
+
+Display 2 is **implemented and running** on the dev Pi. The native rebuild below
+is done; this doc is now the *why*, and the **as-built specifics live in
+[CLAUDE.md](../CLAUDE.md)** ("Display 2 — the LED visualizer"). In short:
+
+- `np_viz.py` — pure render math, all 10 modes ported from the songid web GLSL
+  visualizer (`test_np_viz.py`). `np_matrix.py` — the IO half (mic→numpy FFT→HUB75),
+  with a `SpectrumReader` capture thread and a vectorized `VizRenderer` for Pi-3
+  speed (`test_np_matrix_viz.py` pins it to `np_viz`).
+- Runs as its own `nowplaying-viz.service`, pinned via `isolcpus=3`. Shares the
+  USB mic with the recognizer through an ALSA `dsnoop` device (`asound.conf`).
+- Mode 10 "Album Embers" colors itself from the now-playing track's cover art.
+- Still open: real cover-art coupling is done; the `adafruit-hat-pwm` mapping is
+  optional pending a soldered GPIO4→GPIO18 jumper.
 
 ## Aesthetic / intent
 

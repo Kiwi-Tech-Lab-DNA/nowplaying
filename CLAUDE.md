@@ -4,15 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A standalone "now playing" desk appliance on a Raspberry Pi 3B+. A USB mic hears the room, the Pi recognizes the song (shazamio), and renders cover art + metadata on a 5" portrait HDMI panel written directly to `/dev/fb0` (no X/Wayland). Touch over USB drives a RE-CHECK button. See `README.md` for the hardware story and the LED-visualizer ("Display 2") plans in `docs/`.
+A standalone "now playing" desk appliance on a Raspberry Pi 3B+. A USB mic hears the room, the Pi recognizes the song (shazamio), and renders cover art + metadata on a 5" portrait HDMI panel written directly to `/dev/fb0` (no X/Wayland). Touch over USB drives a RE-CHECK button. See `README.md` for the hardware story.
+
+It is a **two-display** appliance. **Display 1** is the now-playing HDMI screen above. **Display 2** is a HUB75 LED-matrix spectrum visualizer (`np_viz.py` + `np_matrix.py`, its own `nowplaying-viz.service`) that reacts to the room audio — built and running as of 2026-06; both displays share the one USB mic via an ALSA `dsnoop` device. See the Display 2 section below and `docs/led-visualizer.md`.
 
 **This repo is the canonical source. The Pi has no git** — it runs deployed copies in `~/now-playing/`. Code reaches the Pi only via `./deploy.sh`. Never assume the Pi mirrors the working tree unless a deploy just ran.
 
 ## Commands
 
 ```bash
-./deploy.sh [host]              # scp *.py + assets to the Pi (default host `np`) and restart the service
-ssh np 'journalctl -u nowplaying -f'   # live logs
+./deploy.sh [host]              # scp *.py + config + assets to the Pi (default host `np`); restarts nowplaying + nowplaying-viz
+ssh np 'journalctl -u nowplaying -f'        # Display 1 live logs
+ssh np 'journalctl -u nowplaying-viz -f'    # Display 2 (visualizer) live logs
 python3 -m pytest               # run the pure-logic tests (host machine, no Pi/hardware needed)
 python3 -m pytest test_np_silence.py -k rms   # single test / pattern
 
@@ -20,9 +23,12 @@ python3 -m pytest test_np_silence.py -k rms   # single test / pattern
 NP_PNG=/tmp/out.png python3 np_display.py    # the now-playing card
 NP_PNG=/tmp/out.png python3 np_splash.py     # the boot splash
 NP_FORCE_SETUP=1 NP_PNG=/tmp/out.png python3 np_display.py   # the setup/onboarding card
+NP_PNG=/tmp/viz.png python3 np_matrix.py     # contact sheet of all 10 visualizer modes (needs PIL)
+NP_VIZ_MODE=10 NP_PNG=/tmp/viz.png python3 np_matrix.py      # just one mode
 ```
 
-There is no pytest config and no linter — tests are plain `pytest` over `test_*.py`.
+There is no pytest config and no linter — tests are plain `pytest` over `test_*.py`. If `pytest` isn't installed on your host, run a test file directly with the stdlib runner:
+`python3 -c "import inspect,test_np_viz as t; [f() for n,f in inspect.getmembers(t,inspect.isfunction) if n.startswith('test_')]"` (swap in any `test_*` module).
 
 ## Architecture
 
@@ -30,8 +36,8 @@ There is no pytest config and no linter — tests are plain `pytest` over `test_
 
 The central design rule: **rendering/audio/filesystem IO is quarantined from logic so the logic is unit-testable on any machine** (no PIL, numpy, evdev, ALSA, or framebuffer needed). When adding a feature, put the decision/math in a pure module and the IO in the matching heavy one.
 
-- **Pure, dependency-free (stdlib only), have `test_*.py`:** `np_progress.py` (progress-bar timing), `np_idle.py` (recent-plays ring + listening-pulse level), `np_pager.py` (recently-played mosaic paging + swipe-gesture classification), `np_setup.py` (WiFi-QR payload + online/offline decision), `np_silence.py` (RMS + "is it stopped" debounce).
-- **Heavy IO, no host-runnable tests:** `np_display.py` (composes the portrait canvas with Pillow, rotates to 800×480, packs RGB565, writes `/dev/fb0`; owns touch→canvas coordinate mapping), `np_store.py` (mirrors the idle ring to disk as JPEG thumbs + a JSON manifest), `np_splash.py`, `recognizer.py` (ALSA `arecord` capture + shazamio; shazamio imported lazily so parsing/duration helpers test without it).
+- **Pure, dependency-free (stdlib only), have `test_*.py`:** `np_progress.py` (progress-bar timing), `np_idle.py` (recent-plays ring + listening-pulse level), `np_pager.py` (recently-played mosaic paging + swipe-gesture classification), `np_setup.py` (WiFi-QR payload + online/offline decision), `np_silence.py` (RMS + "is it stopped" debounce), `np_viz.py` (Display 2: the LED visualizer's render math — log+gravity spectrum binning, all 10 modes, the `ember_palette` color chooser; `test_np_viz.py`).
+- **Heavy IO, no host-runnable tests:** `np_display.py` (composes the portrait canvas with Pillow, rotates to 800×480, packs RGB565, writes `/dev/fb0`; owns touch→canvas coordinate mapping), `np_store.py` (mirrors the idle ring to disk as JPEG thumbs + a JSON manifest), `np_splash.py`, `recognizer.py` (ALSA `arecord` capture + shazamio; shazamio imported lazily so parsing/duration helpers test without it), `np_matrix.py` (Display 2: mic→numpy FFT→HUB75 panel; numpy/PIL/rgbmatrix imported lazily — `test_np_matrix_viz.py` pins its vectorized renderer to `np_viz` using only numpy).
 
 ### The daemon (`nowplaying.py`)
 
@@ -43,6 +49,16 @@ One capture→recognize→render loop plus a touch thread, driving a small mode 
 
 `render()` in the daemon is the single funnel into `np_display`; `np_idle.remember()` mutates one module-level `recent` list — the only state held across identifies — and `np_store` persists it.
 
+### Display 2 — the LED visualizer (`np_matrix.py` + `np_viz.py`)
+
+A **separate process** from the daemon (its own `nowplaying-viz.service`), driving a 64×32 HUB75 panel via hzeller `rpi-rgb-led-matrix`. Same pure-vs-IO split: `np_viz.py` is the stdlib-only render math (a faithful port of the songid web GLSL visualizer — 10 modes, log+gravity spectrum binning); `np_matrix.py` is the IO half (mic→numpy FFT→panel). Key facts for anyone touching it:
+
+- **Two paths to the same frame.** `np_viz.render()` is the pure, per-LED reference renderer the tests pin. `np_matrix.VizRenderer` is a **vectorized numpy twin** that actually drives the panel (the per-LED Python loop is too slow on a Pi 3); `test_np_matrix_viz.py` asserts they match byte-for-byte (±1/255). Change the visuals in `np_viz` first (with a test), then mirror into `VizRenderer`.
+- **Capture is decoupled from render.** A `SpectrumReader` thread continuously drains the mic (`arecord`) + runs the FFT/gravity into a "latest levels" slot; the render loop samples that slot at its own FPS. This is what prevents `arecord` overruns when a frame is slow.
+- **Mic sharing.** The visualizer and the recognizer both open `shared_mic`, an ALSA **`dsnoop`** device (`asound.conf` → `/etc/asound.conf`) — raw `hw`/`plughw` is single-client. Both read `[audio] mic` from `config.toml`, so that one key points both at the share.
+- **Mode 10 "Album Embers"** colors its embers from the now-playing cover: `np_matrix` reads the newest cover from `np_store`'s manifest, PIL-quantizes it, and `np_viz.ember_palette` picks the two colors. Because the viz runs as **root** and the daemon as **doug**, the unit pins `HOME=/home/doug` so the root process finds the daemon's XDG state dir off-`/data` (a field unit shares `/data`). The active mode is `[visualizer] mode` (currently 10).
+- **CPU pinning.** `isolcpus=3` on the kernel cmdline reserves a core; `rpi-rgb-led-matrix` auto-pins its refresh thread there. The unit deliberately sets **no** `CPUAffinity` (that would fight the lib). Runs as root with `drop_privileges=0` so the post-GPIO-init mic open keeps audio access.
+
 ### Appliance lifecycle (shell scripts)
 
 - **`provision.sh <host>`** — turns a fresh stock Pi OS Lite card into the appliance (apt deps, venv, code, systemd units). Idempotent; leaves the system **writable** with no WiFi preseeded so it boots into the comitup onboarding hotspot (the real customer first-run).
@@ -50,14 +66,15 @@ One capture→recognize→render loop plus a touch thread, driving a small mode 
 
 ### systemd ordering
 
-`nowplaying-prep.service` (unbinds fbcon so the console cursor never draws over the UI) → `nowplaying-splash.service` (paints "warming up" during cold boot) → `nowplaying.service` (the app, which overwrites the splash with the first real frame).
+`nowplaying-prep.service` (unbinds fbcon so the console cursor never draws over the UI) → `nowplaying-splash.service` (paints "warming up" during cold boot) → `nowplaying.service` (the app, which overwrites the splash with the first real frame). **`nowplaying-viz.service`** (Display 2) is independent of that HDMI chain — it only orders `After=nowplaying.service` so the recognizer sets the shared mic's capture gain before the visualizer reads it. All units are installed/enabled by `provision.sh`.
 
 ## Key constraints / decisions
 
 - Recognition uses **`shazamio`**, not `songrec` (no arm64 package, no Rust on the Pi). Works because the Pi is on Python 3.13 with the **`audioop-lts`** backport (3.13 removed stdlib `audioop`). For a shipped product, swap to a licensed API (AudD / ACRCloud) behind a proxy.
 - Display rotation is **software** (portrait canvas → 800×480 panel), so there are no `config.txt` HDMI hacks.
-- The venv is created with `--system-site-packages` so numpy/Pillow/evdev come from apt, not pip; `requirements.txt` only carries shazamio, audioop-lts, qrcode.
+- The venv is created with `--system-site-packages` so numpy/Pillow/evdev come from apt, not pip; `requirements.txt` only carries shazamio, audioop-lts, qrcode. **`rgbmatrix` is NOT in the venv** — it's pip-installed into system `python3`, which is why `nowplaying-viz.service` runs `/usr/bin/python3` (not the venv) while `nowplaying.service` uses the venv.
+- The mic is shared via ALSA `dsnoop` (`asound.conf`), addressed by card **name** (`CARD=Device`) since onboard audio is blacklisted for HUB75 timing (so the USB mic is card 0). The dsnoop slave pins the mic's native S16_LE/mono/44.1k (it must — `dsnoop` binds raw `hw`, which can't sample-rate-convert).
 
 ## Useful env vars
 
-`NP_MIC` (ALSA device), `NP_ROTATE` (panel orientation, default 90), `NP_PNG` (render to file), `NP_FORCE_SETUP` (pin the setup card), `NP_SILENCE_RMS` / `NP_SILENCE_DEBUG` (silence-floor calibration — run `python3 np_silence.py` to print live RMS), `NP_STATE_DIR` (override the idle-ring persistence dir).
+`NP_MIC` (ALSA device), `NP_ROTATE` (panel orientation, default 90), `NP_PNG` (render to file), `NP_FORCE_SETUP` (pin the setup card), `NP_SILENCE_RMS` / `NP_SILENCE_DEBUG` (silence-floor calibration — run `python3 np_silence.py` to print live RMS), `NP_STATE_DIR` (override the idle-ring persistence dir; the visualizer reads it too, to find covers for Album Embers), `NP_VIZ_MODE` (force one visualizer mode, overriding `[visualizer] mode`).
