@@ -82,6 +82,44 @@ def needed_samples(sample_seconds=SILENCE_CHECK_SECONDS,
     return max(2, math.ceil(hold_seconds / sample_seconds))
 
 
+class SilenceGate:
+    """Debounced is-silent flag driven by a stream of RMS levels.
+
+    Flips to silent only after `needed` consecutive levels at/below `floor`
+    (so one quiet window — a beat gap, a between-tracks pause — never trips it),
+    and flips back the instant a level rises above the floor (sound resumes with
+    no hold). Pure state machine, stdlib only, so the debounce is unit-tested
+    without a mic.
+
+    This is the per-window streaming form of the same idea the daemon's
+    stopped-song path expresses with needed_samples()/is_silence() over 3s
+    probes; the Display-2 visualizer feeds it one RMS per FFT window (sizing
+    `needed` from the hold seconds and the window rate) to decide when the room
+    has gone quiet enough to swap the spectrum for a clock.
+    """
+
+    def __init__(self, floor=SILENCE_RMS, needed=2):
+        self.floor = floor
+        self.needed = max(1, needed)
+        self._quiet = 0
+        self._silent = False
+
+    def update(self, level):
+        """Feed the next RMS `level`; return the current debounced is-silent."""
+        if is_silence(level, self.floor):
+            self._quiet = min(self._quiet + 1, self.needed)
+            if self._quiet >= self.needed:
+                self._silent = True
+        else:
+            self._quiet = 0
+            self._silent = False
+        return self._silent
+
+    @property
+    def silent(self):
+        return self._silent
+
+
 if __name__ == "__main__":
     # On-Pi calibration: print live RMS so config's silence rms can be set between a
     # measured "music playing" level and a "room quiet" level.

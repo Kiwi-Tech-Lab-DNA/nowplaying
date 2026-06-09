@@ -82,6 +82,25 @@ mode = 10             # 1..11; see np_viz.MODE_NAMES (10 = Album Embers, 11 = Bl
 gain = 1.0            # spectrum amplification = "mic sensitivity" on the UI. default 1.0
 brightness = 1.0      # software dim of the rendered colors, 0..1. default 1.0
 fps = 30.0            # render/redraw cap. default 30
+# --- idle clock (shown when the room is silent) -----------------------------
+# A quiet room has no music, so the spectrum just twitches on the mic's noise
+# floor. Instead, after clock_hold_seconds of sustained silence the panel shows a
+# clock; it snaps back to the visualizer the instant sound returns. The clock
+# brightness follows the visualizer's `brightness` above.
+clock = true              # show a clock when silent (false = always spectrum). default true
+clock_24h = false         # true = 24h zero-padded (09:05); false = 12h, no leading zero (9:05). default false
+clock_blink = true        # blink the colon once per second. default true
+# RMS (0..32767 full-scale) at/below which a mic window counts as silence — the
+# same scale as [detection.silence] rms. Sits just above a stopped room's level
+# so a quiet musical passage isn't mistaken for silence; raise it if the clock
+# never appears, lower it if it appears while music is (quietly) playing.
+# Measured on this box: a quiet room peaks ~500-600 on the visualizer's short
+# (~46ms) RMS windows (vs the daemon's calmer 0.7s probes), and the gate resets on
+# ANY window over the floor — so this sits just above that room-noise ceiling, but
+# far below music. Re-measure with debug=true (the `rmsmax` field) if the mic/room
+# changes; lower it if the clock is slow to appear, raise it if it shows over music.
+clock_rms = 700           # default 300 (np_silence.SILENCE_RMS)
+clock_hold_seconds = 15   # sustained quiet before the clock takes over. default 15
 # --- spectrum reactive range (which frequencies move the panel) -------------
 # The panel's columns are log-spread over the [min_hz, max_hz] band of the mic
 # spectrum. Real room music has almost no energy above a few kHz, so spreading

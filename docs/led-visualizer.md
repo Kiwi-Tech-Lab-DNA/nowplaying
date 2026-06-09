@@ -147,6 +147,43 @@ plays, the top of the panel is dead → lower `max_hz` or raise `tilt` until all
 three move. (The `NP_PNG` preview uses a synthetic bass-weighted demo spectrum, so
 it can't show real-room treble deadness — calibrate on the panel.)
 
+## Idle clock (shown when the room is silent)
+
+A quiet room has no music, so every mode just twitches on the mic's noise floor —
+distracting motion that means nothing. So when the room goes quiet the panel shows
+a **clock** instead, and snaps back to the spectrum the instant sound returns.
+
+- **Detection** reuses the silence machinery, not the visuals: `np_matrix.Spectrum`
+  now computes a per-window **RMS** (same 0..32767 full-scale as
+  `np_silence.rms_s16le`), and `SpectrumReader` feeds it to a
+  **`np_silence.SilenceGate`** — a pure, tested streaming debounce that flips to
+  silent only after `clock_hold_seconds` of sustained sub-`clock_rms` quiet, and
+  back to not-silent on the first louder window (so music resumes the spectrum with
+  no lag). One quiet window (a beat gap) can never trip it.
+- **Rendering** follows the pure-vs-IO split: **`np_clock.py`** is the stdlib-only
+  half — a 3×5 bitmap font, 12h/24h text (`clock_text`), and a centered, auto-scaled
+  draw to the same `w*h*3` framebuffer contract as `np_viz.render` (so it drops
+  straight into the panel). `np_matrix.ClockFace` is the IO half: it owns the wall
+  clock (`time.localtime`) and **caches** the frame, re-rendering only when the
+  minute ticks or the colon blinks — so the clock costs ~0 per frame, unlike the
+  per-frame spectrum. The clock honors the visualizer's software `brightness`.
+- **Independent of the daemon.** Display 1's daemon has its own SILENCE/IDLE logic,
+  but that's about *song state* (a known-duration track that stopped) and drives the
+  HDMI screen. This gate is a separate process reading the room mic and only decides
+  **Display 2's idle face** — the two never talk.
+
+**Knobs** (`config.toml [visualizer]`, deploy-time):
+- **`clock`** (default `true`) — `false` keeps the spectrum up even in silence.
+- **`clock_24h`** (default `false`) — `false` = 12h no leading zero (`9:05`);
+  `true` = 24h zero-padded (`21:05`).
+- **`clock_blink`** (default `true`) — blink the colon once per second.
+- **`clock_rms`** (default 300, = `np_silence.SILENCE_RMS`) — silence floor; raise
+  if the clock never appears, lower if it appears while music plays quietly.
+- **`clock_hold_seconds`** (default 15) — sustained quiet before the clock takes over.
+
+**Preview** off-Pi: `python3 np_clock.py 9:08` (ASCII to the terminal) or
+`NP_PNG=/tmp/clock.png python3 np_clock.py 9:08` (upscaled PNG, needs PIL).
+
 ## Hardware context
 
 - **Personal / prototype board:** Raspberry Pi 3 B/B+ (the unit this repo
