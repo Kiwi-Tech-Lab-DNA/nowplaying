@@ -16,7 +16,7 @@ Stand" — walnut frame, diffused LED-matrix spectrum, knobs.
 
 | Part | Choice | ~Cost | Notes |
 |------|--------|------|-------|
-| Board | Raspberry Pi 3 B/B+ (already owned) | — | Supersedes the earlier Pi Zero 2 WH plan **for the personal build**. Chosen for full-size HDMI, USB-A (mic plugs straight in), soldered 40-pin header, 1GB RAM headroom. Matrix pinned to an isolated CPU core (`isolcpus`); recognition on the rest. |
+| Board | Raspberry Pi 3 B/B+ (already owned) | — | Supersedes the earlier Pi Zero 2 WH plan **for the personal build**. Chosen for full-size HDMI, USB-A (mic plugs straight in), soldered 40-pin header, 1GB RAM headroom. Matrix pinned to an isolated CPU core (`isolcpus`); recognition on the rest. **The bench rig is currently TWO Pis** — see the note below the table. |
 | LED matrix | Waveshare RGB-Matrix-P4-64×32 (P4 / 4mm pitch, ~256×128mm, HUB75, black PCB) | ~$33 | Buy **new** to avoid dead pixels. |
 | Matrix driver | Adafruit RGB Matrix Bonnet (PID 3211) | ~$15 | Level-shifts Pi 3.3V GPIO → 5V HUB75; 5V barrel input. Solder the 2×20 header. |
 | Screen (Display 1) | Hosyond 5" IPS 800×480 HDMI, capacitive touch over USB, USB-powered | ~$43 | HDMI + USB = **zero GPIO/bonnet conflict**; restockable. **Avoid** the Hosyond DSI variant and resistive eBay units (touch-over-GPIO collides with the bonnet). |
@@ -26,6 +26,31 @@ Stand" — walnut frame, diffused LED-matrix spectrum, knobs.
 | Standoffs | Adafruit M2.5 nylon set (PID 3299) | — | Stack to a ~5mm diffuser air gap. |
 | Power inlet | Panel-mount 2.1mm barrel jack (PID 610) | — | On the back; brick stays **external** (no mains inside the wood box). |
 | Aesthetic controls | Vintage brass/chrome bat-handle SPST toggle (rated ≥10A) + vintage "jewel" pilot lamp | — | Toggle on the **+5V rail**. Jewel lamp also on the 5V rail → instant "powered" feedback ahead of Pi boot. |
+
+### Current bench rig: two Pis (2026-06-09)
+
+The BOM above is the **single-board enclosure target**. The **dev bench presently
+runs two Raspberry Pi 3s** as a workaround for the LED-panel flicker — on one Pi,
+Display-1's `/dev/fb0` writes contend with the panel's CPU-bit-banged refresh
+(`display2-flicker-root-cause` memory). The split:
+
+- **Main Pi** (`np`/`nowplaying`): Display 1 + recognizer. Mic: **Logitech BRIO**
+  (a dev mic that happened to be on hand — not the Adafruit USB mic in the table).
+- **Panel Pi** (`viz`/`vis.local`, a second Pi 3): the HUB75 panel + bonnet
+  (jumpered) + visualizer only, provisioned by `provision-viz.sh`. Mic: the
+  Adafruit/C-Media USB mic. A `nowplaying-sync.service` pulls the control file +
+  cover from the main Pi over the LAN.
+
+So the bench has **2 boards, 2 mics, 2 SD cards** and shares the **one ethernet
+cable** (so the panel Pi is usually on wifi). This is a flicker fix for current
+hardware, **not the product** — a sellable unit collapses back to one board (see
+[product-architecture.md](product-architecture.md)).
+
+**Power on the bench:** the two Pis are typically on separate supplies during dev.
+If you run the whole two-Pi rig off the single 5V/10A brick, peak draw rises to
+~7.5–8A (the second Pi adds ~1A on top of the ~7A single-Pi figure) — still within
+10A, but give each Pi its own solid 5V feed and watch `vcgencmd get_throttled` for
+undervoltage. Single-board product draw stays ~7A.
 
 ## Power architecture
 
