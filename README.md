@@ -61,8 +61,10 @@ now-playing screen here, plus a **HUB75 LED matrix spectrum visualizer** (a Daft
 Punk-style dot-matrix panel) — **built and running** as its own
 `nowplaying-viz.service`. A desktop GLava rig nailed down the aesthetic; the Pi
 visualizer is a native `rpi-rgb-led-matrix` reimplementation (mic → FFT → HUB75,
-`np_viz.py` + `np_matrix.py`), not a GLava port. Both displays share the one USB
-mic via an ALSA `dsnoop` device. Details in
+`np_viz.py` + `np_matrix.py`), not a GLava port. On a single-Pi build both displays
+share one USB mic via an ALSA `dsnoop` device; as of 2026-06-09 the dev rig **runs
+Display 2 on its own Pi** (a flicker fix — see
+[docs/product-architecture.md](docs/product-architecture.md)). Details in
 [docs/led-visualizer.md](docs/led-visualizer.md); hardware in
 [docs/hardware-bom.md](docs/hardware-bom.md).
 

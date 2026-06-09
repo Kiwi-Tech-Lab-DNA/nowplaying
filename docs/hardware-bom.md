@@ -93,6 +93,14 @@ mode 11 is the layout preview. See `docs/led-visualizer.md`.
 Doug is considering selling these as small-volume, handmade "art-tech
 woodworking," via record-store consignment + Etsy.
 
+> **Read alongside [product-architecture.md](product-architecture.md)** (added
+> 2026-06-09). The board/economics/must-fix decisions below stay authoritative,
+> but a later finding bears on the single-board plan: a single Pi driving **both**
+> displays flickers the LED panel (Display-1 framebuffer writes contend with the
+> panel's bit-bang refresh). The dev rig works around it by splitting onto two
+> Pis; the product must resolve it on one board (minimize `/dev/fb0` writes, or
+> offload the panel to a cheap MCU). See that doc.
+
 **Board:** the **product** board is the **Pi Zero 2 W** (the software is already
 designed for it); the **Pi 3 stays the personal/prototype rig**. ESP32-S3 was
 **rejected** — the margin win only pays off at volumes Doug isn't targeting, and

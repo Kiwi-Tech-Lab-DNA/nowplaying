@@ -6,16 +6,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A standalone "now playing" desk appliance on a Raspberry Pi 3B+. A USB mic hears the room, the Pi recognizes the song (shazamio), and renders cover art + metadata on a 5" portrait HDMI panel written directly to `/dev/fb0` (no X/Wayland). Touch over USB drives a RE-CHECK button. See `README.md` for the hardware story.
 
-It is a **two-display** appliance. **Display 1** is the now-playing HDMI screen above. **Display 2** is a HUB75 LED-matrix spectrum visualizer (`np_viz.py` + `np_matrix.py`, its own `nowplaying-viz.service`) that reacts to the room audio — built and running as of 2026-06; both displays share the one USB mic via an ALSA `dsnoop` device. See the Display 2 section below and `docs/led-visualizer.md`.
+It is a **two-display** appliance. **Display 1** is the now-playing HDMI screen above. **Display 2** is a HUB75 LED-matrix spectrum visualizer (`np_viz.py` + `np_matrix.py`, its own `nowplaying-viz.service`) that reacts to the room audio — built and running as of 2026-06.
+
+> **Current dev rig = TWO Pis (2026-06-09).** Running both displays on one Pi flickers the panel — Display-1's `/dev/fb0` writes contend with the panel's CPU-bit-banged refresh (see the `display2-flicker-root-cause` memory). So the dev rig is **split**: the **main Pi** (`np`/`nowplaying`) runs Display 1 + the recognizer; a dedicated **panel Pi** (`viz`/`vis.local`) runs *only* the visualizer (`provision-viz.sh`). Each Pi has its **own** USB mic (so no `dsnoop` share); a LAN sync (`nowplaying-sync.service`) bridges the touch controls + cover from the main Pi to the panel. On a **single-Pi build** (the product target) both displays instead share one USB mic via an ALSA `dsnoop` device. See the Display 2 section below, `docs/led-visualizer.md`, and `docs/product-architecture.md`.
 
 **This repo is the canonical source. The Pi has no git** — it runs deployed copies in `~/now-playing/`. Code reaches the Pi only via `./deploy.sh`. Never assume the Pi mirrors the working tree unless a deploy just ran.
 
 ## Commands
 
 ```bash
-./deploy.sh [host]              # scp *.py + config + assets to the Pi (default host `np`); restarts nowplaying + nowplaying-viz
-ssh np 'journalctl -u nowplaying -f'        # Display 1 live logs
-ssh np 'journalctl -u nowplaying-viz -f'    # Display 2 (visualizer) live logs
+./deploy.sh [host]              # scp *.py + config + assets to the MAIN Pi (default host `np`); restarts nowplaying (+ nowplaying-viz only if installed there — it is NOT, on the two-Pi rig)
+ssh np 'journalctl -u nowplaying -f'        # Display 1 / recognizer live logs (main Pi)
+
+# Display 2 lives on its OWN Pi now (the two-Pi split). It is provisioned/updated separately:
+./provision-viz.sh viz          # provision OR update the panel Pi (idempotent); copies viz code + units
+ssh viz 'journalctl -u nowplaying-viz -f'   # Display 2 visualizer logs (panel Pi)
+ssh viz 'journalctl -u nowplaying-sync -f'  # panel Pi LAN sync (pulls control + cover from the main Pi)
+
 python3 -m pytest               # run the pure-logic tests (host machine, no Pi/hardware needed)
 python3 -m pytest test_np_silence.py -k rms   # single test / pattern
 
@@ -53,13 +60,13 @@ One capture→recognize→render loop plus a touch thread, driving a small mode 
 
 ### Display 2 — the LED visualizer (`np_matrix.py` + `np_viz.py`)
 
-A **separate process** from the daemon (its own `nowplaying-viz.service`), driving a 64×32 HUB75 panel via hzeller `rpi-rgb-led-matrix`. Same pure-vs-IO split: `np_viz.py` is the stdlib-only render math (11 modes — 10 ported from the songid web GLSL visualizer + a native Mode 11 "Block Spectrum" — and log+gravity spectrum binning); `np_matrix.py` is the IO half (mic→numpy FFT→panel). Key facts for anyone touching it:
+A **separate process** from the daemon (its own `nowplaying-viz.service`) — and, on the current dev rig, a **separate Pi** (see the two-Pi note at the top) — driving a 64×32 HUB75 panel via hzeller `rpi-rgb-led-matrix`. Same pure-vs-IO split: `np_viz.py` is the stdlib-only render math (11 modes — 10 ported from the songid web GLSL visualizer + a native Mode 11 "Block Spectrum" — and log+gravity spectrum binning); `np_matrix.py` is the IO half (mic→numpy FFT→panel). Key facts for anyone touching it:
 
 - **Two paths to the same frame.** `np_viz.render()` is the pure, per-LED reference renderer the tests pin. `np_matrix.VizRenderer` is a **vectorized numpy twin** that actually drives the panel (the per-LED Python loop is too slow on a Pi 3); `test_np_matrix_viz.py` asserts they match byte-for-byte (±1/255). Change the visuals in `np_viz` first (with a test), then mirror into `VizRenderer`.
 - **Capture is decoupled from render.** A `SpectrumReader` thread continuously drains the mic (`arecord`) + runs the FFT/gravity into a "latest levels" slot; the render loop samples that slot at its own FPS. This is what prevents `arecord` overruns when a frame is slow.
 - **Idle clock on silence.** A quiet room has no music to visualize, so the spectrum just twitches on the mic noise floor. `Spectrum` computes a per-window RMS that `SpectrumReader` feeds to a `np_silence.SilenceGate`; after `[visualizer] clock_hold_seconds` (~15s) of sub-`clock_rms` quiet the render loop draws `np_clock` (a cached bitmap clock — `ClockFace` re-renders only on a minute tick / colon blink, so it costs ~0 per frame) instead of the spectrum, snapping back the instant sound returns. This is **independent of the daemon's** SILENCE/IDLE logic (a different process, the room mic not the song state) — it only decides Display 2's idle face. Off with `[visualizer] clock=false`; format/blink via `clock_24h`/`clock_blink`.
 - **Reactive band is tunable.** `log_gravity` log-spreads the 256 columns over a `[min_hz, max_hz]` source band (not Nyquist — room music dies above a few kHz, so the uncapped band left the upper panel dead); `Spectrum` adds a per-bin `tilt` (dB/oct) + `min_db`/`max_db` window. All in `config.toml [visualizer]` (`min_hz`/`max_hz`/`tilt`/`min_db`/`max_db`/`smoothing`), currently `max_hz=6000`, `tilt=4`. Calibrate with `[visualizer] debug=true` / `NP_VIZ_DEBUG=1` → low/mid/high band print in the viz journal.
-- **Mic sharing.** The visualizer and the recognizer both open `shared_mic`, an ALSA **`dsnoop`** device (`asound.conf` → `/etc/asound.conf`) — raw `hw`/`plughw` is single-client. Both read `[audio] mic` from `config.toml`, so that one key points both at the share.
+- **Mic sharing.** On a **single-Pi build**, the visualizer and the recognizer both open `shared_mic`, an ALSA **`dsnoop`** device (`asound.conf` → `/etc/asound.conf`) — raw `hw`/`plughw` is single-client. On the **two-Pi dev rig** there's only one mic client per box, so `dsnoop` isn't needed: the panel Pi maps `shared_mic` straight to its mic (`asound-viz.conf`) and the main Pi does likewise to its mic. Either way `[audio] mic = "shared_mic"` in `config.toml` is identical on both boxes; only the per-box `/etc/asound.conf` backing differs.
 - **Mode 10 "Album Embers"** colors its embers from the now-playing cover: `np_matrix` reads the newest cover from `np_store`'s manifest, PIL-quantizes it, and `np_viz.ember_palette` picks the two colors. Because the viz runs as **root** and the daemon as **doug**, the unit pins `HOME=/home/doug` so the root process finds the daemon's XDG state dir off-`/data` (a field unit shares `/data`). The active mode is `[visualizer] mode` (currently 10).
 - **CPU pinning.** `isolcpus=3` on the kernel cmdline reserves a core; `rpi-rgb-led-matrix` auto-pins its refresh thread there. The unit deliberately sets **no** `CPUAffinity` (that would fight the lib). Runs as root with `drop_privileges=0` so the post-GPIO-init mic open keeps audio access.
 
@@ -70,14 +77,14 @@ A **separate process** from the daemon (its own `nowplaying-viz.service`), drivi
 
 ### systemd ordering
 
-`nowplaying-prep.service` (unbinds fbcon so the console cursor never draws over the UI) → `nowplaying-splash.service` (paints "warming up" during cold boot) → `nowplaying.service` (the app, which overwrites the splash with the first real frame). **`nowplaying-viz.service`** (Display 2) is independent of that HDMI chain — it only orders `After=nowplaying.service` so the recognizer sets the shared mic's capture gain before the visualizer reads it. All units are installed/enabled by `provision.sh`.
+`nowplaying-prep.service` (unbinds fbcon so the console cursor never draws over the UI) → `nowplaying-splash.service` (paints "warming up" during cold boot) → `nowplaying.service` (the app, which overwrites the splash with the first real frame). **`nowplaying-viz.service`** (Display 2) is independent of that HDMI chain — on a single-Pi build it orders `After=nowplaying.service` so the recognizer sets the shared mic's gain before the visualizer reads it. On the **two-Pi rig** the visualizer is on its own Pi, so that ordering is moot — the panel Pi sets its own mic gain in `provision-viz.sh` and runs `nowplaying-viz` + `nowplaying-sync` (installed by `provision-viz.sh`); the main Pi's `nowplaying-viz` is **disabled**. The Display-1 units are installed/enabled by `provision.sh`.
 
 ## Key constraints / decisions
 
 - Recognition uses **`shazamio`**, not `songrec` (no arm64 package, no Rust on the Pi). Works because the Pi is on Python 3.13 with the **`audioop-lts`** backport (3.13 removed stdlib `audioop`). For a shipped product, swap to a licensed API (AudD / ACRCloud) behind a proxy.
 - Display rotation is **software** (portrait canvas → 800×480 panel), so there are no `config.txt` HDMI hacks.
 - The venv is created with `--system-site-packages` so numpy/Pillow/evdev come from apt, not pip; `requirements.txt` only carries shazamio, audioop-lts, qrcode. **`rgbmatrix` is NOT in the venv** — it's pip-installed into system `python3`, which is why `nowplaying-viz.service` runs `/usr/bin/python3` (not the venv) while `nowplaying.service` uses the venv.
-- The mic is shared via ALSA `dsnoop` (`asound.conf`), addressed by card **name** (`CARD=Device`) since onboard audio is blacklisted for HUB75 timing (so the USB mic is card 0). The dsnoop slave pins the mic's native S16_LE/mono/44.1k (it must — `dsnoop` binds raw `hw`, which can't sample-rate-convert).
+- On a single-Pi build the mic is shared via ALSA `dsnoop` (`asound.conf`), addressed by card **name** (`CARD=Device`) since onboard audio is blacklisted for HUB75 timing (so the USB mic is card 0). The dsnoop slave pins the mic's native S16_LE/mono/44.1k (it must — `dsnoop` binds raw `hw`, which can't sample-rate-convert). The **two-Pi rig** has one mic client per box, so each uses a plain single-client `plug`→`hw` map instead (`asound-viz.conf` on the panel Pi; a BRIO map on the main Pi) — no `dsnoop`. The card is still addressed by name. `recognizer.set_capture_gain()` resolves the real ALSA card from `arecord -l` when the mic is an alias like `shared_mic`, so gain lands on the right hardware (C-Media `Device`, Logitech `BRIO`, …).
 
 ## Useful env vars
 

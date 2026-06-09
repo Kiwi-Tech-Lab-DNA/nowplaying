@@ -22,11 +22,17 @@ is done; this doc is now the *why*, and the **as-built specifics live in
   `np_matrix.py` — the IO half (mic→numpy FFT→HUB75), with a `SpectrumReader`
   capture thread and a vectorized `VizRenderer` for Pi-3 speed
   (`test_np_matrix_viz.py` pins it to `np_viz`).
-- Runs as its own `nowplaying-viz.service`, pinned via `isolcpus=3`. Shares the
-  USB mic with the recognizer through an ALSA `dsnoop` device (`asound.conf`).
+- Runs as its own `nowplaying-viz.service`, pinned via `isolcpus=3`. On a single-Pi
+  build it shares the USB mic with the recognizer through an ALSA `dsnoop` device.
 - Mode 10 "Album Embers" colors itself from the now-playing track's cover art.
-- Still open: real cover-art coupling is done; the `adafruit-hat-pwm` mapping is
-  optional pending a soldered GPIO4→GPIO18 jumper.
+- The `adafruit-hat-pwm` mapping is now the default in `config.toml` — the
+  GPIO4→GPIO18 hardware-PWM jumper is **soldered** (done 2026-06-09).
+- **As of 2026-06-09 the dev rig moved Display 2 onto its own Pi** (the two-Pi
+  split) to eliminate the residual flicker — on one Pi, Display-1 framebuffer
+  writes contend with the panel's bit-bang refresh. The panel Pi runs only the
+  visualizer + a LAN sync that pulls the control file + cover from the main Pi
+  (so each Pi has its own mic, no `dsnoop`). Full rationale + the single-board
+  product path: [product-architecture.md](product-architecture.md).
 
 ## Aesthetic / intent
 
