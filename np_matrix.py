@@ -583,7 +583,7 @@ class VizControls:
                                    brightness=new["brightness"], w=self.w, h=self.h)
             cover = CoverPalette(renderer) if new["mode"] == 10 else None
             print(f"viz controls: mode -> {new['mode']} "
-                  f"({np_viz.MODE_NAMES.get(new['mode'], '?')})")
+                  f"({np_control.mode_name(new['mode'])})")
         else:
             print(f"viz controls: gain={new['gain']} brightness={new['brightness']}")
         self.applied = new
@@ -674,6 +674,10 @@ def _png_preview(path):
     levels = np_viz.log_gravity(
         [v for v in np_viz.demo_spectrum()], out_sz=np_viz.AUDIO_SZ)
     modes = [cfg["mode"]] if "NP_VIZ_MODE" in os.environ else list(np_viz.MODE_NAMES)
+    modes = [m for m in modes if m != np_control.CLOCK_MODE]   # clock has no spectrum tile
+    if not modes:                                              # NP_VIZ_MODE=0 (Clock)
+        print("clock mode has no spectrum preview — see: python3 np_clock.py")
+        return
     scale, pad, label_h = 6, 8, 14
     cw, ch = np_viz.WIDTH * scale, np_viz.HEIGHT * scale
     ncol = 2 if len(modes) > 1 else 1
@@ -740,15 +744,19 @@ def _run_panel():
     # quiet only after clock_hold_seconds of sustained sub-floor level and back
     # to the spectrum the instant sound returns. Disabled (no gate) when the
     # clock is turned off, so `silent` stays False and the spectrum always shows.
+    # Clock face for Display 2. It shows when the user selects the "Clock" mode
+    # (np_control.CLOCK_MODE) from Display 1's controls page, OR — while a spectrum
+    # mode is active — once the room holds quiet (the silence gate below). Always
+    # built (a cheap cached bitmap) since the clock mode is always selectable; the
+    # gate is built only when clock-on-silence is enabled ([visualizer] clock).
+    clockface = ClockFace(cfg["cols"], cfg["rows"],
+                          fmt24=cfg["clock_24h"], blink=cfg["clock_blink"])
     gate = None
-    clockface = None
     if cfg["clock"]:
         window_s = FFT_SIZE / SAMPLE_RATE
         needed = np_silence.needed_samples(sample_seconds=window_s,
                                            hold_seconds=cfg["clock_hold"])
         gate = np_silence.SilenceGate(floor=cfg["clock_rms"], needed=needed)
-        clockface = ClockFace(cfg["cols"], cfg["rows"],
-                              fmt24=cfg["clock_24h"], blink=cfg["clock_blink"])
     reader = SpectrumReader(spec, min_bin=min_bin, max_bin=max_bin,
                             debug=cfg["debug"], gate=gate)
     reader.start()
@@ -769,7 +777,7 @@ def _run_panel():
     cover = CoverPalette(renderer) if state["mode"] == 10 else None
     controls = VizControls(state, w=cfg["cols"], h=cfg["rows"], forced_mode=forced_mode)
     frame_dt = 1.0 / max(cfg["fps"], 1.0)
-    print(f"visualizer up: mode {state['mode']} ({np_viz.MODE_NAMES[state['mode']]}), "
+    print(f"visualizer up: mode {state['mode']} ({np_control.mode_name(state['mode'])}), "
           f"gain={state['gain']} brightness={state['brightness']}, "
           f"{cfg['cols']}x{cfg['rows']} via {cfg['mapping']}")
     try:
@@ -781,8 +789,8 @@ def _run_panel():
             levels, ended, silent = reader.snapshot()
             if ended:                              # mic stream gone
                 break
-            if clockface is not None and silent:   # quiet room -> show the clock
-                img = clockface.image(time.localtime(), renderer.brightness)
+            if renderer.mode == np_control.CLOCK_MODE or silent:   # clock face:
+                img = clockface.image(time.localtime(), renderer.brightness)  # selected, or silence-gated
             else:
                 img = Image.frombytes("RGB", (cfg["cols"], cfg["rows"]),
                                       renderer.render(levels))

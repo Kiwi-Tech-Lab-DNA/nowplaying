@@ -486,7 +486,7 @@ def compose_viz_controls(state):
     _ctl_btn(d, VIZ_MODE_PREV, "‹")
     _ctl_btn(d, VIZ_MODE_NEXT, "›")
     nf = font("DejaVuSans-Bold.ttf", 22)         # fits the longest name in the gap
-    name = _ellipsize(d, f"{mode} · {np_viz.MODE_NAMES.get(mode, '?')}", nf, 256)
+    name = _ellipsize(d, f"{mode} · {np_control.mode_name(mode)}", nf, 256)
     _center(d, 210, name, nf, (255, 255, 255))
 
     d.text((m, 320), "BRIGHTNESS", font=font("DejaVuSans-Bold.ttf", 18), fill=(130, 140, 160))

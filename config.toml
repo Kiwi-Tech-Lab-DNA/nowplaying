@@ -78,15 +78,16 @@ silence = false       # default false
 # redeploy won't change the live panel until that file is removed. The values here
 # are the shipped defaults for a box that's never been touched. (Step/range live as
 # np_control constants: gain 0.25..4.0 by 0.25, brightness 0.1..1.0 by 0.1.)
-mode = 10             # 1..11; see np_viz.MODE_NAMES (10 = Album Embers, 11 = Block Spectrum). default 8
+mode = 10             # 0..11; 0 = Clock, 1..11 spectrum (10 = Album Embers, 11 = Block Spectrum). default 8
 gain = 1.0            # spectrum amplification = "mic sensitivity" on the UI. default 1.0
 brightness = 1.0      # software dim of the rendered colors, 0..1. default 1.0
 fps = 30.0            # render/redraw cap. default 30
-# --- idle clock (shown when the room is silent) -----------------------------
+# --- idle clock (shown when the room is silent, or when "Clock" mode is picked) --
 # A quiet room has no music, so the spectrum just twitches on the mic's noise
 # floor. Instead, after clock_hold_seconds of sustained silence the panel shows a
 # clock; it snaps back to the visualizer the instant sound returns. The clock
-# brightness follows the visualizer's `brightness` above.
+# brightness follows the visualizer's `brightness` above. To show the clock ALL the
+# time, select "Clock" (mode 0) from Display 1's controls, or set `mode = 0` above.
 clock = true              # show a clock when silent (false = always spectrum). default true
 clock_24h = false         # true = 24h zero-padded (09:05); false = 12h, no leading zero (9:05). default false
 clock_blink = true        # blink the colon once per second. default true

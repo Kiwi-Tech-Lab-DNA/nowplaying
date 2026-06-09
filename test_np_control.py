@@ -18,10 +18,11 @@ import np_viz
 def test_wrap_mode_steps_and_wraps():
     assert c.wrap_mode(5, +1) == 6
     assert c.wrap_mode(5, -1) == 4
-    assert c.wrap_mode(c.MODE_MAX, +1) == c.MODE_MIN     # 10 -> 1 (wrap up)
-    assert c.wrap_mode(c.MODE_MIN, -1) == c.MODE_MAX     # 1 -> 10 (wrap down)
-    # range matches the viz mode table exactly
-    assert (c.MODE_MIN, c.MODE_MAX) == (min(np_viz.MODE_NAMES), max(np_viz.MODE_NAMES))
+    assert c.wrap_mode(c.MODE_MAX, +1) == c.MODE_MIN     # last -> Clock (wrap up)
+    assert c.wrap_mode(c.MODE_MIN, -1) == c.MODE_MAX     # Clock -> last (wrap down)
+    # the selectable set is the Clock plus every viz render mode
+    assert c.MODE_MIN == c.CLOCK_MODE
+    assert c.MODE_MAX == max(np_viz.MODE_NAMES)
 
 
 def test_wrap_mode_stays_in_range_over_a_full_loop():
@@ -31,8 +32,16 @@ def test_wrap_mode_stays_in_range_over_a_full_loop():
         assert c.MODE_MIN <= m <= c.MODE_MAX
         seen.add(m)
         m = c.wrap_mode(m, +1)
-    assert seen == set(np_viz.MODE_NAMES)                # visits every mode once
-    assert m == c.MODE_MIN                               # back to start
+    # visits the clock + every viz mode once, then returns to the start
+    assert seen == {c.CLOCK_MODE} | set(np_viz.MODE_NAMES)
+    assert m == c.MODE_MIN
+
+
+def test_mode_name_clock_and_viz():
+    assert c.mode_name(c.CLOCK_MODE) == c.CLOCK_NAME
+    some = max(np_viz.MODE_NAMES)
+    assert c.mode_name(some) == np_viz.MODE_NAMES[some]
+    assert c.mode_name(999) == "?"                       # unknown viz mode
 
 
 # --- clamps ------------------------------------------------------------------
@@ -119,7 +128,8 @@ def test_parse_non_dict_returns_fallback():
 
 def test_clamp_state_normalizes_config_values():
     # config can hold out-of-range values; clamp_state is how a fallback is built
-    assert c.clamp_state({"mode": 0, "gain": 10.0, "brightness": 2.0}) == \
+    # (mode -3 is below CLOCK_MODE, so it clamps up to MODE_MIN)
+    assert c.clamp_state({"mode": -3, "gain": 10.0, "brightness": 2.0}) == \
         {"mode": c.MODE_MIN, "gain": c.GAIN_MAX, "brightness": c.BRIGHT_MAX}
 
 

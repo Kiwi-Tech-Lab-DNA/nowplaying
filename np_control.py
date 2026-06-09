@@ -15,7 +15,8 @@ the same posture as np_config. It imports np_viz (also stdlib) only to learn the
 valid mode range from the one mode table.
 
 State is a plain `{"mode", "gain", "brightness"}` dict:
-- mode       : 1..len(np_viz.MODE_NAMES) — the visualizer mode (wraps when stepped)
+- mode       : CLOCK_MODE(0) or 1..max(np_viz.MODE_NAMES) — 0 shows the idle clock,
+               1..N pick a visualizer render mode; stepping wraps across the whole set
 - gain       : GAIN_MIN..GAIN_MAX — spectrum amplification ("mic sensitivity")
 - brightness : BRIGHT_MIN..BRIGHT_MAX — software dim of the rendered colors (0..1)
 
@@ -30,9 +31,22 @@ import os
 
 import np_viz
 
-# Valid mode range, taken straight from the one mode table so it can never drift.
-MODE_MIN = min(np_viz.MODE_NAMES)
-MODE_MAX = max(np_viz.MODE_NAMES)
+# Valid (selectable) mode range. The visualizer's render modes come from np_viz's
+# one mode table (1..N). Mode 0 is a synthetic "Clock" face the user can also pick
+# from the Display 1 controls page — it shows np_clock instead of the spectrum
+# (handy for a quiet placement, or just to read the time). So the selectable range
+# is CLOCK_MODE..last-viz-mode and stepping wraps across all of it.
+CLOCK_MODE = 0
+CLOCK_NAME = "Clock"
+MODE_MIN = CLOCK_MODE                       # the clock sits first in the cycle
+MODE_MAX = max(np_viz.MODE_NAMES)           # ...through the last visualizer mode
+
+
+def mode_name(m):
+    """Display name for a selectable mode: 'Clock' for CLOCK_MODE, otherwise the
+    viz mode table's name ('?' for an unknown value). The one place mode→label
+    lives, so Display 1's controls and the visualizer's logs agree."""
+    return CLOCK_NAME if int(m) == CLOCK_MODE else np_viz.MODE_NAMES.get(int(m), "?")
 
 # Spectrum amplification ("mic sensitivity"): the songid Gain slider. 1.0 is the
 # shipped default; the range/step give a useful spread without a dead or clipped
