@@ -80,7 +80,7 @@ cols = 64             # default 64
 chain = 1             # panels daisy-chained. default 1
 parallel = 1          # parallel chains. default 1
 gpio_mapping = "adafruit-hat"   # "adafruit-hat-pwm" iff the GPIO4-GPIO18 jumper is soldered
-slowdown_gpio = 2     # raise to 3-4 if the panel glitches on a Pi 3. default 2
+slowdown_gpio = 3     # raise to 3-4 if the panel glitches on a Pi 3. default 2
 pwm_bits = 11         # color depth. default 11
 hw_brightness = 70    # panel hardware brightness 0..100 (run brighter behind the diffuser). default 70
 # rgb-matrix drops root to user "daemon" after GPIO init by default, which breaks
