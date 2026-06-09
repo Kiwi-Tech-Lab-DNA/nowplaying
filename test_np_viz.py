@@ -341,6 +341,63 @@ def test_wire_segments_count_and_motion():
     assert a != b                                   # rotation changes the projection
 
 
+# --- warp starfield (mode 15): the other time-driven mode ---------------------
+
+def test_warp_scrolls_with_time_and_is_deterministic():
+    # Like 12-14: autonomous motion on a fixed spectrum, but deterministic at a fixed t.
+    levels = [0.8] * np_viz.AUDIO_SZ
+    a = np_viz.render(levels, mode=np_viz.STAR_MODE, t=0.0)
+    b = np_viz.render(levels, mode=np_viz.STAR_MODE, t=2.0)
+    assert a != b, "warp did not move with t"
+    assert a == np_viz.render(levels, mode=np_viz.STAR_MODE, t=0.0)
+    assert a == np_viz.render(levels, mode=np_viz.STAR_MODE)   # default t == t=0.0
+
+
+def test_warp_lights_up_and_density_scales_with_level():
+    # A loud broadband room clears more stars' activation thresholds -> denser field.
+    quiet = [0.15] * np_viz.AUDIO_SZ
+    loud = [0.95] * np_viz.AUDIO_SZ
+    assert sum(np_viz.render(loud, mode=np_viz.STAR_MODE, t=0.0)) > 0, "warp dark when loud"
+    assert sum(np_viz.render(loud, mode=np_viz.STAR_MODE, t=0.0)) > \
+        sum(np_viz.render(quiet, mode=np_viz.STAR_MODE, t=0.0)), "warp not density-reactive"
+
+
+def test_warp_reacts_to_bass():
+    # Same broadband level (same active set) but more bass -> longer/brighter streaks.
+    flat = [0.4] * np_viz.AUDIO_SZ
+    bassy = list(flat)
+    for i in range(0, 24):                          # lift the BASS_IDX neighborhood
+        bassy[i] = 1.0
+    assert sum(np_viz.render(bassy, mode=np_viz.STAR_MODE, t=1.0)) > \
+        sum(np_viz.render(flat, mode=np_viz.STAR_MODE, t=1.0)), "warp has no bass pull"
+
+
+def test_warp_star_count_knob():
+    # The config `stars` knob scales the field: 0 stars -> a black frame, and more
+    # stars -> a denser (brighter-summed) field on the same spectrum/time.
+    loud = [0.95] * np_viz.AUDIO_SZ
+    assert sum(np_viz.render(loud, mode=np_viz.STAR_MODE, t=0.4, nstars=0)) == 0
+    sparse = sum(np_viz.render(loud, mode=np_viz.STAR_MODE, t=0.4, nstars=8))
+    dense = sum(np_viz.render(loud, mode=np_viz.STAR_MODE, t=0.4, nstars=40))
+    assert dense > sparse, "more stars did not make a denser field"
+    # default render (no nstars arg) == explicitly passing the default
+    assert np_viz.render(loud, mode=np_viz.STAR_MODE, t=0.4) == \
+        np_viz.render(loud, mode=np_viz.STAR_MODE, t=0.4, nstars=np_viz.NSTARS)
+
+
+def test_warp_uses_cover_palette():
+    # The cover-palette hook: stars are colored from (art0, art1), so a blue cover
+    # paints a blue field where the default fire palette would be red/orange.
+    loud = [0.95] * np_viz.AUDIO_SZ
+    blue = np_viz.render(loud, mode=np_viz.STAR_MODE, t=0.5,
+                         art0=(0.0, 0.2, 1.0), art1=(0.1, 0.0, 0.8))
+    fire = np_viz.render(loud, mode=np_viz.STAR_MODE, t=0.5)
+    assert blue != fire                             # palette actually reaches the pixels
+    # blue field should carry more blue than red; the fire field the reverse.
+    assert sum(blue[2::3]) > sum(blue[0::3])
+    assert sum(fire[0::3]) > sum(fire[2::3])
+
+
 def test_demo_spectrum_range_and_length():
     s = np_viz.demo_spectrum()
     assert len(s) == np_viz.AUDIO_SZ

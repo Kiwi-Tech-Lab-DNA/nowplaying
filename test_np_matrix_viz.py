@@ -22,11 +22,12 @@ def _max_diff(a, b):
 
 
 def _check(levels, mode, gain=1.0, brightness=1.0,
-           art0=np_viz.ART_DEFAULT0, art1=np_viz.ART_DEFAULT1, t=0.0):
+           art0=np_viz.ART_DEFAULT0, art1=np_viz.ART_DEFAULT1, t=0.0,
+           nstars=np_viz.NSTARS):
     ref = np_viz.render(levels, mode=mode, gain=gain, brightness=brightness,
-                        art0=art0, art1=art1, t=t)
+                        art0=art0, art1=art1, t=t, nstars=nstars)
     got = np_matrix.VizRenderer(mode, gain=gain, brightness=brightness,
-                                art0=art0, art1=art1).render(levels, t)
+                                art0=art0, art1=art1, nstars=nstars).render(levels, t)
     assert len(got) == len(ref) == np_viz.WIDTH * np_viz.HEIGHT * 3
     d = _max_diff(ref, got)
     assert d <= 1, f"mode {mode} gain {gain} bri {brightness} t {t}: max channel diff {d}"
@@ -82,6 +83,30 @@ def test_matches_shape_modes_across_time():
             for levels in cases.values():
                 _check(levels, mode, t=t)
                 _check(levels, mode, gain=2.0, brightness=0.4, t=t)
+
+
+def test_matches_warp_across_time_and_palette():
+    # Mode 15 (Warp) is time-driven like 12-14, so the twin must match the reference
+    # at arbitrary t — and with a cover palette, since stars are art-colored.
+    demo = np_viz.demo_spectrum()
+    cases = {"silent": [0.0] * np_viz.AUDIO_SZ,
+             "full": [1.0] * np_viz.AUDIO_SZ,
+             "demo": demo,
+             "log": np_viz.log_gravity(demo)}
+    for t in (0.0, 0.37, 1.5, 10.0, 123.456):
+        for levels in cases.values():
+            _check(levels, np_viz.STAR_MODE, t=t)
+            _check(levels, np_viz.STAR_MODE, gain=2.0, brightness=0.4, t=t)
+            _check(levels, np_viz.STAR_MODE, t=t,
+                   art0=(0.0, 0.2, 1.0), art1=(0.1, 0.0, 0.8))
+
+
+def test_matches_warp_with_custom_star_count():
+    # The config `stars` knob must keep the twin byte-matched at non-default counts,
+    # including 0 (empty field, a fully black frame).
+    levels = np_viz.log_gravity(np_viz.demo_spectrum())
+    for nstars in (0, 1, 12, 64):
+        _check(levels, np_viz.STAR_MODE, t=0.6, nstars=nstars)
 
 
 def test_render_returns_bytes():

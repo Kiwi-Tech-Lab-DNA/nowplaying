@@ -258,7 +258,7 @@ class VizRenderer:
 
     def __init__(self, mode, gain=1.0, brightness=1.0,
                  art0=np_viz.ART_DEFAULT0, art1=np_viz.ART_DEFAULT1,
-                 w=np_viz.WIDTH, h=np_viz.HEIGHT):
+                 w=np_viz.WIDTH, h=np_viz.HEIGHT, nstars=np_viz.NSTARS):
         import numpy as np                          # lazy: host preview needs none
         self.np = np
         self.mode = mode
@@ -266,6 +266,7 @@ class VizRenderer:
         self.brightness = brightness
         self.art0, self.art1 = art0, art1
         self.w, self.h = w, h
+        self.nstars = nstars                        # mode-15 Warp field size (config)
         self._precompute()
 
     def _precompute(self):
@@ -342,6 +343,10 @@ class VizRenderer:
         if mode in v.SHAPE_MODES:                           # SCROLLING SHAPES 12-14
             R, G, B = self._render_shapes(np, v, levels, t)
             black = np.zeros((h, w), dtype=bool)            # shapes own the whole panel
+
+        elif mode == v.STAR_MODE:                           # WARP starfield (15)
+            R, G, B = self._render_stars(np, v, levels, t)
+            black = np.zeros((h, w), dtype=bool)            # stars own the whole panel
 
         elif mode in (1, 2, 3, 4):                          # COARSE BARS
             val = np.clip(_vaudio_read(np, lv, self.coarse_idx) * g, 0.0, 1.0)
@@ -470,6 +475,28 @@ class VizRenderer:
                     d = _vseg_dist(np, dx, dy, *e)
                     best = d if best is None else np.minimum(best, d)
                 wgt = s.val * _vsmoothstep(np, v.WIRE_LINE, 0.0, best)
+            R = R + wgt * s.col[0]
+            G = G + wgt * s.col[1]
+            B = B + wgt * s.col[2]
+        return R, G, B
+
+    def _render_stars(self, np, v, levels, t):
+        """Vectorized twin of np_viz's mode 15 (Warp). The whole starfield (head/tail
+        endpoints, brightness, cover color) comes from the shared, pure np_viz._stars
+        — identical Python floats here and in the reference — so only the per-pixel
+        segment distance is vectorized, and the two match byte-for-byte. Stars are
+        soft additive segments summed in the fixed far->near order (do NOT reduce over
+        a star axis) so float rounding agrees with the scalar reference."""
+        X, Y = self.X, self.Y
+        stars = v._stars(t, levels, self.gain, self.art0, self.art1, self.nstars)
+        R = np.zeros_like(X)
+        G = np.zeros_like(X)
+        B = np.zeros_like(X)
+        for s in stars:
+            if s.val <= 0.0:
+                continue
+            d = _vseg_dist(np, X, Y, s.tx, s.ty, s.hx, s.hy)
+            wgt = s.val * _vsmoothstep(np, v.STAR_WIDTH, 0.0, d)
             R = R + wgt * s.col[0]
             G = G + wgt * s.col[1]
             B = B + wgt * s.col[2]
@@ -623,10 +650,11 @@ class VizControls:
 
     POLL_SECONDS = 0.4
 
-    def __init__(self, state, w, h, forced_mode=None):
+    def __init__(self, state, w, h, forced_mode=None, nstars=np_viz.NSTARS):
         self.applied = dict(state)
         self.w, self.h = w, h
         self.forced_mode = forced_mode
+        self.nstars = nstars                       # config-only; preserved on rebuild
         self._next_poll = 0.0
 
     def maybe_apply(self, now, renderer, cover):
@@ -642,7 +670,8 @@ class VizControls:
         renderer.brightness = new["brightness"]
         if new["mode"] != self.applied["mode"]:
             renderer = VizRenderer(new["mode"], gain=new["gain"],
-                                   brightness=new["brightness"], w=self.w, h=self.h)
+                                   brightness=new["brightness"], w=self.w, h=self.h,
+                                   nstars=self.nstars)
             cover = CoverPalette(renderer) if new["mode"] == 10 else None
             print(f"viz controls: mode -> {new['mode']} "
                   f"({np_control.mode_name(new['mode'])})")
@@ -700,6 +729,10 @@ def _cfg():
         min_hz=float(g("min_hz", default=0.0)),
         max_hz=float(g("max_hz", default=8000.0)),
         tilt=float(g("tilt", default=0.0)),
+        # Mode 15 (Warp) starfield size. Clamped >=0; more stars = a denser, busier
+        # field but a heavier per-frame numpy pass (capture is decoupled, so a slow
+        # frame just drops, never overruns the mic — but don't go wild on a Pi 3).
+        stars=max(0, int(g("stars", default=np_viz.NSTARS))),
         min_db=float(g("min_db", default=-100.0)),
         max_db=float(g("max_db", default=-30.0)),
         smoothing=float(g("smoothing", default=0.6)),
@@ -834,10 +867,11 @@ def _run_panel():
         state = dict(state, mode=forced_mode)
     renderer = VizRenderer(state["mode"], gain=state["gain"],
                            brightness=state["brightness"],
-                           w=cfg["cols"], h=cfg["rows"])
+                           w=cfg["cols"], h=cfg["rows"], nstars=cfg["stars"])
     # Mode 10 alone tracks the now-playing cover's colors; no-op for other modes.
     cover = CoverPalette(renderer) if state["mode"] == 10 else None
-    controls = VizControls(state, w=cfg["cols"], h=cfg["rows"], forced_mode=forced_mode)
+    controls = VizControls(state, w=cfg["cols"], h=cfg["rows"],
+                           forced_mode=forced_mode, nstars=cfg["stars"])
     frame_dt = 1.0 / max(cfg["fps"], 1.0)
     start = time.monotonic()                   # t=0 for the time-driven shape modes
     print(f"visualizer up: mode {state['mode']} ({np_control.mode_name(state['mode'])}), "

@@ -103,15 +103,37 @@ DENSITY_FADE = 0.14      # smoothstep width of a shape's audio activation (no ha
 CUBE_FACES = (1.0, 0.62, 0.40)   # mode 13 top / left / right face brightness
 WIRE_LINE = 1.3          # mode 14 line half-thickness (LEDs) before the soft falloff
 
+# Mode 15 "Warp": a radial starfield — streaks emanating from a center vanishing
+# point and accelerating outward (the eye reads radial motion as 3D depth, which
+# is what makes it cinematic on a tiny panel). Like 12-14 it is TIME-driven and a
+# pure function of (levels, t): each star's z-progress is a *constant* hash-seeded
+# speed * t (NOT an audio-integrated velocity — that would need history and break
+# purity), and audio only modulates instantaneous attributes — bass stretches the
+# streaks (warp pull) and lifts brightness, broadband energy gates field density.
+# Stars are colored from the now-playing cover via the same (art0, art1) palette
+# Mode 10 uses (so it degrades to the default fire embers with no cover), drawn as
+# soft radial segments reusing the Mode-14 seg-distance compositor. See `_stars`.
+NSTARS = 28              # fixed pool of warp streaks
+STAR_REACH = 42.0        # screen radius (px from center) a star reaches before wrapping
+STAR_CURVE = 2.2         # >1: stars accelerate outward (the perspective-warp feel)
+STAR_SLOW = 0.05         # z-cycles/sec of the slowest (far) star — parallax floor
+STAR_FAST = 0.22         # z-cycles/sec of the nearest (fast) star — parallax ceiling
+STAR_WIDTH = 1.1         # streak half-thickness (LEDs) before the soft falloff
+STAR_LEN_BASE = 1.5      # streak length at zero bass (px) — a near-point at the core
+STAR_LEN_BASS = 7.0      # extra streak length at full bass (px) — the warp stretch
+STAR_DIM = 0.15          # brightness floor at the center; ramps to 1.0 at the edge
+STAR_BRIGHT_BASE = 0.6   # field brightness at zero bass (bass lifts it to 1.0)
+
 # 1-indexed to match the shader's u_mode and the songid UI numbering.
 MODE_NAMES = {
     1: "Rainbow", 2: "Classic VU", 3: "Mono", 4: "Peak Dots", 5: "Snake",
     6: "Embers", 7: "Confetti", 8: "Fine Spectrum", 9: "Plasma",
     10: "Album Embers", 11: "Block Spectrum",
-    12: "Glow Drift", 13: "Drift Cubes", 14: "Wire Spin",
+    12: "Glow Drift", 13: "Drift Cubes", 14: "Wire Spin", 15: "Warp",
 }
 MODE_DEFAULT = 8     # viz.js boots in Fine Spectrum
 SHAPE_MODES = (12, 13, 14)       # the time-driven scrolling-shape family
+STAR_MODE = 15                   # the time-driven radial warp starfield (cover-colored)
 
 
 # --- scalar / color helpers (GLSL builtins, in stdlib) ----------------------
@@ -441,7 +463,68 @@ def _shape_pixel(mode, x, y, shapes):
     return (racc, gacc, bacc)
 
 
-def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h, shapes=None):
+# --- warp starfield (mode 15): the other time-driven mode --------------------
+# Same pure-field trick as `_shapes`: `_stars` turns (t, levels, gain, art0, art1)
+# into a list of ready-to-draw Star segments (head/tail in canvas coords, audio
+# brightness, cover color); `_star_pixel` composites that list at one fragment.
+# Both are PURE and called identically by np_viz.render and np_matrix.VizRenderer,
+# so the per-star scalars are byte-identical and only the per-pixel seg-distance is
+# vectorized — exactly like Wire Spin (mode 14), which this reuses `_seg_dist` for.
+Star = collections.namedtuple("Star", "z hx hy tx ty val col")
+
+
+def _stars(t, levels, gain, art0, art1, nstars=NSTARS):
+    """The warp starfield at time `t` for `levels`/`gain`, colored by (art0, art1).
+
+    A list of `Star` records sorted far->near. Each star streaks outward from the
+    panel center along a fixed hashed angle; its position is `STAR_REACH * z**CURVE`
+    where `z = fract(speed*t + phase)` rides a *constant* hashed speed (parallax) —
+    so motion is a pure function of t, never an audio-integrated velocity. Audio only
+    modulates the instant: bass lengthens the streak + lifts brightness, a star fades
+    in by `_smoothstep` as the broadband level clears its hashed threshold (louder
+    room -> denser field), and the per-star color is one of the two cover embers.
+    """
+    bass = _clamp(audio_read(levels, BASS_IDX) * gain, 0.0, 1.0)
+    energy = _clamp(audio_read(levels, BROAD_IDX) * gain, 0.0, 1.0)
+    bright = STAR_BRIGHT_BASE + (1.0 - STAR_BRIGHT_BASE) * bass
+    length = STAR_LEN_BASE + STAR_LEN_BASS * bass
+    cx, cy = WIDTH * 0.5, HEIGHT * 0.5
+    stars = []
+    for k in range(nstars):
+        fk = float(k)
+        theta = _hash(fk, 1.0) * (2.0 * math.pi)
+        speed = _mix(STAR_SLOW, STAR_FAST, _hash(fk, 2.0))
+        z = _fract(speed * t + _hash(fk, 3.0))
+        r_head = STAR_REACH * (z ** STAR_CURVE)
+        r_tail = max(r_head - length, 0.0)
+        dx, dy = math.cos(theta), math.sin(theta)
+        act = _hash(fk, 5.0)
+        vis = _smoothstep(act, act + DENSITY_FADE, energy)
+        val = vis * bright * (STAR_DIM + (1.0 - STAR_DIM) * z)
+        col = art0 if _hash(fk, 8.0) < 0.5 else art1
+        stars.append(Star(z, cx + dx * r_head, cy + dy * r_head,
+                          cx + dx * r_tail, cy + dy * r_tail, val, col))
+    stars.sort(key=lambda s: s.z)              # far->near; stable, ties keep k order
+    return stars
+
+
+def _star_pixel(x, y, stars):
+    """Composite the warp starfield at fragment (x,y) into a raw (r,g,b). Each star
+    is an additive soft segment (cover-colored), summed in the fixed far->near order
+    so float-add rounding matches the numpy twin. Skips a star faded to 0."""
+    racc = gacc = bacc = 0.0
+    for s in stars:
+        if s.val <= 0.0:
+            continue
+        w = s.val * _smoothstep(STAR_WIDTH, 0.0,
+                                _seg_dist(x, y, s.tx, s.ty, s.hx, s.hy))
+        racc += w * s.col[0]
+        gacc += w * s.col[1]
+        bacc += w * s.col[2]
+    return (racc, gacc, bacc)
+
+
+def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h, field=None):
     """Color (0..1 floats) of the fragment at canvas coord (x,y), y up.
 
     A near-line-for-line port of 1.frag's main(); `brightness` folds in the
@@ -453,9 +536,11 @@ def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h, shapes=None):
     def emit(c):
         return (c[0] * brightness, c[1] * brightness, c[2] * brightness)
 
-    # MODES 12-14: the scrolling-shape family draws its own field (no coarse/fine grid).
+    # MODES 12-15: the time-driven modes each draw their own field (no coarse/fine grid).
     if mode in SHAPE_MODES:
-        return emit(_shape_pixel(mode, x, y, shapes or ()))
+        return emit(_shape_pixel(mode, x, y, field or ()))
+    if mode == STAR_MODE:
+        return emit(_star_pixel(x, y, field or ()))
 
     cell_w = w / COLS
     cell_h = h / ROWS
@@ -579,25 +664,32 @@ def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h, shapes=None):
 
 
 def render(levels, mode=MODE_DEFAULT, gain=1.0, brightness=1.0,
-           art0=ART_DEFAULT0, art1=ART_DEFAULT1, w=WIDTH, h=HEIGHT, t=0.0):
+           art0=ART_DEFAULT0, art1=ART_DEFAULT1, w=WIDTH, h=HEIGHT, t=0.0,
+           nstars=NSTARS):
     """Render the processed spectrum `levels` to a flat RGB framebuffer.
 
     Returns a bytearray of length w*h*3, row-major from the TOP-LEFT (so it
     drops straight into a PIL Image or rgb-matrix SetImage). Bars grow upward,
     so the framebuffer is vertically flipped relative to the shader's y-up.
 
-    `t` (seconds) drives the time-based modes 12-14 (the scrolling-shape family);
-    it's ignored by the audio-only modes 1-11, so it defaults to 0.0 and leaves
-    every existing caller/test unchanged. render stays a pure function of (levels, t).
+    `t` (seconds) drives the time-based modes 12-14 (the scrolling-shape family)
+    and 15 (the Warp starfield); it's ignored by the audio-only modes 1-11, so it
+    defaults to 0.0 and leaves every existing caller/test unchanged. render stays a
+    pure function of (levels, t).
     """
     buf = bytearray(w * h * 3)
-    shapes = _shapes(mode, t, levels, gain) if mode in SHAPE_MODES else None
+    if mode in SHAPE_MODES:
+        field = _shapes(mode, t, levels, gain)
+    elif mode == STAR_MODE:
+        field = _stars(t, levels, gain, art0, art1, nstars)
+    else:
+        field = None
     for py in range(h):
         y = (h - 1 - py) + 0.5             # flip: shader y is up, py is down
         base = py * w * 3
         for px in range(w):
             r, g, b = _shade(mode, px + 0.5, y, levels, gain, brightness,
-                             art0, art1, w, h, shapes)
+                             art0, art1, w, h, field)
             i = base + px * 3
             buf[i] = int(_clamp(r, 0.0, 1.0) * 255.0 + 0.5)
             buf[i + 1] = int(_clamp(g, 0.0, 1.0) * 255.0 + 0.5)

@@ -78,10 +78,14 @@ silence = false       # default false
 # redeploy won't change the live panel until that file is removed. The values here
 # are the shipped defaults for a box that's never been touched. (Step/range live as
 # np_control constants: gain 0.25..4.0 by 0.25, brightness 0.1..1.0 by 0.1.)
-mode = 10             # 0..14; 0 = Clock, 1..14 viz (10=Album Embers, 11=Block Spectrum, 12-14=scrolling shapes). default 8
+mode = 15             # 0..15; 0 = Clock, 1..15 viz (10=Album Embers, 11=Block Spectrum, 12-14=scrolling shapes, 15=Warp). default 8
 gain = 1.0            # spectrum amplification = "mic sensitivity" on the UI. default 1.0
 brightness = 1.0      # software dim of the rendered colors, 0..1. default 1.0
 fps = 30.0            # render/redraw cap. default 30
+# Mode 15 "Warp" only: number of radial star streaks in the field. More = denser
+# and busier, but a heavier per-frame numpy pass on the Pi 3 (capture is decoupled,
+# so a slow frame just drops — it never overruns the mic). Clamped >= 0.
+stars = 50            # Warp starfield size. default 28
 # --- idle clock (shown when the room is silent, or when "Clock" mode is picked) --
 # A quiet room has no music, so the spectrum just twitches on the mic's noise
 # floor. Instead, after clock_hold_seconds of sustained silence the panel shows a
