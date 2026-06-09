@@ -8,6 +8,7 @@ songid.extract() — so np_display/np_show render it unchanged.
 import asyncio
 import json
 import os
+import re
 import subprocess
 import tempfile
 import urllib.parse
@@ -36,6 +37,25 @@ _DURATION_TIMEOUT = 4  # seconds; never block recognition on this lookup
 _TRACKLIST_CACHE = {}
 
 
+def _gain_card():
+    """ALSA card id to apply capture gain to. An explicit CARD= in the mic string
+    wins; but when the mic is an asound.conf alias (e.g. "shared_mic", which has no
+    CARD=), parse the first capture card from `arecord -l` so the gain lands on the
+    real hardware regardless of which USB mic this box has (C-Media "Device", BRIO,
+    …). Falls back to "Device" (the product mic) if detection fails."""
+    if "CARD=" in MIC:
+        return MIC.split("CARD=", 1)[1].split(",", 1)[0]
+    try:
+        out = subprocess.run(["arecord", "-l"], capture_output=True, text=True,
+                             check=False, timeout=4).stdout
+        m = re.search(r"^card \d+: (\S+)", out, re.MULTILINE)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "Device"
+
+
 def set_capture_gain():
     """Raise the mic's ALSA capture level at startup, from config.toml [audio].
 
@@ -49,7 +69,7 @@ def set_capture_gain():
     if not gain:                          # "" explicitly disables mixer management
         return
     control = np_config.get("audio", "mic_control", default="Mic")
-    card = MIC.split("CARD=", 1)[1].split(",", 1)[0] if "CARD=" in MIC else "Device"
+    card = _gain_card()
     try:
         r = subprocess.run(["amixer", "-c", card, "sset", control, str(gain)],
                            capture_output=True, text=True, check=False)
