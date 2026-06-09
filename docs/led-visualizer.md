@@ -90,7 +90,7 @@ hands changes over a tiny JSON control file, polled by the visualizer just like
 `CoverPalette` polls the cover manifest:
 
 - **Pure core:** `np_control.py` (stdlib-only — the mode-wrap / clamp / step logic
-  *and* the atomic file read/write; `test_np_control.py`). Mode wraps 1..10; gain
+  *and* the atomic file read/write; `test_np_control.py`). Mode wraps 1..11; gain
   steps 0.25 over 0.25..4.0; brightness steps 0.1 over 0.1..1.0 (floored above 0
   so a step-down can't black the panel).
 - **Daemon side** (`nowplaying.py`): the bottom-left chip (`np_display.in_viz_button`)

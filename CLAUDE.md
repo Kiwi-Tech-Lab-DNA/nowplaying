@@ -23,7 +23,7 @@ python3 -m pytest test_np_silence.py -k rms   # single test / pattern
 NP_PNG=/tmp/out.png python3 np_display.py    # the now-playing card
 NP_PNG=/tmp/out.png python3 np_splash.py     # the boot splash
 NP_FORCE_SETUP=1 NP_PNG=/tmp/out.png python3 np_display.py   # the setup/onboarding card
-NP_PNG=/tmp/viz.png python3 np_matrix.py     # contact sheet of all 10 visualizer modes (needs PIL)
+NP_PNG=/tmp/viz.png python3 np_matrix.py     # contact sheet of all 11 visualizer modes (needs PIL)
 NP_VIZ_MODE=10 NP_PNG=/tmp/viz.png python3 np_matrix.py      # just one mode
 ```
 
@@ -36,7 +36,7 @@ There is no pytest config and no linter — tests are plain `pytest` over `test_
 
 The central design rule: **rendering/audio/filesystem IO is quarantined from logic so the logic is unit-testable on any machine** (no PIL, numpy, evdev, ALSA, or framebuffer needed). When adding a feature, put the decision/math in a pure module and the IO in the matching heavy one.
 
-- **Pure, dependency-free (stdlib only), have `test_*.py`:** `np_progress.py` (progress-bar timing), `np_idle.py` (recent-plays ring + listening-pulse level), `np_pager.py` (recently-played mosaic paging + swipe-gesture classification), `np_setup.py` (WiFi-QR payload + online/offline decision), `np_silence.py` (RMS + "is it stopped" debounce), `np_viz.py` (Display 2: the LED visualizer's render math — log+gravity spectrum binning, all 10 modes, the `ember_palette` color chooser; `test_np_viz.py`).
+- **Pure, dependency-free (stdlib only), have `test_*.py`:** `np_progress.py` (progress-bar timing), `np_idle.py` (recent-plays ring + listening-pulse level), `np_pager.py` (recently-played mosaic paging + swipe-gesture classification), `np_setup.py` (WiFi-QR payload + online/offline decision), `np_silence.py` (RMS + "is it stopped" debounce), `np_viz.py` (Display 2: the LED visualizer's render math — log+gravity spectrum binning, all 11 modes, the `ember_palette` color chooser; `test_np_viz.py`).
 - **Heavy IO, no host-runnable tests:** `np_display.py` (composes the portrait canvas with Pillow, rotates to 800×480, packs RGB565, writes `/dev/fb0`; owns touch→canvas coordinate mapping), `np_store.py` (mirrors the idle ring to disk as JPEG thumbs + a JSON manifest), `np_splash.py`, `recognizer.py` (ALSA `arecord` capture + shazamio; shazamio imported lazily so parsing/duration helpers test without it), `np_matrix.py` (Display 2: mic→numpy FFT→HUB75 panel; numpy/PIL/rgbmatrix imported lazily — `test_np_matrix_viz.py` pins its vectorized renderer to `np_viz` using only numpy).
 
 ### The daemon (`nowplaying.py`)
@@ -51,10 +51,11 @@ One capture→recognize→render loop plus a touch thread, driving a small mode 
 
 ### Display 2 — the LED visualizer (`np_matrix.py` + `np_viz.py`)
 
-A **separate process** from the daemon (its own `nowplaying-viz.service`), driving a 64×32 HUB75 panel via hzeller `rpi-rgb-led-matrix`. Same pure-vs-IO split: `np_viz.py` is the stdlib-only render math (a faithful port of the songid web GLSL visualizer — 10 modes, log+gravity spectrum binning); `np_matrix.py` is the IO half (mic→numpy FFT→panel). Key facts for anyone touching it:
+A **separate process** from the daemon (its own `nowplaying-viz.service`), driving a 64×32 HUB75 panel via hzeller `rpi-rgb-led-matrix`. Same pure-vs-IO split: `np_viz.py` is the stdlib-only render math (11 modes — 10 ported from the songid web GLSL visualizer + a native Mode 11 "Block Spectrum" — and log+gravity spectrum binning); `np_matrix.py` is the IO half (mic→numpy FFT→panel). Key facts for anyone touching it:
 
 - **Two paths to the same frame.** `np_viz.render()` is the pure, per-LED reference renderer the tests pin. `np_matrix.VizRenderer` is a **vectorized numpy twin** that actually drives the panel (the per-LED Python loop is too slow on a Pi 3); `test_np_matrix_viz.py` asserts they match byte-for-byte (±1/255). Change the visuals in `np_viz` first (with a test), then mirror into `VizRenderer`.
 - **Capture is decoupled from render.** A `SpectrumReader` thread continuously drains the mic (`arecord`) + runs the FFT/gravity into a "latest levels" slot; the render loop samples that slot at its own FPS. This is what prevents `arecord` overruns when a frame is slow.
+- **Reactive band is tunable.** `log_gravity` log-spreads the 256 columns over a `[min_hz, max_hz]` source band (not Nyquist — room music dies above a few kHz, so the uncapped band left the upper panel dead); `Spectrum` adds a per-bin `tilt` (dB/oct) + `min_db`/`max_db` window. All in `config.toml [visualizer]` (`min_hz`/`max_hz`/`tilt`/`min_db`/`max_db`/`smoothing`), currently `max_hz=6000`, `tilt=4`. Calibrate with `[visualizer] debug=true` / `NP_VIZ_DEBUG=1` → low/mid/high band print in the viz journal.
 - **Mic sharing.** The visualizer and the recognizer both open `shared_mic`, an ALSA **`dsnoop`** device (`asound.conf` → `/etc/asound.conf`) — raw `hw`/`plughw` is single-client. Both read `[audio] mic` from `config.toml`, so that one key points both at the share.
 - **Mode 10 "Album Embers"** colors its embers from the now-playing cover: `np_matrix` reads the newest cover from `np_store`'s manifest, PIL-quantizes it, and `np_viz.ember_palette` picks the two colors. Because the viz runs as **root** and the daemon as **doug**, the unit pins `HOME=/home/doug` so the root process finds the daemon's XDG state dir off-`/data` (a field unit shares `/data`). The active mode is `[visualizer] mode` (currently 10).
 - **CPU pinning.** `isolcpus=3` on the kernel cmdline reserves a core; `rpi-rgb-led-matrix` auto-pins its refresh thread there. The unit deliberately sets **no** `CPUAffinity` (that would fight the lib). Runs as root with `drop_privileges=0` so the post-GPIO-init mic open keeps audio access.
