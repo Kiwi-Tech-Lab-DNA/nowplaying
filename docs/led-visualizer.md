@@ -17,10 +17,11 @@ Display 2 is **implemented and running** on the dev Pi. The native rebuild below
 is done; this doc is now the *why*, and the **as-built specifics live in
 [CLAUDE.md](../CLAUDE.md)** ("Display 2 — the LED visualizer"). In short:
 
-- `np_viz.py` — pure render math, all 10 modes ported from the songid web GLSL
-  visualizer (`test_np_viz.py`). `np_matrix.py` — the IO half (mic→numpy FFT→HUB75),
-  with a `SpectrumReader` capture thread and a vectorized `VizRenderer` for Pi-3
-  speed (`test_np_matrix_viz.py` pins it to `np_viz`).
+- `np_viz.py` — pure render math, 10 modes ported from the songid web GLSL
+  visualizer plus a native **mode 11 "Block Spectrum"** (`test_np_viz.py`).
+  `np_matrix.py` — the IO half (mic→numpy FFT→HUB75), with a `SpectrumReader`
+  capture thread and a vectorized `VizRenderer` for Pi-3 speed
+  (`test_np_matrix_viz.py` pins it to `np_viz`).
 - Runs as its own `nowplaying-viz.service`, pinned via `isolcpus=3`. Shares the
   USB mic with the recognizer through an ALSA `dsnoop` device (`asound.conf`).
 - Mode 10 "Album Embers" colors itself from the now-playing track's cover art.

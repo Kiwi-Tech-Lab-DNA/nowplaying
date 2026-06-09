@@ -69,6 +69,25 @@ Run the panel **brighter** to compensate for the stack.
   the front face.
 - Tune softness via the **air-gap height**.
 
+### Soft glow vs. defined squares (the "pixel-grid" look)
+
+The stack above is tuned for **soft glowing squares** — the air gap blooms each
+LED's light into a rounded glow. Some reference units (the Divoom/Pixoo/Tidbyt
+family) instead show **crisp, hard-edged squares with clean black gutters**. That
+is the *same emissive LED matrix*, **not an LCD** — the difference is purely
+optical: a **black pixel-grid mask** (a "louvre" / egg-crate, one square window
+per cell, walls ≈ the gap depth) sits in front of the LEDs, confining each pixel
+to its own cell and physically drawing the dark lanes. To convert this build to
+that look: add a black grid in the air gap aligned to the cells, keep the black-
+acrylic front, and shorten/relocate the diffuser so each cell diffuses on its own.
+
+For a software-only taste of it (no grid, lower fidelity — bloom still softens the
+edges), **mode 11 "Block Spectrum"** renders chunky bars as discrete blocks with a
+blanked black gutter between them, so the panel itself draws the lanes. Block size
+and gutter are `np_viz.BLOCK_SIZE`/`BLOCK_GAP` (default 2-LED blocks + 1-LED gutter
+= a centered 21×11 grid on a 64×32 panel). A physical grid is the crisp version;
+mode 11 is the layout preview. See `docs/led-visualizer.md`.
+
 ## Productization / business notes
 
 Doug is considering selling these as small-volume, handmade "art-tech

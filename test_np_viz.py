@@ -211,6 +211,68 @@ def test_band_levels_averages_thirds():
     assert len(np_viz.band_levels([0.5] * 10, bands=5)) == 5
 
 
+def test_block_axis_layout_centers_and_tiles():
+    # 64 wide, 2+1 blocks: 21 blocks (62 LEDs) centered -> 1px border each side.
+    n, off, usable, pitch = np_viz.block_axis(64, size=2, gap=1)
+    assert (n, off, usable, pitch) == (21, 1, 62, 3)
+    # 32 tall fills exactly: 11 blocks, no border.
+    assert np_viz.block_axis(32, size=2, gap=1) == (11, 0, 32, 3)
+    # n blocks really need n*size + (n-1)*gap LEDs.
+    assert usable == n * 2 + (n - 1) * 1
+    # Defaults come from the module knobs.
+    assert np_viz.block_axis(64) == np_viz.block_axis(64, np_viz.BLOCK_SIZE, np_viz.BLOCK_GAP)
+
+
+def _block_buf():
+    return np_viz.render([1.0] * np_viz.AUDIO_SZ, mode=11)   # every block lit
+
+
+def _is_black(buf, px, py):
+    i = (py * np_viz.WIDTH + px) * 3
+    return buf[i] == buf[i + 1] == buf[i + 2] == 0
+
+
+def test_block_spectrum_gutters_and_block_width():
+    # Mode 11: under a full-blast spectrum every block is lit, so a column is dark
+    # iff it's a gutter or the centered border — and lit columns come in runs of
+    # exactly BLOCK_SIZE (the "defined squares" grid).
+    buf = _block_buf()
+    w, h = np_viz.WIDTH, np_viz.HEIGHT
+    ncol, offx, usex, pitch = np_viz.block_axis(w)
+
+    lit_cols = []
+    for px in range(w):
+        lx = px - offx
+        is_block = 0 <= lx < usex and lx % pitch < np_viz.BLOCK_SIZE
+        col_dark = all(_is_black(buf, px, py) for py in range(h))
+        assert col_dark != is_block, f"col {px}: block={is_block} but dark={col_dark}"
+        if is_block:
+            lit_cols.append(px)
+    # block columns are contiguous runs of BLOCK_SIZE separated by the gutter
+    runs, run = [], 1
+    for a, b in zip(lit_cols, lit_cols[1:]):
+        run = run + 1 if b == a + 1 else (runs.append(run) or 1)
+    runs.append(run)
+    assert set(runs) == {np_viz.BLOCK_SIZE}, runs
+
+
+def test_block_spectrum_bottom_red_top_blue():
+    # Vertical rainbow: a fully-lit block column is red at the bottom, blue at top.
+    buf = _block_buf()
+    w, h = np_viz.WIDTH, np_viz.HEIGHT
+    _, offx, _, _ = np_viz.block_axis(w)
+    bx = offx                                           # first real block column
+
+    def px(py):
+        i = (py * w + bx) * 3
+        return buf[i], buf[i + 1], buf[i + 2]
+
+    nonblack = [py for py in range(h) if any(px(py))]   # py grows downward
+    bottom, top = px(max(nonblack)), px(min(nonblack))
+    assert bottom[0] > bottom[2]                        # bottom skews red
+    assert top[2] > top[0]                              # top skews blue
+
+
 def test_demo_spectrum_range_and_length():
     s = np_viz.demo_spectrum()
     assert len(s) == np_viz.AUDIO_SZ

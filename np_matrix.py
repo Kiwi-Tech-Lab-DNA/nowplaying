@@ -262,6 +262,24 @@ class VizRenderer:
         self.fine_visible = ~((gx < M) | (gx > 1.0 - M) |
                               (gy < M) | (gy > 1.0 - M))
 
+        # mode 11 block grid (blanked-gutter chunky bars; own centered geometry,
+        # via np_viz.block_axis so the twin matches the reference exactly)
+        ncol, offx, usex, pitch = v.block_axis(w)
+        nrow, offy, usey, _ = v.block_axis(h)
+        ix = np.floor(X).astype(np.intp)
+        iy = np.floor(Y).astype(np.intp)
+        lx, ly = ix - offx, iy - offy
+        border = (lx < 0) | (lx >= usex) | (ly < 0) | (ly >= usey)
+        gutter = (lx % pitch >= v.BLOCK_SIZE) | (ly % pitch >= v.BLOCK_SIZE)
+        self.blk_black = border | gutter
+        self.blk_ncol, self.blk_nrow = ncol, nrow
+        self.blk_brow = np.clip(ly, 0, None) // pitch      # garbage where black-masked
+        self.blk_idx = (np.clip(lx, 0, None) // pitch + 0.5) / ncol
+        bt = (self.blk_brow / (nrow - 1)) if nrow > 1 else \
+            np.zeros_like(self.blk_brow, dtype=float)
+        bhue = v.BLOCK_HUE_LO + (v.BLOCK_HUE_HI - v.BLOCK_HUE_LO) * bt
+        self.blk_cr, self.blk_cg, self.blk_cb = _vhsv2rgb(np, bhue, 1.0, 1.0)
+
         # per-cell static noise/hue used by the fine + snake modes
         cx, cy = self.cx, self.cy
         self.fbin = _vhash(np, cx, cy)
@@ -318,6 +336,14 @@ class VizRenderer:
             R, G, B = (np.where(head, 1.0, R), np.where(head, 1.0, G),
                        np.where(head, 1.0, B))
             black = self.cell_margin | ~self.in_range
+
+        elif mode == 11:                                    # BLOCK SPECTRUM
+            val = np.clip(_vaudio_read(np, lv, self.blk_idx) * g, 0.0, 1.0)
+            lit = self.blk_brow < (val * self.blk_nrow)
+            R = np.where(lit, self.blk_cr, 0.0)
+            G = np.where(lit, self.blk_cg, 0.0)
+            B = np.where(lit, self.blk_cb, 0.0)
+            black = self.blk_black | ~self.in_range
 
         else:                                               # FINE CELLS 6-10
             if mode == 6:                                   # EMBERS

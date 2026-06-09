@@ -56,6 +56,20 @@ CONFETTI_THRESHOLD = 0.30
 PLASMA_SCALE = 6.0
 PLASMA_FLOW = 6.28
 
+# Mode 11 "Block Spectrum": a software pixel-grid look — chunky bars made of
+# discrete blocks separated by a BLANKED (black) gutter, so the panel itself draws
+# the dark lanes between cells. This is the "well-defined squares" of a physical
+# grid mask, traded for resolution. A block is BLOCK_SIZE LEDs square with a
+# BLOCK_GAP-LED gutter; the grid is centered on the panel and any leftover edge is
+# a symmetric black border (so the block size need not divide the panel). At
+# 2+1 on a 64x32 panel that's a 21x11 grid of 2x2 blocks. Bloom from the diffuser
+# still softens it; a real louvre/grid in front is the crisp version (see
+# docs/led-visualizer.md). Colored as a vertical rainbow (red low->blue high).
+BLOCK_SIZE = 2           # lit LEDs per block edge
+BLOCK_GAP = 1            # gutter (blanked) LEDs between blocks
+BLOCK_HUE_LO = 0.0       # bottom-row hue (red)
+BLOCK_HUE_HI = 0.66      # top-row hue (blue)
+
 # Mode 10 default palette = an ember fire scheme, so "Album Embers" degrades to
 # plain Embers when there's no cover art to sample (np_matrix passes real hues).
 ART_DEFAULT0 = (1.0, 0.25, 0.0)
@@ -65,7 +79,7 @@ ART_DEFAULT1 = (1.0, 0.85, 0.45)
 MODE_NAMES = {
     1: "Rainbow", 2: "Classic VU", 3: "Mono", 4: "Peak Dots", 5: "Snake",
     6: "Embers", 7: "Confetti", 8: "Fine Spectrum", 9: "Plasma",
-    10: "Album Embers",
+    10: "Album Embers", 11: "Block Spectrum",
 }
 MODE_DEFAULT = 8     # viz.js boots in Fine Spectrum
 
@@ -100,6 +114,24 @@ def hsv2rgb(h, s, v):
 def _hash(x, y):
     """Port of the shader's hash(vec2) — deterministic pseudo-noise in [0,1)."""
     return _fract(math.sin(x * 127.1 + y * 311.7) * 43758.5453)
+
+
+def block_axis(length, size=None, gap=None):
+    """Mode-11 grid layout along one axis of `length` LEDs: how many blocks fit
+    (`size` lit + `gap` gutter each), where the centered grid starts, and how wide
+    it is. Returns (n, offset, usable, pitch): an LED index i is in the grid when
+    `offset <= i < offset+usable`, its in-cell position is `(i-offset) % pitch`
+    (a gutter when that is >= size), and its block index is `(i-offset) // pitch`.
+    Centering leaves any leftover as a symmetric black border, so size/gap need
+    not divide the panel. Pure — shared by np_viz and np_matrix's twin so they
+    agree, and unit-tested."""
+    size = BLOCK_SIZE if size is None else size
+    gap = BLOCK_GAP if gap is None else gap
+    pitch = size + gap
+    n = max(1, (length + gap) // pitch)      # n blocks need n*size + (n-1)*gap LEDs
+    usable = n * pitch - gap
+    offset = (length - usable) // 2
+    return n, offset, usable, pitch
 
 
 def audio_read(levels, idx):
@@ -270,6 +302,24 @@ def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h):
     col = int(math.floor(x / cell_w))
     row = int(math.floor(y / cell_h))
     if col < 0 or col >= COLS or row < 0 or row >= ROWS:
+        return BG
+
+    # MODE 11: BLOCK SPECTRUM — chunky bars on a blanked-gutter grid (own geometry,
+    # not the COLS/ROWS coarse grid), so each block reads as a defined square.
+    if mode == 11:
+        ix, iy = int(math.floor(x)), int(math.floor(y))
+        ncol, offx, usex, pitch = block_axis(int(w))
+        nrow, offy, usey, _ = block_axis(int(h))
+        lx, ly = ix - offx, iy - offy
+        if (lx < 0 or lx >= usex or ly < 0 or ly >= usey or
+                lx % pitch >= BLOCK_SIZE or ly % pitch >= BLOCK_SIZE):
+            return BG                               # border or gutter -> black lane
+        bcol, brow = lx // pitch, ly // pitch
+        v = audio_read(levels, (bcol + 0.5) / ncol)
+        lit_rows = _clamp(v * gain, 0.0, 1.0) * nrow
+        if brow < lit_rows:
+            t = brow / (nrow - 1) if nrow > 1 else 0.0
+            return emit(hsv2rgb(_mix(BLOCK_HUE_LO, BLOCK_HUE_HI, t), 1.0, 1.0))
         return BG
 
     # MODE 5: SNAKE
