@@ -152,6 +152,8 @@ it can't show real-room treble deadness — calibrate on the panel.)
 A quiet room has no music, so every mode just twitches on the mic's noise floor —
 distracting motion that means nothing. So when the room goes quiet the panel shows
 a **clock** instead, and snaps back to the spectrum the instant sound returns.
+(Verified on the dev Pi 2026-06-09: clock appears after the hold in a quiet room,
+and playing music restores the spectrum immediately.)
 
 - **Detection** reuses the silence machinery, not the visuals: `np_matrix.Spectrum`
   now computes a per-window **RMS** (same 0..32767 full-scale as
@@ -177,9 +179,26 @@ a **clock** instead, and snaps back to the spectrum the instant sound returns.
 - **`clock_24h`** (default `false`) — `false` = 12h no leading zero (`9:05`);
   `true` = 24h zero-padded (`21:05`).
 - **`clock_blink`** (default `true`) — blink the colon once per second.
-- **`clock_rms`** (default 300, = `np_silence.SILENCE_RMS`) — silence floor; raise
-  if the clock never appears, lower if it appears while music plays quietly.
+- **`clock_rms`** (code default 300; **shipped 700**, calibrated below) — silence
+  floor. Raise if the clock never appears, lower if it appears while music plays
+  quietly.
 - **`clock_hold_seconds`** (default 15) — sustained quiet before the clock takes over.
+
+**Calibrating `clock_rms`** — the floor must clear the room-noise *peak*, not its
+average: the gate resets on **any single** ~46 ms window over the floor, and those
+short windows are far jumpier than the daemon's 0.7 s silence probes (which is why
+the daemon's `[detection.silence] rms=300` is too low here — don't reuse it). Set
+`[visualizer] debug = true` (or `NP_VIZ_DEBUG=1`) and watch `journalctl -u
+nowplaying-viz -f` in a **quiet** room: the line now prints
+`rms` (current), `rmsmax` (peak over the last second), `floor`, and `silent` —
+
+    viz: rms=227 rmsmax=364 floor=700.0 silent=True | low=… mid=… high=…
+
+set `clock_rms` a little above the highest `rmsmax` you see (so genuine sounds
+still reset it, but room hiss doesn't). On the dev Pi the C-Media USB mic at 100%
+gain peaks ~500–600 in a quiet room, so **700** is the shipped value; `300` and
+`600` both failed (room noise crossed them). Re-measure if the mic, its gain, or
+the room's ambient level changes.
 
 **Preview** off-Pi: `python3 np_clock.py 9:08` (ASCII to the terminal) or
 `NP_PNG=/tmp/clock.png python3 np_clock.py 9:08` (upscaled PNG, needs PIL).
