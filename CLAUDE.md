@@ -77,4 +77,4 @@ A **separate process** from the daemon (its own `nowplaying-viz.service`), drivi
 
 ## Useful env vars
 
-`NP_MIC` (ALSA device), `NP_ROTATE` (panel orientation, default 90), `NP_PNG` (render to file), `NP_FORCE_SETUP` (pin the setup card), `NP_SILENCE_RMS` / `NP_SILENCE_DEBUG` (silence-floor calibration — run `python3 np_silence.py` to print live RMS), `NP_STATE_DIR` (override the idle-ring persistence dir; the visualizer reads it too, to find covers for Album Embers), `NP_VIZ_MODE` (force one visualizer mode, overriding `[visualizer] mode`).
+`NP_MIC` (ALSA device), `NP_ROTATE` (panel orientation, default 90), `NP_PNG` (render to file), `NP_FORCE_SETUP` (pin the setup card), `NP_SILENCE_RMS` / `NP_SILENCE_DEBUG` (silence-floor calibration — run `python3 np_silence.py` to print live RMS), `NP_STATE_DIR` (override the idle-ring persistence dir; the visualizer reads it too, to find covers for Album Embers), `NP_VIZ_MODE` (force one visualizer mode, overriding `[visualizer] mode`), `NP_VIZ_DEBUG` (log the visualizer's low/mid/high spectrum bands to its journal, for tuning the `[visualizer] min_hz`/`max_hz`/`tilt` reactive range).

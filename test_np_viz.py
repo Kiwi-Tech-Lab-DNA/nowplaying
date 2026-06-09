@@ -80,6 +80,38 @@ def test_log_gravity_is_log_spaced():
     assert max(lv[np_viz.AUDIO_SZ // 2:]) < 1e-9                # treble silent
 
 
+def test_log_gravity_default_band_unchanged():
+    # Omitting min_bin/max_bin must reproduce the legacy full-band binning exactly
+    # (shader fidelity), so existing callers/tests are untouched.
+    freq = [0.0] * 256
+    freq[2] = 1.0
+    freq[200] = 1.0
+    assert (np_viz.log_gravity(freq) ==
+            np_viz.log_gravity(freq, min_bin=1, max_bin=len(freq) - 1))
+
+
+def test_log_gravity_max_bin_concentrates_band():
+    # Capping the upper bin spreads the 256 columns over fewer source bins, so a
+    # mid-frequency tone that sat in the upper panel with the full band moves
+    # toward the top (higher column index) and fills more of the range.
+    freq = [0.0] * 1025
+    freq[120] = 1.0                                 # ~2.6 kHz at 21.5 Hz/bin
+    full = np_viz.log_gravity(freq)                 # bins 1..1024 (Nyquist)
+    capped = np_viz.log_gravity(freq, max_bin=372)  # ~8 kHz ceiling
+    col_full = max(i for i, v in enumerate(full) if v > 0.5)
+    col_capped = max(i for i, v in enumerate(capped) if v > 0.5)
+    assert col_capped > col_full                    # same tone, higher column
+
+
+def test_log_gravity_band_clamps_to_input():
+    # Out-of-range / inverted band args are clamped, never crash or empty out.
+    freq = [1.0] * 64
+    lv = np_viz.log_gravity(freq, min_bin=0, max_bin=9999)
+    assert len(lv) == np_viz.AUDIO_SZ and max(lv) > 0.9
+    lv2 = np_viz.log_gravity(freq, min_bin=50, max_bin=10)   # inverted
+    assert len(lv2) == np_viz.AUDIO_SZ
+
+
 # --- framebuffer rendering ---------------------------------------------------
 
 def test_render_buffer_dimensions_all_modes():
@@ -165,6 +197,18 @@ def test_ember_palette_monochrome_brightens_second_tone():
     assert max(art1) > max(art0)                                # brighter
     for c in (*art0, *art1):
         assert 0.0 <= c <= 1.0
+
+
+def test_band_levels_averages_thirds():
+    # All-ones spectrum -> every band averages 1.0; default is three bands.
+    assert np_viz.band_levels([1.0] * 99) == [1.0, 1.0, 1.0]
+    # Energy only in the bass third shows up in band 0, not 1/2.
+    lv = [1.0] * 30 + [0.0] * 60
+    low, mid, high = np_viz.band_levels(lv)
+    assert low > 0.9 and mid < 1e-9 and high < 1e-9
+    # Degenerate inputs are safe.
+    assert np_viz.band_levels([]) == [0.0, 0.0, 0.0]
+    assert len(np_viz.band_levels([0.5] * 10, bands=5)) == 5
 
 
 def test_demo_spectrum_range_and_length():

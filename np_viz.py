@@ -169,11 +169,21 @@ def ember_palette(candidates, fallback=(ART_DEFAULT0, ART_DEFAULT1)):
 
 # --- spectrum binning (port of viz.js processSpectrum) ----------------------
 
-def log_gravity(freq, prev=None, decay=DECAY, out_sz=AUDIO_SZ):
+def log_gravity(freq, prev=None, decay=DECAY, out_sz=AUDIO_SZ,
+                min_bin=1, max_bin=None):
     """Map linear FFT magnitudes `freq` (each already 0..1, bass->treble) to
     `out_sz` log-spaced columns, taking the peak in each column's source range,
     then apply per-column gravity against `prev` (rise instantly, fall by
     `decay`). Returns the new levels list — feed it back as `prev` next frame.
+
+    `min_bin`..`max_bin` is the *source* FFT-bin band the columns log-spread over.
+    The default (`min_bin=1`, `max_bin=None` -> the last bin) is the verbatim
+    shader behavior: DC-skip to Nyquist. But on a real room mic almost all energy
+    sits below a few kHz, so spreading the columns to Nyquist parks the upper half
+    of the panel on dead air. Capping `max_bin` to a musical ceiling concentrates
+    the columns on the band that actually moves, filling the whole panel — np_matrix
+    derives the bins from `[visualizer] min_hz/max_hz` and passes them. The band is
+    clamped to the input so any caller value is safe.
 
     Pure: `freq` is any 0..1 sequence; `prev` defaults to silence (all zeros).
     """
@@ -183,8 +193,11 @@ def log_gravity(freq, prev=None, decay=DECAY, out_sz=AUDIO_SZ):
         return levels
     if prev is None:
         prev = [0.0] * out_sz
-    log_min = math.log(1)        # skip DC (bin 0)
-    log_max = math.log(n - 1)
+    lo_bin = max(1, min_bin)                  # skip DC (bin 0)
+    hi_bin = (n - 1) if max_bin is None else max_bin
+    hi_bin = max(lo_bin + 1, min(hi_bin, n - 1))
+    log_min = math.log(lo_bin)
+    log_max = math.log(hi_bin)
     span = log_max - log_min
     for j in range(out_sz):
         b0 = math.exp(log_min + span * (j / out_sz))
@@ -200,6 +213,25 @@ def log_gravity(freq, prev=None, decay=DECAY, out_sz=AUDIO_SZ):
         p = prev[j] if j < len(prev) else 0.0
         levels[j] = peak if peak > p else p * decay
     return levels
+
+
+def band_levels(levels, bands=3):
+    """Average processed level per equal-width band across `levels`
+    (bass->treble), for spectrum calibration/debug — e.g. low/mid/high thirds
+    let you confirm the whole panel is alive, not just the bass. Returns a list
+    of `bands` floats; safe on empty input. Pure, so it's unit-tested."""
+    n = len(levels)
+    if bands <= 0:
+        return []
+    if n == 0:
+        return [0.0] * bands
+    out = []
+    for k in range(bands):
+        lo = k * n // bands
+        hi = max(lo + 1, (k + 1) * n // bands)
+        seg = levels[lo:hi]
+        out.append(sum(seg) / len(seg))
+    return out
 
 
 # --- per-LED shading (transliteration of 1.frag main) -----------------------

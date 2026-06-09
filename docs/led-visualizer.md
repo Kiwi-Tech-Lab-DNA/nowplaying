@@ -110,6 +110,42 @@ last-chosen values **survive reboot** and **override** `config.toml`'s
 once touched, editing `[visualizer]` + redeploy won't change the live panel until
 that file is removed.
 
+## Spectrum reactive range (which frequencies move the panel)
+
+Two stages turn the mic into the `AUDIO_SZ=256` log-spaced levels the modes draw,
+and both are now tunable from `config.toml [visualizer]` (no per-box env — see the
+`device-config-via-toml` rule). These are **deploy-time** knobs (not the live touch
+controls), so edit + `./deploy.sh` to retune.
+
+1. **`np_matrix.Spectrum.read`** (IO/numpy): FFT (`FFT_SIZE=2048`, `44.1 kHz`
+   → 21.5 Hz/bin), EMA `smoothing`, optional per-bin **`tilt`** (dB/octave treble
+   lift), then a `min_db`/`max_db` dB window → 0..1.
+2. **`np_viz.log_gravity`** (pure/tested): log-bins those FFT bins onto the 256
+   columns over a **`[min_hz, max_hz]`** source band, peak-per-column + gravity.
+
+**The problem this fixes:** the original binning spread the 256 columns over FFT
+bins 1..1024 — DC to **Nyquist (~22 kHz)**. But room music has almost no energy
+above a few kHz, so the upper ~half of the panel mapped to dead air and only the
+bass visibly moved. `log_gravity` now takes `min_bin`/`max_bin` (default = the
+legacy full band, so the shader-fidelity tests are unchanged); `np_matrix` derives
+them from `min_hz`/`max_hz` and passes them, concentrating the columns on the band
+that actually has energy so the **whole panel reacts**.
+
+**Knobs** (`config.toml [visualizer]`):
+- **`max_hz`** (default 8000) — high edge of the reactive band. *The main lever.*
+  Lower it if the top still looks dead; `0` restores the legacy Nyquist band.
+- **`min_hz`** (default 0 → FFT bin 1, ~21 Hz) — low edge.
+- **`tilt`** (default 0) — +dB/octave above 1 kHz. Tune `max_hz` first; raise
+  `tilt` (try 3–6) only if bass still drowns the rest *within* the band.
+- **`min_db`/`max_db`** (−100/−30) — the dB→0..1 window. **`smoothing`** (0.6).
+
+**Calibrating:** set `debug = true` (or `NP_VIZ_DEBUG=1` for a manual run) and
+watch `journalctl -u nowplaying-viz -f` — the `SpectrumReader` prints low/mid/high
+band averages (`np_viz.band_levels`) ~1×/s. If `high` stays near 0 while music
+plays, the top of the panel is dead → lower `max_hz` or raise `tilt` until all
+three move. (The `NP_PNG` preview uses a synthetic bass-weighted demo spectrum, so
+it can't show real-room treble deadness — calibrate on the panel.)
+
 ## Hardware context
 
 - **Personal / prototype board:** Raspberry Pi 3 B/B+ (the unit this repo

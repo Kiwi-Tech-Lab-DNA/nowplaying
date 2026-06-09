@@ -82,6 +82,32 @@ mode = 10             # 1..10; see np_viz.MODE_NAMES (10 = Album Embers). defaul
 gain = 1.0            # spectrum amplification = "mic sensitivity" on the UI. default 1.0
 brightness = 1.0      # software dim of the rendered colors, 0..1. default 1.0
 fps = 30.0            # render/redraw cap. default 30
+# --- spectrum reactive range (which frequencies move the panel) -------------
+# The panel's columns are log-spread over the [min_hz, max_hz] band of the mic
+# spectrum. Real room music has almost no energy above a few kHz, so spreading
+# all the way to Nyquist (~22 kHz) parks the upper half of the panel on dead air
+# — only the bass moves. Capping max_hz concentrates the columns on the band that
+# actually has energy, filling the whole panel. Lower max_hz if the top still
+# looks dead; raise it if the highs feel cramped. (gain scales everything equally,
+# so it can't fix this tilt — these knobs reshape the band.) Set max_hz=0 for the
+# legacy full-band (Nyquist) behavior; min_hz=0 floors at FFT bin 1 (~21 Hz).
+min_hz = 0            # low edge of the reactive band, Hz. default 0 (bin 1)
+max_hz = 6000         # high edge of the reactive band, Hz. default 8000 (0 = Nyquist)
+# Spectral tilt: lift mids/highs by +tilt dB per octave above 1 kHz (music rolls
+# off toward the treble, so even within the band the bass dominates). Tune max_hz
+# first; raise tilt only if bass still drowns the rest. 0 = flat. Try 3–6.
+tilt = 4.0            # dB/octave treble lift. default 0
+# dB window mapping FFT magnitude -> 0..1, and EMA smoothing of the raw spectrum.
+# Lowering max_db or raising min_db makes quiet sounds register (more motion);
+# higher smoothing = calmer bars. Calibrate with debug = true (below).
+min_db = -100.0       # magnitude (dB) mapped to 0. default -100
+max_db = -30.0        # magnitude (dB) mapped to 1. default -30
+smoothing = 0.6       # EMA of the magnitude spectrum, 0..1. default 0.6
+# Log low/mid/high band averages of the processed spectrum to the viz journal
+# (journalctl -u nowplaying-viz -f) ~1×/s, to calibrate the band above: if 'high'
+# stays ~0 while music plays, the top of the panel is dead — lower max_hz / raise
+# tilt. NP_VIZ_DEBUG=1 forces it on for a manual run. Leave false in normal use.
+debug = false         # default false
 # Panel wiring (Waveshare P4 64x32, single panel, Adafruit bonnet).
 rows = 32             # default 32
 cols = 64             # default 64

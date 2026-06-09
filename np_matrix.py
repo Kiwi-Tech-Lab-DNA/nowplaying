@@ -37,19 +37,34 @@ FFT_SIZE = 2048          # matches viz.js; 44.1k/2048 -> ~21Hz bins, 1024 of the
 SAMPLE_RATE = 44100
 
 
+def hz_to_bin(hz):
+    """FFT bin index nearest `hz` at our FFT_SIZE/SAMPLE_RATE (~21.5 Hz/bin)."""
+    return int(round(hz * FFT_SIZE / SAMPLE_RATE))
+
+
 # --- spectrum: mic -> 0..1 per-FFT-bin magnitudes (numpy) -------------------
 
 class Spectrum:
     """Streams raw mono PCM from the mic and turns each FFT_SIZE window into a
     0..1 magnitude array shaped like the browser's getByteFrequencyData."""
 
-    def __init__(self, mic, smoothing=0.6, min_db=-100.0, max_db=-30.0):
+    def __init__(self, mic, smoothing=0.6, min_db=-100.0, max_db=-30.0, tilt=0.0):
         import numpy as np                       # lazy: host preview needs none
         self.np = np
         self.window = np.blackman(FFT_SIZE)
         self.smoothing = smoothing
         self.min_db, self.max_db = min_db, max_db
         self.smooth = np.zeros(FFT_SIZE // 2 + 1)
+        # Spectral tilt: a per-bin magnitude multiplier of +`tilt` dB/octave above
+        # 1 kHz (and -tilt below). Music rolls off toward the treble, so even within
+        # a capped band the bass dominates; a positive tilt lifts mids/highs onto
+        # the panel. 0 = flat (no tilt), the default — tune max_hz first, then this.
+        if tilt:
+            freqs = np.arange(FFT_SIZE // 2 + 1) * (SAMPLE_RATE / FFT_SIZE)
+            octaves = np.log2(np.maximum(freqs, 1.0) / 1000.0)
+            self.tilt_gain = 10.0 ** (tilt * octaves / 20.0)
+        else:
+            self.tilt_gain = None
         # Persistent arecord reading raw little-endian S16 mono to stdout.
         self.proc = subprocess.Popen(
             ["arecord", "-D", mic, "-t", "raw", "-f", "S16_LE",
@@ -66,6 +81,8 @@ class Spectrum:
             return None
         samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         mag = np.abs(np.fft.rfft(samples * self.window)) / FFT_SIZE
+        if self.tilt_gain is not None:           # lift mids/highs onto the panel
+            mag = mag * self.tilt_gain
         # EMA smoothing in the magnitude domain, like AnalyserNode.
         self.smooth = self.smoothing * self.smooth + (1.0 - self.smoothing) * mag
         with np.errstate(divide="ignore"):
@@ -97,13 +114,16 @@ class SpectrumReader(threading.Thread):
     audio cadence means bar fall-off stays correct regardless of render FPS.
     """
 
-    def __init__(self, spec):
+    def __init__(self, spec, min_bin=1, max_bin=None, debug=False):
         super().__init__(daemon=True)
         self.spec = spec
+        self.min_bin, self.max_bin = min_bin, max_bin
+        self.debug = debug
         self._lock = threading.Lock()
         self._levels = [0.0] * np_viz.AUDIO_SZ
         self._ended = False
         self._stop = False
+        self._next_dbg = 0.0
 
     def run(self):
         levels = [0.0] * np_viz.AUDIO_SZ
@@ -113,9 +133,25 @@ class SpectrumReader(threading.Thread):
                 with self._lock:
                     self._ended = True
                 return
-            levels = np_viz.log_gravity(freq, prev=levels)
+            levels = np_viz.log_gravity(freq, prev=levels,
+                                        min_bin=self.min_bin, max_bin=self.max_bin)
             with self._lock:
                 self._levels = levels
+            if self.debug:
+                self._log_bands(levels)
+
+    def _log_bands(self, levels):
+        """Throttled low/mid/high band print for spectrum calibration (NP_VIZ_DEBUG
+        / [visualizer] debug). Watch `journalctl -u nowplaying-viz` while music
+        plays: if 'high' stays near 0 the upper panel is dead — lower max_hz or
+        raise tilt until all three move."""
+        now = time.monotonic()
+        if now < self._next_dbg:
+            return
+        self._next_dbg = now + 1.0
+        lo, mid, hi = np_viz.band_levels(levels)
+        print(f"viz spectrum: low={lo:.2f} mid={mid:.2f} high={hi:.2f} "
+              f"peak={max(levels):.2f}")
 
     def snapshot(self):
         """(latest levels list, stream_ended bool) for the render loop."""
@@ -513,6 +549,15 @@ def _cfg():
         gain=float(g("gain", default=1.0)),
         brightness=float(g("brightness", default=1.0)),
         fps=float(g("fps", default=30.0)),
+        # Spectrum band the panel's columns log-spread over + dB window + tilt; see
+        # Spectrum/log_gravity. min_hz=0 -> bin 1; max_hz=0 -> Nyquist (legacy).
+        min_hz=float(g("min_hz", default=0.0)),
+        max_hz=float(g("max_hz", default=8000.0)),
+        tilt=float(g("tilt", default=0.0)),
+        min_db=float(g("min_db", default=-100.0)),
+        max_db=float(g("max_db", default=-30.0)),
+        smoothing=float(g("smoothing", default=0.6)),
+        debug=bool(os.environ.get("NP_VIZ_DEBUG") or g("debug", default=False)),
         rows=int(g("rows", default=np_viz.HEIGHT)),
         cols=int(g("cols", default=np_viz.WIDTH)),
         chain=int(g("chain", default=1)),
@@ -592,7 +637,16 @@ def _run_panel():
     canvas = matrix.CreateFrameCanvas()
 
     mic = np_config.get("audio", "mic", default="plughw:CARD=Device,DEV=0")
-    reader = SpectrumReader(Spectrum(mic))
+    # Concentrate the panel's columns on the musically-active band: cap the upper
+    # FFT bin at max_hz (0 -> Nyquist), floor at min_hz, and lift the treble with
+    # a per-bin tilt. Real room music has almost no energy above a few kHz, so the
+    # uncapped legacy band left the upper panel dead — see the handoff / docs.
+    max_bin = hz_to_bin(cfg["max_hz"]) if cfg["max_hz"] else None
+    min_bin = max(1, hz_to_bin(cfg["min_hz"]))
+    spec = Spectrum(mic, smoothing=cfg["smoothing"],
+                    min_db=cfg["min_db"], max_db=cfg["max_db"], tilt=cfg["tilt"])
+    reader = SpectrumReader(spec, min_bin=min_bin, max_bin=max_bin,
+                            debug=cfg["debug"])
     reader.start()
     # Seed mode/gain/brightness from the daemon's live control file (persisted across
     # reboot), falling back to config.toml's [visualizer] defaults. NP_VIZ_MODE still
