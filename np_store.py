@@ -25,15 +25,53 @@ THUMB_PX = 256          # cover thumbnail edge; mosaic cells are ~125px, so ampl
 MANIFEST = "recent.json"
 
 
+# Filesystems that live in RAM and so DON'T survive a reboot. A hardened field
+# unit's /data is a real (ext4/f2fs) carve-out; but an unlocked dev box sometimes
+# has a transient tmpfs mounted at /data, which holds the recent-plays manifest
+# happily across service restarts (RAM persists) yet is wiped on the next cold
+# boot — silently losing all album history. Trusting ismount() alone can't tell
+# the two apart, so persistence checks the fstype and refuses an ephemeral one.
+_EPHEMERAL_FSTYPES = {"tmpfs", "ramfs", "devtmpfs"}
+
+
+def _fstype(path, mounts_text):
+    """The filesystem type backing mountpoint `path` per /proc/mounts `mounts_text`,
+    or None if `path` has no mount line. Pure (text in) so it's unit-testable. Last
+    match wins — a later mount at the same point shadows an earlier one."""
+    found = None
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == path:
+            found = parts[2]
+    return found
+
+
+def _persistent_mount(path):
+    """True only when `path` is a mountpoint backed by a real, reboot-surviving
+    filesystem. A tmpfs/ramfs mount (the ephemeral dev-box /data) is explicitly
+    rejected so we fall through to the XDG dir instead of losing history on the
+    next power cycle. Unreadable /proc/mounts → not trusted (prefer the safe
+    persistent fallback)."""
+    if not os.path.ismount(path):
+        return False
+    try:
+        with open("/proc/mounts") as f:
+            ft = _fstype(path, f.read())
+    except OSError:
+        return False
+    return ft is not None and ft not in _EPHEMERAL_FSTYPES
+
+
 def _candidates():
     """Writable-state dirs to try, best first. NP_STATE_DIR wins (dev/tests);
-    then the persistent /data carve-out when it's actually mounted (the field
-    appliance); then an XDG dir for an unlocked card / off-Pi previews."""
+    then the /data carve-out when it's a *persistent* mount (the hardened field
+    appliance — never an ephemeral tmpfs, see _persistent_mount); then an XDG dir
+    for an unlocked card / off-Pi previews."""
     env = os.environ.get("NP_STATE_DIR")
     if env:
         return [env]
     dirs = []
-    if os.path.ismount("/data"):
+    if _persistent_mount("/data"):
         dirs.append("/data/now-playing")
     dirs.append(os.path.expanduser("~/.local/share/nowplaying"))
     return dirs

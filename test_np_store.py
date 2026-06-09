@@ -92,6 +92,56 @@ def test_existing_cover_not_rewritten():
     assert os.path.getsize(cover) == marker_size
 
 
+def test_fstype_reads_mountpoint_fstype():
+    mounts = ("/dev/root / ext4 rw,relatime 0 0\n"
+              "tmpfs /data tmpfs rw,nosuid 0 0\n"
+              "/dev/mmcblk0p2 /mnt/store ext4 rw 0 0\n")
+    assert s._fstype("/data", mounts) == "tmpfs"
+    assert s._fstype("/mnt/store", mounts) == "ext4"
+    assert s._fstype("/nope", mounts) is None       # not a mountpoint line
+
+
+def test_fstype_last_match_wins():
+    # a later mount at the same point shadows the earlier one
+    mounts = "x /data tmpfs rw 0 0\ny /data ext4 rw 0 0\n"
+    assert s._fstype("/data", mounts) == "ext4"
+
+
+def test_persistent_mount_rejects_tmpfs():
+    # tmpfs /data must NOT be trusted (it's wiped on reboot) — this is the bug that
+    # lost the album history. Stub the IO so the pure decision is what's tested.
+    real_ismount, real_open = os.path.ismount, open
+    os.path.ismount = lambda p: p == "/data"
+    import builtins
+    def fake_open(path, *a, **k):
+        if path == "/proc/mounts":
+            import io
+            return io.StringIO("tmpfs /data tmpfs rw 0 0\n")
+        return real_open(path, *a, **k)
+    builtins.open = fake_open
+    try:
+        assert s._persistent_mount("/data") is False     # tmpfs → rejected
+        assert s._persistent_mount("/notmounted") is False
+    finally:
+        os.path.ismount, builtins.open = real_ismount, real_open
+
+
+def test_persistent_mount_accepts_real_fs():
+    real_ismount, real_open = os.path.ismount, open
+    os.path.ismount = lambda p: p == "/data"
+    import builtins
+    def fake_open(path, *a, **k):
+        if path == "/proc/mounts":
+            import io
+            return io.StringIO("/dev/mmcblk0p3 /data ext4 rw 0 0\n")
+        return real_open(path, *a, **k)
+    builtins.open = fake_open
+    try:
+        assert s._persistent_mount("/data") is True       # ext4 → trusted
+    finally:
+        os.path.ismount, builtins.open = real_ismount, real_open
+
+
 def test_state_dir_honors_env_override():
     d = _tmp()
     old = os.environ.get("NP_STATE_DIR")
