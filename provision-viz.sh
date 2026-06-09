@@ -3,7 +3,7 @@
 # LED-matrix visualizer running ALONE on its own board. This is the two-Pi split
 # that permanently fixes the HUB75 flicker: the visualizer alone is rock-steady,
 # so isolating it from Display 1's HDMI framebuffer writes = zero flicker.
-# (See memory display2-flicker-root-cause + docs/two-pi-split.md.)
+# (See docs/product-architecture.md + the display2-flicker-root-cause memory.)
 #
 #   ./provision-viz.sh viz                 # ssh-config alias (default)
 #   ./provision-viz.sh doug@192.168.1.116  # or explicit user@host
@@ -23,13 +23,24 @@ SSH=(ssh -i "$KEY" -o ConnectTimeout=10)
 SCP=(scp -i "$KEY" -q)
 cd "$(dirname "$0")"
 
-echo "==> [1/7] apt deps (numpy/PIL from apt; build tools for rgbmatrix)"
+echo "==> [1/9] persist passwordless sudo (survives reboots / re-provisioning)"
+# A freshly-flashed card grants the Imager-created user passwordless sudo, but
+# Imager/cloud-init can DROP it after the first reboot — which then breaks every
+# `sudo` below on a re-provision (and routine `deploy.sh`/service restarts over
+# non-interactive ssh, which have no tty for a password prompt). Re-assert it now,
+# while the fresh-card default still lets this first `sudo` through. Identical to
+# what provision.sh installs on the main Pi. (On a box whose default was ALREADY
+# dropped, this one line needs a one-time interactive `sudo` to bootstrap.)
+"${SSH[@]}" "$HOST" "echo 'doug ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/010_doug-nopasswd >/dev/null && \
+  sudo chmod 440 /etc/sudoers.d/010_doug-nopasswd && echo '   passwordless sudo persisted'"
+
+echo "==> [2/9] apt deps (numpy/PIL from apt; build tools for rgbmatrix)"
 "${SSH[@]}" "$HOST" 'sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
     python3-numpy python3-pil python3-dev python3-pip build-essential git \
     cmake ninja-build alsa-utils fonts-dejavu-core'
 
-echo "==> [2/7] build + install hzeller rpi-rgb-led-matrix into system python3"
+echo "==> [3/9] build + install hzeller rpi-rgb-led-matrix into system python3"
 # rgbmatrix is NOT on PyPI — build hzeller's source into /usr/bin/python3 (numpy/PIL
 # already live there via apt). The nowplaying-viz unit runs /usr/bin/python3, NOT a
 # venv, so it must land in system site-packages. As of the Feb-2026 overhaul the repo
@@ -46,16 +57,16 @@ echo "==> [2/7] build + install hzeller rpi-rgb-led-matrix into system python3"
   fi
   "$PY" -c "import rgbmatrix; print(\"   rgbmatrix OK ->\", rgbmatrix.__file__)"'
 
-echo "==> [3/8] viz code + LAN sync -> ~/now-playing/"
+echo "==> [4/9] viz code + LAN sync -> ~/now-playing/"
 # Only the files the visualizer process imports at runtime. np_silence imports
 # `recognizer` only in its __main__ calibration block, so no shazamio is needed.
-# nowplaying-sync.sh pulls the main Pi's control file + cover (see step 8).
+# nowplaying-sync.sh pulls the main Pi's control file + cover (see step 9).
 "${SSH[@]}" "$HOST" 'mkdir -p ~/now-playing'
 "${SCP[@]}" np_matrix.py np_viz.py np_clock.py np_config.py np_control.py \
             np_silence.py nowplaying-sync.sh config.toml "$HOST:~/now-playing/"
 "${SSH[@]}" "$HOST" 'chmod +x ~/now-playing/nowplaying-sync.sh'
 
-echo "==> [4/8] systemd units (viz + LAN sync) + single-client ALSA mic"
+echo "==> [5/9] systemd units (viz + LAN sync) + single-client ALSA mic"
 "${SCP[@]}" systemd/nowplaying-viz.service systemd/nowplaying-sync.service \
             asound-viz.conf "$HOST:/tmp/"
 "${SSH[@]}" "$HOST" 'sudo cp /tmp/nowplaying-viz.service /tmp/nowplaying-sync.service /etc/systemd/system/ && \
@@ -64,7 +75,7 @@ echo "==> [4/8] systemd units (viz + LAN sync) + single-client ALSA mic"
   sudo systemctl daemon-reload && \
   sudo systemctl enable nowplaying-viz.service nowplaying-sync.service'
 
-echo "==> [5/8] kernel cmdline: reserve CPU 3 for the HUB75 refresh thread"
+echo "==> [6/9] kernel cmdline: reserve CPU 3 for the HUB75 refresh thread"
 # isolcpus=3 keeps general tasks off core 3; rpi-rgb-led-matrix auto-pins its
 # refresh thread there. Takes effect on the next reboot.
 "${SSH[@]}" "$HOST" 'set -e
@@ -73,19 +84,19 @@ echo "==> [5/8] kernel cmdline: reserve CPU 3 for the HUB75 refresh thread"
   grep -q isolcpus "$CMD" || sudo sed -i "s/[[:space:]]*$/ isolcpus=3/" "$CMD"
   grep -o "isolcpus=[0-9]*" "$CMD"'
 
-echo "==> [6/8] blacklist onboard audio (snd_bcm2835) so the USB mic is card 0"
+echo "==> [7/9] blacklist onboard audio (snd_bcm2835) so the USB mic is card 0"
 # HUB75 bit-bang timing needs the onboard audio peripheral off; it also makes the
 # USB mic enumerate as card 0 (asound.conf addresses it by name regardless).
 "${SSH[@]}" "$HOST" 'echo "blacklist snd_bcm2835" | sudo tee /etc/modprobe.d/blacklist-snd_bcm2835.conf >/dev/null && \
   echo "   blacklisted (effective next reboot)"'
 
-echo "==> [7/8] mic capture gain (set + persist for boot restore)"
+echo "==> [8/9] mic capture gain (set + persist for boot restore)"
 # np_matrix does NOT manage the mixer (the recognizer normally would, but it does
 # not run here), so set the capture level once and snapshot it for alsa-restore.
 "${SSH[@]}" "$HOST" 'amixer -c Device sset Mic 100% cap 2>/dev/null || true; \
   sudo alsactl store 2>/dev/null || true; echo "   mic gain set"'
 
-echo "==> [8/8] LAN sync key: panel Pi -> main Pi (pull control + cover)"
+echo "==> [9/9] LAN sync key: panel Pi -> main Pi (pull control + cover)"
 # nowplaying-sync.sh pulls over ssh as user doug; generate its key here. Its
 # pubkey must be authorized on the MAIN Pi (printed below) — that's the one manual
 # cross-box step provisioning can't do from here.
