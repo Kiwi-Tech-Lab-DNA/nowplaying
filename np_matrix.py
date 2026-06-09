@@ -227,6 +227,20 @@ def _vaudio_read(np, lv, idx):
     return a + (b - a) * frac
 
 
+def _vseg_dist(np, px, py, ax, ay, bx, by):
+    """Vectorized np_viz._seg_dist: distance from each pixel (px,py arrays) to the
+    segment (ax,ay)-(bx,by) (scalar endpoints). Same clamped-projection formula as
+    the scalar reference, so the wireframe twin matches byte-for-byte."""
+    vx, vy = bx - ax, by - ay
+    vv = vx * vx + vy * vy
+    if vv == 0.0:
+        tt = np.zeros_like(px)
+    else:
+        tt = np.clip((px - ax) * vx + (py - ay) * vy, 0.0, vv) / vv
+    qx, qy = ax + tt * vx, ay + tt * vy
+    return np.sqrt((px - qx) ** 2 + (py - qy) ** 2)
+
+
 class VizRenderer:
     """Vectorized numpy twin of np_viz.render for the live-panel hot path.
 
@@ -263,6 +277,7 @@ class VizRenderer:
         PX, PY = np.meshgrid(np.arange(w), np.arange(h))   # each (h, w)
         X = PX + 0.5
         Y = (h - 1 - PY) + 0.5                             # flip: shader y is up
+        self.X, self.Y = X, Y                              # shape modes 12-14 sample these
 
         cell_w, cell_h = w / COLS, h / ROWS
         self.col = np.floor(X / cell_w).astype(np.intp)
@@ -314,16 +329,21 @@ class VizRenderer:
         self.col_frac = (cx + 0.5) / dimx
         self.fx2, self.fy2 = cx / dimx, cy / dimy
 
-    def render(self, levels):
+    def render(self, levels, t=0.0):
         """levels -> packed RGB bytes (w*h*3, row-major top-left), like
-        np_viz.render but returning `bytes` ready for Image.frombytes."""
+        np_viz.render but returning `bytes` ready for Image.frombytes. `t` (seconds)
+        drives the time-based shape modes 12-14; ignored by the audio-only modes."""
         np = self.np
         v = np_viz
         lv = np.asarray(levels, dtype=float)
         g, mode, h, w = self.gain, self.mode, self.h, self.w
         ROWS = v.ROWS
 
-        if mode in (1, 2, 3, 4):                            # COARSE BARS
+        if mode in v.SHAPE_MODES:                           # SCROLLING SHAPES 12-14
+            R, G, B = self._render_shapes(np, v, levels, t)
+            black = np.zeros((h, w), dtype=bool)            # shapes own the whole panel
+
+        elif mode in (1, 2, 3, 4):                          # COARSE BARS
             val = np.clip(_vaudio_read(np, lv, self.coarse_idx) * g, 0.0, 1.0)
             lit_rows = val * ROWS
             lit = self.row < lit_rows
@@ -412,6 +432,48 @@ class VizRenderer:
         B = np.where(black, 0.0, B)
         frame = np.stack(np.broadcast_arrays(R, G, B), axis=-1) * self.brightness
         return (np.clip(frame, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8).tobytes()
+
+    def _render_shapes(self, np, v, levels, t):
+        """Vectorized twin of np_viz's modes 12-14. The whole shape FIELD (centers,
+        radii, colors, rotations, projected wire segments) comes from the shared,
+        pure np_viz._shapes — identical Python floats here and in the reference — so
+        only the per-pixel compositing is vectorized, and the two match byte-for-byte.
+        Slots are sorted far->near; the loop order is fixed so additive float rounding
+        agrees with the scalar reference (do NOT reduce over a slot axis)."""
+        mode, X, Y = self.mode, self.X, self.Y
+        shapes = v._shapes(mode, t, levels, self.gain)
+        R = np.zeros_like(X)
+        G = np.zeros_like(X)
+        B = np.zeros_like(X)
+        SLOPE, COS30 = 0.5773502691896257, 0.8660254037844386
+        for s in shapes:
+            if s.val <= 0.0 or s.r <= 0.0:
+                continue
+            dx, dy = X - s.cx, Y - s.cy
+            if mode == 13:                                  # DRIFT CUBES — painter's
+                ax = np.abs(dx)
+                edge = s.r - SLOPE * ax
+                inside = (ax <= s.r * COS30) & (dy <= edge) & (dy >= -edge)
+                top = inside & (dy >= SLOPE * ax)
+                fb = np.where(top, v.CUBE_FACES[0],
+                              np.where(dx > 0.0, v.CUBE_FACES[2], v.CUBE_FACES[1])) * s.val
+                R = np.where(inside, fb * s.col[0], R)      # near (drawn last) wins
+                G = np.where(inside, fb * s.col[1], G)
+                B = np.where(inside, fb * s.col[2], B)
+                continue
+            if mode == 12:                                  # GLOW DRIFT — soft blobs
+                dr = np.sqrt(dx * dx + dy * dy) / s.r
+                wgt = s.val * _vsmoothstep(np, 1.0, 0.0, dr)
+            else:                                           # 14 WIRE SPIN — lines
+                best = None
+                for e in s.segs:
+                    d = _vseg_dist(np, dx, dy, *e)
+                    best = d if best is None else np.minimum(best, d)
+                wgt = s.val * _vsmoothstep(np, v.WIRE_LINE, 0.0, best)
+            R = R + wgt * s.col[0]
+            G = G + wgt * s.col[1]
+            B = B + wgt * s.col[2]
+        return R, G, B
 
     @staticmethod
     def _with_base(np, mask, cr, cg, cb, base):
@@ -777,6 +839,7 @@ def _run_panel():
     cover = CoverPalette(renderer) if state["mode"] == 10 else None
     controls = VizControls(state, w=cfg["cols"], h=cfg["rows"], forced_mode=forced_mode)
     frame_dt = 1.0 / max(cfg["fps"], 1.0)
+    start = time.monotonic()                   # t=0 for the time-driven shape modes
     print(f"visualizer up: mode {state['mode']} ({np_control.mode_name(state['mode'])}), "
           f"gain={state['gain']} brightness={state['brightness']}, "
           f"{cfg['cols']}x{cfg['rows']} via {cfg['mapping']}")
@@ -793,7 +856,7 @@ def _run_panel():
                 img = clockface.image(time.localtime(), renderer.brightness)  # selected, or silence-gated
             else:
                 img = Image.frombytes("RGB", (cfg["cols"], cfg["rows"]),
-                                      renderer.render(levels))
+                                      renderer.render(levels, t0 - start))
             canvas.SetImage(img)
             canvas = matrix.SwapOnVSync(canvas)
             time.sleep(max(0.0, frame_dt - (time.monotonic() - t0)))

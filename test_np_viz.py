@@ -273,6 +273,74 @@ def test_block_spectrum_bottom_red_top_blue():
     assert top[2] > top[0]                              # top skews blue
 
 
+# --- scrolling-shape family (modes 12-14): the time-driven modes --------------
+
+def test_shape_modes_scroll_with_time():
+    # The whole point of 12-14: the frame changes over time even on a fixed
+    # spectrum (autonomous motion), while staying deterministic at a fixed t.
+    levels = [0.8] * np_viz.AUDIO_SZ
+    for mode in np_viz.SHAPE_MODES:
+        a = np_viz.render(levels, mode=mode, t=0.0)
+        b = np_viz.render(levels, mode=mode, t=2.0)
+        assert a != b, f"mode {mode} did not move with t"
+        assert a == np_viz.render(levels, mode=mode, t=0.0)   # deterministic at fixed t
+
+
+def test_shape_modes_default_t_is_zero():
+    # Omitting t must equal t=0.0, so existing callers (and the determinism test)
+    # are unchanged by the new time axis.
+    levels = np_viz.demo_spectrum()
+    for mode in np_viz.SHAPE_MODES:
+        assert np_viz.render(levels, mode=mode) == np_viz.render(levels, mode=mode, t=0.0)
+
+
+def test_shape_modes_light_up_at_t0():
+    # Guards the existing test_render_reacts_to_signal (which runs every mode at the
+    # default t=0): a loud spectrum must light at least one on-screen shape at t=0.
+    loud = np_viz.demo_spectrum()
+    for mode in np_viz.SHAPE_MODES:
+        assert sum(np_viz.render(loud, mode=mode, t=0.0)) > 0, f"mode {mode} dark at t=0"
+
+
+def test_shape_density_scales_with_level():
+    # Louder broadband room -> more slots clear their activation threshold -> a
+    # denser (brighter-summed) field. (Bigger radius from bass adds to this too.)
+    quiet = [0.15] * np_viz.AUDIO_SZ
+    loud = [0.95] * np_viz.AUDIO_SZ
+    for mode in np_viz.SHAPE_MODES:
+        assert sum(np_viz.render(loud, mode=mode, t=0.0)) > \
+            sum(np_viz.render(quiet, mode=mode, t=0.0)), f"mode {mode} not density-reactive"
+
+
+def test_shape_modes_react_to_bass():
+    # Same broadband level (same active set) but more bass -> bigger/brighter shapes.
+    flat = [0.4] * np_viz.AUDIO_SZ
+    bassy = list(flat)
+    for i in range(0, 24):                          # lift the BASS_IDX neighborhood
+        bassy[i] = 1.0
+    for mode in np_viz.SHAPE_MODES:
+        assert sum(np_viz.render(bassy, mode=mode, t=1.0)) > \
+            sum(np_viz.render(flat, mode=mode, t=1.0)), f"mode {mode} no bass pulse"
+
+
+def test_cube_face_assignment_and_brightness():
+    r = 8.0
+    assert np_viz._cube_face(0.0, 4.0, r) == 0      # straight up -> top face
+    assert np_viz._cube_face(4.0, -1.0, r) == 2     # below-right -> right face
+    assert np_viz._cube_face(-4.0, -1.0, r) == 1    # below-left -> left face
+    assert np_viz._cube_face(100.0, 0.0, r) == -1   # well outside the hexagon
+    assert len(set(np_viz.CUBE_FACES)) == 3         # three distinct face brightnesses
+    assert np_viz.CUBE_FACES[0] == max(np_viz.CUBE_FACES)   # top is the brightest
+
+
+def test_wire_segments_count_and_motion():
+    # A tetrahedron has 6 edges; spinning it moves the projected endpoints.
+    a = np_viz._wire_segments(0.0, 8.0)
+    b = np_viz._wire_segments(1.0, 8.0)
+    assert len(a) == 6 and all(len(e) == 4 for e in a)
+    assert a != b                                   # rotation changes the projection
+
+
 def test_demo_spectrum_range_and_length():
     s = np_viz.demo_spectrum()
     assert len(s) == np_viz.AUDIO_SZ

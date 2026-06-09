@@ -22,14 +22,14 @@ def _max_diff(a, b):
 
 
 def _check(levels, mode, gain=1.0, brightness=1.0,
-           art0=np_viz.ART_DEFAULT0, art1=np_viz.ART_DEFAULT1):
+           art0=np_viz.ART_DEFAULT0, art1=np_viz.ART_DEFAULT1, t=0.0):
     ref = np_viz.render(levels, mode=mode, gain=gain, brightness=brightness,
-                        art0=art0, art1=art1)
+                        art0=art0, art1=art1, t=t)
     got = np_matrix.VizRenderer(mode, gain=gain, brightness=brightness,
-                                art0=art0, art1=art1).render(levels)
+                                art0=art0, art1=art1).render(levels, t)
     assert len(got) == len(ref) == np_viz.WIDTH * np_viz.HEIGHT * 3
     d = _max_diff(ref, got)
-    assert d <= 1, f"mode {mode} gain {gain} bri {brightness}: max channel diff {d}"
+    assert d <= 1, f"mode {mode} gain {gain} bri {brightness} t {t}: max channel diff {d}"
 
 
 def test_matches_reference_all_modes():
@@ -65,6 +65,23 @@ def test_matches_with_gain_and_brightness():
 def test_album_embers_matches_with_art_color():
     levels = np_viz.demo_spectrum()
     _check(levels, 10, art0=(0.0, 0.2, 1.0), art1=(0.1, 0.0, 0.8))
+
+
+def test_matches_shape_modes_across_time():
+    # The moving modes (12-14) must match the reference at arbitrary times, not just
+    # t=0 (which the loops above cover). Non-integer and large t exercise where the
+    # scroll-wrap `%` and the sin/cos in the wire projection would diverge if the
+    # twin drifted from the scalar reference.
+    demo = np_viz.demo_spectrum()
+    cases = {"silent": [0.0] * np_viz.AUDIO_SZ,
+             "full": [1.0] * np_viz.AUDIO_SZ,
+             "demo": demo,
+             "log": np_viz.log_gravity(demo)}
+    for t in (0.0, 0.37, 1.5, 10.0, 123.456):
+        for mode in np_viz.SHAPE_MODES:
+            for levels in cases.values():
+                _check(levels, mode, t=t)
+                _check(levels, mode, gain=2.0, brightness=0.4, t=t)
 
 
 def test_render_returns_bytes():

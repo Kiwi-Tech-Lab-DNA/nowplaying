@@ -24,11 +24,17 @@ What changed for a real LED matrix:
   pixels: **COLS=32, ROWS=16** makes a coarse cell exactly 2x2 LEDs on a 64x32
   panel, and the 2x fine density makes a fine cell exactly 1 LED. At those
   integer sizes the margin test never fires, so no LEDs are blanked.
-- The shader had **no time uniform** (a GLava limitation), so every mode here is
-  purely audio-reactive too — autonomous motion / trails are the deliberate next
-  step of the native rebuild (see docs/led-visualizer.md), not part of this
-  first faithful pass.
+- The shader had **no time uniform** (a GLava limitation), so the ported modes
+  (1-11) are purely audio-reactive — given the same spectrum they draw the same
+  frame.
+
+Native modes 12-14 ("scrolling shapes") are the **autonomous-motion** step that
+GLava couldn't do and that motivated the native rebuild (see docs/led-visualizer.md):
+a field of pseudo-3D shapes drifting right->left over time. Time enters as an explicit
+`t` argument to `render` (never hidden state), so those modes stay a *pure function of
+(levels, t)* — deterministic, twin-syncable, and unit-testable like everything else.
 """
+import collections
 import colorsys
 import math
 
@@ -75,13 +81,37 @@ BLOCK_HUE_HI = 0.66      # top-row hue (blue)
 ART_DEFAULT0 = (1.0, 0.25, 0.0)
 ART_DEFAULT1 = (1.0, 0.85, 0.45)
 
+# Modes 12-14 "scrolling shapes": the first TIME-driven modes (everything 1-11 is
+# a pure function of the spectrum alone — see the module docstring). A field of
+# pseudo-3D shapes drifts right->left across the panel, pulsing/tinting/thinning to
+# the room audio. The geometry per frame is still a *pure function of (levels, t)* —
+# time is an explicit input, never hidden state — so the numpy twin stays in lockstep
+# and the math is unit-testable. See `_shapes` / `_shape_pixel`.
+NSHAPES = 12             # fixed pool of drifting shape "slots"
+SHAPE_MARGIN = 12.0      # px of off-screen runway each side (shapes glide in/out)
+SHAPE_MIN_R = 2.5        # half-size of the farthest (smallest) shape, in LEDs
+SHAPE_MAX_R = 8.5        # half-size of the nearest (largest) shape
+SHAPE_SLOW = 5.0         # scroll speed (px/s) of the farthest shape (parallax: slow)
+SHAPE_FAST = 22.0        # scroll speed of the nearest shape (parallax: fast)
+SHAPE_PULSE = 0.55       # bass adds up to this *fraction* to each shape's radius
+SHAPE_SAT = 0.85         # neon-ish color saturation for the shapes
+SHAPE_TINT = 0.18        # how far a shape's spectrum sample shifts its hue (0..1)
+SHAPE_ROT_SPEED = 0.9    # wireframe spin (rad/s) added to each shape's base angle
+BASS_IDX = 0.05          # spectrum sample position feeding the bass size/brightness pulse
+BROAD_IDX = 0.30         # spectrum sample position feeding the density "energy"
+DENSITY_FADE = 0.14      # smoothstep width of a shape's audio activation (no hard pop)
+CUBE_FACES = (1.0, 0.62, 0.40)   # mode 13 top / left / right face brightness
+WIRE_LINE = 1.3          # mode 14 line half-thickness (LEDs) before the soft falloff
+
 # 1-indexed to match the shader's u_mode and the songid UI numbering.
 MODE_NAMES = {
     1: "Rainbow", 2: "Classic VU", 3: "Mono", 4: "Peak Dots", 5: "Snake",
     6: "Embers", 7: "Confetti", 8: "Fine Spectrum", 9: "Plasma",
     10: "Album Embers", 11: "Block Spectrum",
+    12: "Glow Drift", 13: "Drift Cubes", 14: "Wire Spin",
 }
 MODE_DEFAULT = 8     # viz.js boots in Fine Spectrum
+SHAPE_MODES = (12, 13, 14)       # the time-driven scrolling-shape family
 
 
 # --- scalar / color helpers (GLSL builtins, in stdlib) ----------------------
@@ -285,7 +315,133 @@ def _fine_cell(x, y, w, h):
     return visible, cx, cy, dimx, dimy
 
 
-def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h):
+# --- scrolling-shape family (modes 12-14): the time-driven modes ------------
+# All three share ONE field of drifting "slots". `_shapes` turns (t, levels, gain)
+# into a list of ready-to-draw Shape records; `_shape_pixel` composites that list
+# at one fragment. Both are PURE (a function of (levels, t) only) and are called
+# identically by np_viz.render and np_matrix.VizRenderer, so the per-shape scalars
+# (center, radius, color, rotation, projected wire segments) are byte-identical in
+# the reference and its numpy twin — only the per-pixel arithmetic differs (a scalar
+# here, a numpy array there). That's the same trick Plasma uses (np_matrix computes
+# its bass/lvl as scalars). Slots are sorted far->near so the opaque cubes (mode 13)
+# composite by the painter's algorithm with a stable order and no per-frame argsort.
+Shape = collections.namedtuple("Shape", "cx cy r val hue col rot depth segs")
+
+
+def _wire_segments(rot, r):
+    """The 6 projected edges of a regular tetrahedron of radius `r`, spun by `rot`
+    (a fixed tilt + a Y-rotation), as ((ax,ay,bx,by), ...). Orthographic — z is
+    dropped after rotation. Pure scalar math (math.sin/cos), so the reference and
+    the numpy twin get identical endpoints; the per-pixel distance is all that's
+    vectorized. A tetrahedron (6 edges), not a cube (12), so it doesn't alias to
+    mush at <=16px behind the diffuser (see docs/led-visualizer.md)."""
+    s = r / math.sqrt(3.0)
+    verts = ((1.0, 1.0, 1.0), (1.0, -1.0, -1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, 1.0))
+    cy_, sy_ = math.cos(rot), math.sin(rot)
+    ct, st = math.cos(0.5), math.sin(0.5)          # fixed X tilt for a 3D read
+    proj = []
+    for vx, vy, vz in verts:
+        x0, y0, z0 = vx * s, vy * s, vz * s
+        xr = x0 * cy_ + z0 * sy_                    # rotate about Y
+        zr = -x0 * sy_ + z0 * cy_
+        yr = y0 * ct - zr * st                      # tilt about X; z dropped
+        proj.append((xr, yr))
+    edges = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+    return tuple((proj[a][0], proj[a][1], proj[b][0], proj[b][1]) for a, b in edges)
+
+
+def _shapes(mode, t, levels, gain):
+    """The drifting shape field at time `t` for `levels`/`gain` — a list of `Shape`
+    records sorted far->near. Pure and deterministic: every slot attribute comes from
+    `_hash(k, c)` (so "random" placement is reproducible and twin-safe), and audio
+    only modulates it via the *current* spectrum (no history) — bass (`BASS_IDX`)
+    pulses radius + brightness, a per-slot spectrum sample tints the hue, and a slot
+    fades in by `_smoothstep` as the broadband level (`BROAD_IDX`) clears its hashed
+    activation threshold (louder room -> denser field). Shapes scroll right->left and
+    wrap; every wrap term is non-negative so the `% travel` matches Python and numpy."""
+    bass = _clamp(audio_read(levels, BASS_IDX) * gain, 0.0, 1.0)
+    energy = _clamp(audio_read(levels, BROAD_IDX) * gain, 0.0, 1.0)
+    travel = WIDTH + 2.0 * SHAPE_MARGIN
+    bright = 0.55 + 0.45 * bass
+    shapes = []
+    for k in range(NSHAPES):
+        fk = float(k)
+        depth = _hash(fk, 1.0)
+        r = _mix(SHAPE_MIN_R, SHAPE_MAX_R, depth) * (1.0 + SHAPE_PULSE * bass)
+        speed = _mix(SHAPE_SLOW, SHAPE_FAST, depth)
+        cy = _hash(fk, 2.0) * HEIGHT
+        cx = (WIDTH + SHAPE_MARGIN) - ((speed * t + _hash(fk, 4.0) * travel) % travel)
+        act = _hash(fk, 5.0)
+        vis = _smoothstep(act, act + DENSITY_FADE, energy)
+        samp = _clamp(audio_read(levels, _hash(fk, 7.0)) * gain, 0.0, 1.0)
+        hue = _fract(_hash(fk, 3.0) + SHAPE_TINT * samp)
+        rot = _hash(fk, 6.0) * (2.0 * math.pi) + t * SHAPE_ROT_SPEED
+        segs = _wire_segments(rot, r) if mode == 14 else ()
+        shapes.append(Shape(cx, cy, r, vis * bright, hue,
+                            hsv2rgb(hue, SHAPE_SAT, 1.0), rot, depth, segs))
+    shapes.sort(key=lambda s: s.depth)             # far->near; stable, ties keep k order
+    return shapes
+
+
+def _cube_face(dx, dy, r):
+    """Which isometric-cube face (0 top / 1 left / 2 right) covers the fragment
+    offset (dx,dy) from a cube of half-size `r`, or -1 if outside. The cube projects
+    to a flat-topped... pointy-top hexagon (vertical L/R edges); the slope 1/sqrt3 is
+    scale-free. A handful of half-planes, so it vectorizes; assignment priority is
+    top -> right -> left to match the twin's chained np.where exactly."""
+    SLOPE = 0.5773502691896257                     # tan(30deg) = 1/sqrt(3)
+    ax = dx if dx >= 0.0 else -dx
+    wh = r * 0.8660254037844386                    # cos(30deg)
+    edge = r - SLOPE * ax                          # upper/lower slanted bound
+    if ax > wh or dy > edge or dy < -edge:
+        return -1                                  # outside the hexagon
+    if dy >= SLOPE * ax:
+        return 0                                   # top face (above both diagonals)
+    return 2 if dx > 0.0 else 1                    # lower-right vs lower-left face
+
+
+def _seg_dist(px, py, ax, ay, bx, by):
+    """Distance from (px,py) to segment (ax,ay)-(bx,by) — the standard clamped
+    projection, matched by the numpy twin elementwise."""
+    vx, vy = bx - ax, by - ay
+    vv = vx * vx + vy * vy
+    tt = 0.0 if vv == 0.0 else _clamp((px - ax) * vx + (py - ay) * vy, 0.0, vv) / vv
+    qx, qy = ax + tt * vx, ay + tt * vy
+    return math.sqrt((px - qx) ** 2 + (py - qy) ** 2)
+
+
+def _shape_pixel(mode, x, y, shapes):
+    """Composite the shape field at fragment (x,y) into a raw (r,g,b) (pre-brightness).
+    Blobs/wires (12/14) accumulate additively in the fixed far->near slot order (so
+    float-add rounding matches the twin); cubes (13) overwrite (painter's, near last
+    wins). Skips a slot whose audio brightness has faded to 0."""
+    if mode == 13:                                  # DRIFT CUBES — opaque iso solids
+        out = (0.0, 0.0, 0.0)
+        for s in shapes:
+            if s.val <= 0.0 or s.r <= 0.0:
+                continue
+            face = _cube_face(x - s.cx, y - s.cy, s.r)
+            if face >= 0:
+                b = CUBE_FACES[face] * s.val
+                out = (b * s.col[0], b * s.col[1], b * s.col[2])
+        return out
+    racc = gacc = bacc = 0.0
+    for s in shapes:
+        if s.val <= 0.0 or s.r <= 0.0:
+            continue
+        if mode == 12:                              # GLOW DRIFT — soft additive blobs
+            dx, dy = x - s.cx, y - s.cy
+            w = s.val * _smoothstep(1.0, 0.0, math.sqrt(dx * dx + dy * dy) / s.r)
+        else:                                       # 14 WIRE SPIN — additive lines
+            best = min(_seg_dist(x - s.cx, y - s.cy, *e) for e in s.segs)
+            w = s.val * _smoothstep(WIRE_LINE, 0.0, best)
+        racc += w * s.col[0]
+        gacc += w * s.col[1]
+        bacc += w * s.col[2]
+    return (racc, gacc, bacc)
+
+
+def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h, shapes=None):
     """Color (0..1 floats) of the fragment at canvas coord (x,y), y up.
 
     A near-line-for-line port of 1.frag's main(); `brightness` folds in the
@@ -296,6 +452,10 @@ def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h):
 
     def emit(c):
         return (c[0] * brightness, c[1] * brightness, c[2] * brightness)
+
+    # MODES 12-14: the scrolling-shape family draws its own field (no coarse/fine grid).
+    if mode in SHAPE_MODES:
+        return emit(_shape_pixel(mode, x, y, shapes or ()))
 
     cell_w = w / COLS
     cell_h = h / ROWS
@@ -419,20 +579,25 @@ def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h):
 
 
 def render(levels, mode=MODE_DEFAULT, gain=1.0, brightness=1.0,
-           art0=ART_DEFAULT0, art1=ART_DEFAULT1, w=WIDTH, h=HEIGHT):
+           art0=ART_DEFAULT0, art1=ART_DEFAULT1, w=WIDTH, h=HEIGHT, t=0.0):
     """Render the processed spectrum `levels` to a flat RGB framebuffer.
 
     Returns a bytearray of length w*h*3, row-major from the TOP-LEFT (so it
     drops straight into a PIL Image or rgb-matrix SetImage). Bars grow upward,
     so the framebuffer is vertically flipped relative to the shader's y-up.
+
+    `t` (seconds) drives the time-based modes 12-14 (the scrolling-shape family);
+    it's ignored by the audio-only modes 1-11, so it defaults to 0.0 and leaves
+    every existing caller/test unchanged. render stays a pure function of (levels, t).
     """
     buf = bytearray(w * h * 3)
+    shapes = _shapes(mode, t, levels, gain) if mode in SHAPE_MODES else None
     for py in range(h):
         y = (h - 1 - py) + 0.5             # flip: shader y is up, py is down
         base = py * w * 3
         for px in range(w):
             r, g, b = _shade(mode, px + 0.5, y, levels, gain, brightness,
-                             art0, art1, w, h)
+                             art0, art1, w, h, shapes)
             i = base + px * 3
             buf[i] = int(_clamp(r, 0.0, 1.0) * 255.0 + 0.5)
             buf[i + 1] = int(_clamp(g, 0.0, 1.0) * 255.0 + 0.5)

@@ -17,8 +17,9 @@ Display 2 is **implemented and running** on the dev Pi. The native rebuild below
 is done; this doc is now the *why*, and the **as-built specifics live in
 [CLAUDE.md](../CLAUDE.md)** ("Display 2 — the LED visualizer"). In short:
 
-- `np_viz.py` — pure render math, 10 modes ported from the songid web GLSL
-  visualizer plus a native **mode 11 "Block Spectrum"** (`test_np_viz.py`).
+- `np_viz.py` — pure render math: 10 modes ported from the songid web GLSL
+  visualizer, a native **mode 11 "Block Spectrum"**, and a native **time-driven
+  scrolling-shape family, modes 12–14** (`test_np_viz.py`).
   `np_matrix.py` — the IO half (mic→numpy FFT→HUB75), with a `SpectrumReader`
   capture thread and a vectorized `VizRenderer` for Pi-3 speed
   (`test_np_matrix_viz.py` pins it to `np_viz`).
@@ -79,6 +80,17 @@ Why a rebuild rather than a port:
    bouncing/trailing animation, a real game loop — has to live in the
    Python/HUB75 build. That is exactly why Display 2 is reimplemented, not
    ported.
+
+   **This is now exercised: modes 12–14 ("scrolling shapes")** are the first
+   time-driven modes — a field of pseudo-3D shapes (soft glow blobs / isometric
+   shaded cubes / rotating wireframe tetrahedra) that drift right→left and react to
+   the room (bass pulses size+brightness, a spectrum sample tints color, and a
+   louder room thickens the field). Time enters as an explicit `t` argument to
+   `np_viz.render` — never hidden state — so these modes stay a *pure function of
+   `(levels, t)`*: deterministic, unit-tested, and byte-for-byte matched by the
+   numpy `VizRenderer` twin like modes 1–11. The motion is the only thing GLava
+   structurally couldn't do; everything else (pure-vs-IO split, twin equivalence)
+   is unchanged.
 
 So: the desktop GLava rig defines the aesthetic; the shipped visualizer is a
 native `rpi-rgb-led-matrix` program reading the mic, running an FFT, and driving
