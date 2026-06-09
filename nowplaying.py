@@ -19,6 +19,7 @@ from PIL import Image
 
 import np_change
 import np_config
+import np_control
 import np_display
 import np_idle
 import np_pager
@@ -116,6 +117,27 @@ taps = queue.Queue()
 # Newest-first [(info, art), …] of recognized tracks, for the idle mosaic. The
 # only state the daemon keeps across identifies (in-memory; not reboot-survived).
 recent = []
+
+# Display 2 (LED visualizer) live controls. The daemon owns this state and is the
+# sole writer; it hands changes to the separate visualizer process by writing the
+# np_control file the viz polls. Seeded in main() from the persisted file (falling
+# back to config.toml's [visualizer] defaults). `_viz_dir` is where the file lives
+# (np_store's state dir). `_viz_open` gates touch routing while the controls page
+# is up, so its own ‹/›/−/+ buttons aren't read as live-screen taps.
+viz_control = None
+_viz_dir = None
+_viz_open = threading.Event()
+
+
+def _viz_defaults():
+    """The control state to fall back to when no control file is saved yet: the
+    config.toml [visualizer] values, normalized into range by np_control."""
+    return np_control.clamp_state({
+        "mode": np_config.get("visualizer", "mode", default=np_control.DEFAULTS["mode"]),
+        "gain": np_config.get("visualizer", "gain", default=np_control.DEFAULTS["gain"]),
+        "brightness": np_config.get("visualizer", "brightness",
+                                    default=np_control.DEFAULTS["brightness"]),
+    })
 
 
 def _general():
@@ -222,6 +244,8 @@ def _dispatch_tap(x, y):
     zone (bare mosaic gaps, dead margins)."""
     if np_display.in_button(x, y):
         taps.put("button")
+    elif np_display.in_viz_button(x, y):       # bottom-left chip → Display 2 controls
+        taps.put("viz")
     elif np_display.in_strip(x, y):
         taps.put("strip")
     else:
@@ -285,11 +309,16 @@ def touch_listener():
                 down = (x, y) if x is not None and y is not None else None
             elif ev.value == 0 and down is not None:   # finger up: swipe or tap?
                 up = (x, y) if x is not None and y is not None else down
-                swipe = _swipe(down, up)         # classify the whole drag on release,
-                if swipe:                        # so a horizontal drag pages instead
-                    taps.put(swipe)              # of opening whatever tile it began on
+                if _viz_open.is_set():           # the Display 2 controls page owns the
+                    action = np_display.viz_control_hit(*down)   # screen → its own zones
+                    if action:                   # (swipes ignored while it's up)
+                        taps.put("viz_" + action)
                 else:
-                    _dispatch_tap(*down)
+                    swipe = _swipe(down, up)     # classify the whole drag on release,
+                    if swipe:                    # so a horizontal drag pages instead
+                        taps.put(swipe)          # of opening whatever tile it began on
+                    else:
+                        _dispatch_tap(*down)
                 down = None
 
 
@@ -345,6 +374,45 @@ def _detail_screen(entry):
         if region == "button":                     # '‹ BACK' → mosaic
             return
         # tab / strip / other tile taps are ignored; stay on the detail page
+
+
+def _viz_controls_screen():
+    """Modal Display 2 (LED visualizer) controls page, parked on like _detail_screen.
+
+    Routes its own ‹/›/−/+ buttons to live mode / brightness / mic-sensitivity
+    changes: each tap updates the daemon's in-memory `viz_control` and rewrites the
+    np_control file the separate visualizer process polls (so the LED panel reacts
+    within its poll interval, no redeploy). Dismiss is the bottom '‹ BACK' button
+    (posted as 'viz_back') or DETAIL_DISMISS_SECONDS untouched; each adjustment
+    resets that idle timer so it stays up while in use. `_viz_open` is held for the
+    page's lifetime so touch_listener routes taps through np_display.viz_control_hit
+    instead of the live-screen zones. Identification is paused meanwhile (the user
+    is adjusting the panel, not listening) — intended, same as the detail page."""
+    global viz_control
+    _viz_open.set()
+    try:
+        np_display.show_viz_controls(viz_control)
+        deadline = time.monotonic() + DETAIL_DISMISS_SECONDS
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return                              # auto-dismiss back to the card
+            try:
+                region = taps.get(timeout=left)
+            except queue.Empty:
+                return
+            if region == "viz_back":                # '‹ BACK' → card
+                return
+            if region.startswith("viz_"):
+                action = region[len("viz_"):]
+                if action in np_control.ACTIONS:
+                    viz_control = np_control.apply_action(viz_control, action)
+                    np_control.save(_viz_dir or np_store.state_dir(), viz_control)
+                    np_display.show_viz_controls(viz_control)
+                    deadline = time.monotonic() + DETAIL_DISMISS_SECONDS  # keep up while used
+            # nothing else can arrive while _viz_open routes taps here
+    finally:
+        _viz_open.clear()
 
 
 def setup_loop():
@@ -469,6 +537,10 @@ def now_playing_loop():
         so a stale post-modal capture can be dropped."""
         nonlocal view, detail_shown, page
         has_track = info is not None
+        if region == "viz":                         # chip → Display 2 controls (modal)
+            detail_shown = True                     # parked the loop → drop the capture
+            _viz_controls_screen()                  # this listen began alongside
+            return "view"
         if region in ("tab_now", "tab_recent"):    # select a tab (re-renders)
             view = np_view.tab_action(region[4:])
             return "view"
@@ -719,10 +791,14 @@ def now_playing_loop():
 
 
 def main():
+    global viz_control, _viz_dir
     recognizer.set_capture_gain()             # USB mic powers up muted; un-mute it
+    _viz_dir = np_store.state_dir()           # where the LED-control file lives
+    viz_control = np_control.load(_viz_dir, _viz_defaults())   # persisted, else config
     threading.Thread(target=touch_listener, daemon=True).start()
     recent[:] = np_store.load_recent()        # repopulate the mosaic from last run
-    print(f"now-playing daemon up ({len(recent)} recent covers restored)")
+    print(f"now-playing daemon up ({len(recent)} recent covers restored); "
+          f"viz controls: {viz_control}")
     while True:                               # OFFLINE ⇄ ONLINE
         if not online():
             setup_loop()                      # blocks until WiFi is up

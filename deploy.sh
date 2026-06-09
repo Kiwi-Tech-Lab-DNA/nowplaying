@@ -11,7 +11,7 @@ DEST="now-playing"
 cd "$(dirname "$0")"
 
 echo "-> copying *.py + config + assets to ${PI}:~/${DEST}/"
-scp -q np_progress.py np_setup.py np_display.py np_show.py np_splash.py np_idle.py np_pager.py np_silence.py np_change.py np_config.py np_store.py np_view.py np_album.py np_viz.py np_matrix.py recognizer.py nowplaying.py config.toml "${PI}:~/${DEST}/"
+scp -q np_progress.py np_setup.py np_display.py np_show.py np_splash.py np_idle.py np_pager.py np_silence.py np_change.py np_config.py np_control.py np_store.py np_view.py np_album.py np_viz.py np_matrix.py recognizer.py nowplaying.py config.toml "${PI}:~/${DEST}/"
 ssh "${PI}" "mkdir -p ~/${DEST}/assets"
 scp -q assets/wifi.png assets/wifi-off.png assets/eth.png "${PI}:~/${DEST}/assets/"
 

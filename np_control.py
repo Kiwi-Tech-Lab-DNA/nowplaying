@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Display 2 runtime controls — mode / brightness / mic-sensitivity state.
+
+The now-playing daemon (Display 1, `nowplaying.py`) owns a touch UI that lets the
+user switch the LED visualizer's mode, dim it, and change its mic sensitivity
+(the visualizer `gain`) live, with no redeploy. Because the visualizer
+(`np_matrix.py`) is a *separate process*, the daemon hands those choices over a
+tiny JSON control file in the shared state dir; the visualizer polls it (just as
+`CoverPalette` polls the cover manifest) and applies them.
+
+This module is the pure, stdlib-only core of that channel: the mode-wrap / clamp
+/ step *logic* AND the control-file read/write (json + os only — no PIL, numpy,
+ALSA, or framebuffer), so it stays runnable and unit-testable on any machine,
+the same posture as np_config. It imports np_viz (also stdlib) only to learn the
+valid mode range from the one mode table.
+
+State is a plain `{"mode", "gain", "brightness"}` dict:
+- mode       : 1..len(np_viz.MODE_NAMES) — the visualizer mode (wraps when stepped)
+- gain       : GAIN_MIN..GAIN_MAX — spectrum amplification ("mic sensitivity")
+- brightness : BRIGHT_MIN..BRIGHT_MAX — software dim of the rendered colors (0..1)
+
+The control file *overrides* config.toml's `[visualizer]` values once written and
+survives reboot (it lives in the persistent state dir), which is the point — a
+live runtime choice should stick. A fresh box has no file, so config defaults
+apply. (Footgun: editing `[visualizer]` + redeploy won't change the live values
+until the control file is removed.)
+"""
+import json
+import os
+
+import np_viz
+
+# Valid mode range, taken straight from the one mode table so it can never drift.
+MODE_MIN = min(np_viz.MODE_NAMES)
+MODE_MAX = max(np_viz.MODE_NAMES)
+
+# Spectrum amplification ("mic sensitivity"): the songid Gain slider. 1.0 is the
+# shipped default; the range/step give a useful spread without a dead or clipped
+# panel at the extremes.
+GAIN_MIN, GAIN_MAX, GAIN_STEP = 0.25, 4.0, 0.25
+# Software brightness, 0..1. Floored above 0 so a step-down can't black the panel
+# (and leave the user with no visible feedback to step it back up).
+BRIGHT_MIN, BRIGHT_MAX, BRIGHT_STEP = 0.1, 1.0, 0.1
+
+# The control file the daemon writes and the visualizer reads, in the state dir.
+CONTROL_FILE = "viz_control.json"
+
+# The six touch actions the Display 1 controls page can request.
+ACTIONS = ("mode_next", "mode_prev", "gain_up", "gain_down", "bright_up", "bright_down")
+
+# Last-resort defaults if a caller hands apply_action/save outright garbage; the
+# real defaults come from config.toml via the caller's fallback (see clamp_state).
+DEFAULTS = {"mode": np_viz.MODE_DEFAULT, "gain": 1.0, "brightness": 1.0}
+
+
+def _round(x):
+    return round(x, 3)                       # keep the file free of float drift
+
+
+def wrap_mode(mode, delta):
+    """Step `mode` by `delta` (+1 next / -1 prev), wrapping within MODE_MIN..MAX
+    (so 'next' off the last mode lands on the first, and vice versa)."""
+    span = MODE_MAX - MODE_MIN + 1
+    return (int(mode) - MODE_MIN + delta) % span + MODE_MIN
+
+
+def clamp_mode(m):
+    return min(MODE_MAX, max(MODE_MIN, int(m)))
+
+
+def clamp_gain(g):
+    return _round(min(GAIN_MAX, max(GAIN_MIN, float(g))))
+
+
+def clamp_brightness(b):
+    return _round(min(BRIGHT_MAX, max(BRIGHT_MIN, float(b))))
+
+
+def _field(value, clamp, fallback):
+    """`clamp(value)`, or `fallback` when value is missing/garbage (e.g. a string
+    or None where a number is expected) — the per-field defensive read."""
+    try:
+        return clamp(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def parse(raw, fallback):
+    """A validated `{mode,gain,brightness}` from arbitrary `raw` (typically parsed
+    JSON or in-memory state), each field clamped into range and falling back to
+    `fallback`'s value when absent or unusable. A non-dict `raw` returns `fallback`
+    wholesale. `fallback` must already be a complete, valid state (build one with
+    clamp_state). Mirrors np_config's posture: bad input degrades, never raises."""
+    out = dict(fallback)
+    if not isinstance(raw, dict):
+        return out
+    if "mode" in raw:
+        out["mode"] = _field(raw["mode"], clamp_mode, fallback["mode"])
+    if "gain" in raw:
+        out["gain"] = _field(raw["gain"], clamp_gain, fallback["gain"])
+    if "brightness" in raw:
+        out["brightness"] = _field(raw["brightness"], clamp_brightness, fallback["brightness"])
+    return out
+
+
+def clamp_state(raw):
+    """Normalize an arbitrary state-ish dict (e.g. config.toml's [visualizer]
+    values) into a complete, in-range state. The canonical way to build the
+    fallback/initial state a caller passes to parse()/load()."""
+    return parse(raw, DEFAULTS)
+
+
+def apply_action(state, action):
+    """The state after one controls-page `action` (see ACTIONS). Pure: returns a
+    new dict, never mutates `state`; an unknown action is a no-op. `state` is
+    normalized first so a stale/partial dict can't leak out of range."""
+    s = clamp_state(state)
+    mode, gain, bright = s["mode"], s["gain"], s["brightness"]
+    if action == "mode_next":
+        mode = wrap_mode(mode, +1)
+    elif action == "mode_prev":
+        mode = wrap_mode(mode, -1)
+    elif action == "gain_up":
+        gain = clamp_gain(gain + GAIN_STEP)
+    elif action == "gain_down":
+        gain = clamp_gain(gain - GAIN_STEP)
+    elif action == "bright_up":
+        bright = clamp_brightness(bright + BRIGHT_STEP)
+    elif action == "bright_down":
+        bright = clamp_brightness(bright - BRIGHT_STEP)
+    return {"mode": mode, "gain": gain, "brightness": bright}
+
+
+def load(dirpath, fallback):
+    """Control state from CONTROL_FILE in `dirpath`, falling back per-field to
+    `fallback` on a missing dir/file, unreadable file, or bad JSON. Never raises
+    — config problems must not take down either process."""
+    if not dirpath:
+        return dict(fallback)
+    try:
+        with open(os.path.join(dirpath, CONTROL_FILE)) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return dict(fallback)
+    return parse(raw, fallback)
+
+
+def save(dirpath, state):
+    """Atomically write `state` (normalized) to CONTROL_FILE in `dirpath`. True on
+    success, False (logged) on no dir or any IO error — best-effort like
+    np_store.save_recent, so a read-only/absent layer can't crash the daemon."""
+    if not dirpath:
+        return False
+    try:
+        tmp = os.path.join(dirpath, CONTROL_FILE + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump(clamp_state(state), f)
+        os.replace(tmp, os.path.join(dirpath, CONTROL_FILE))
+        return True
+    except (OSError, ValueError) as e:
+        print("viz control save failed:", e)
+        return False

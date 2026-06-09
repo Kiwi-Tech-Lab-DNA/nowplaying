@@ -77,6 +77,39 @@ So: the desktop GLava rig defines the aesthetic; the shipped visualizer is a
 native `rpi-rgb-led-matrix` program reading the mic, running an FFT, and driving
 the HUB75 panel directly.
 
+## Runtime controls (Display 1 touch)
+
+Mode, brightness, and mic-sensitivity (the visualizer **gain**) are adjustable
+**live from Display 1's touchscreen** — no redeploy. The bottom-left LED-grid
+**chip** (left of RE-CHECK, on both the now-playing and recently-played cards)
+opens a controls page with mode ◀ ▶, brightness − +, and mic-sensitivity − +.
+
+Because the visualizer is a **separate process** from the daemon, the daemon
+hands changes over a tiny JSON control file, polled by the visualizer just like
+`CoverPalette` polls the cover manifest:
+
+- **Pure core:** `np_control.py` (stdlib-only — the mode-wrap / clamp / step logic
+  *and* the atomic file read/write; `test_np_control.py`). Mode wraps 1..10; gain
+  steps 0.25 over 0.25..4.0; brightness steps 0.1 over 0.1..1.0 (floored above 0
+  so a step-down can't black the panel).
+- **Daemon side** (`nowplaying.py`): the bottom-left chip (`np_display.in_viz_button`)
+  opens a modal (`_viz_controls_screen`, sibling of the album-detail modal). While
+  it's up, the touch thread routes taps through `np_display.viz_control_hit` to its
+  own ‹/›/−/+ buttons. Each tap updates the daemon's in-memory state and rewrites
+  the control file.
+- **Visualizer side** (`np_matrix.VizControls`): polls the file (~0.4 s) and
+  applies — gain/brightness are set on the live `VizRenderer` (read per frame, so
+  instant); a mode change rebuilds the renderer and attaches/drops the Mode-10
+  `CoverPalette`. `NP_VIZ_MODE` still pins the mode (and disables runtime mode
+  switching) for a manual/debug run.
+
+**Persistence / override:** the control file (`viz_control.json`) lives in the
+persistent state dir (`np_store`'s — `/data` on a field unit, XDG off-Pi), so the
+last-chosen values **survive reboot** and **override** `config.toml`'s
+`[visualizer]` defaults. A fresh box has no file, so config applies. *Footgun:*
+once touched, editing `[visualizer]` + redeploy won't change the live panel until
+that file is removed.
+
 ## Hardware context
 
 - **Personal / prototype board:** Raspberry Pi 3 B/B+ (the unit this repo

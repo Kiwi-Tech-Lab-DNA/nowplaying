@@ -70,8 +70,16 @@ silence = false       # default false
 [visualizer]
 # Display 2 — the HUB75 LED-matrix spectrum visualizer (np_matrix.py + np_viz.py),
 # a separate process from the now-playing screen. See docs/led-visualizer.md.
+#
+# mode / gain / brightness are also adjustable LIVE from Display 1's touch UI (the
+# bottom-left LED-grid chip → controls page). Those runtime choices are written to
+# viz_control.json in the state dir, which OVERRIDES the three values here and
+# survives reboot — so once you've adjusted on the device, editing them here +
+# redeploy won't change the live panel until that file is removed. The values here
+# are the shipped defaults for a box that's never been touched. (Step/range live as
+# np_control constants: gain 0.25..4.0 by 0.25, brightness 0.1..1.0 by 0.1.)
 mode = 10             # 1..10; see np_viz.MODE_NAMES (10 = Album Embers). default 8
-gain = 1.0            # spectrum amplification (the songid Gain slider). default 1.0
+gain = 1.0            # spectrum amplification = "mic sensitivity" on the UI. default 1.0
 brightness = 1.0      # software dim of the rendered colors, 0..1. default 1.0
 fps = 30.0            # render/redraw cap. default 30
 # Panel wiring (Waveshare P4 64x32, single panel, Adafruit bonnet).
@@ -80,9 +88,22 @@ cols = 64             # default 64
 chain = 1             # panels daisy-chained. default 1
 parallel = 1          # parallel chains. default 1
 gpio_mapping = "adafruit-hat"   # "adafruit-hat-pwm" iff the GPIO4-GPIO18 jumper is soldered
-slowdown_gpio = 3     # raise to 3-4 if the panel glitches on a Pi 3. default 2
-pwm_bits = 11         # color depth. default 11
+# Panel orientation via the matrix lib's pixel mapper. 180 flips it for an
+# upside-down mount (dimensions stay 64x32); 0 = no rotation. 90/270 would swap
+# the visible geometry to 32x64 and aren't supported here. NP_VIZ_ROTATE overrides
+# for a quick manual test run.
+rotate = 180          # 0 or 180. default 0
+slowdown_gpio = 2     # raise to 3-4 if the panel glitches on a Pi 3. default 2
+# Lower pwm_bits = fewer bit-planes streamed per refresh = a higher, steadier
+# refresh rate that survives our Python render/FFT memory-bandwidth bursts (which
+# otherwise crater it below flicker-fusion -> horizontal banding). 8 keeps ample
+# color for the visualizer; raise toward 11 only if you see color banding.
+pwm_bits = 8          # color depth. default 11
 hw_brightness = 70    # panel hardware brightness 0..100 (run brighter behind the diffuser). default 70
+# Pin the panel refresh rate (Hz) so it doesn't fluctuate under our variable Python
+# load and show as flickering horizontal bands. 0 = unlimited. The hzeller demo
+# holds ~190Hz at these settings, so e.g. 120 is a safe, flicker-free constant.
+limit_refresh_hz = 0  # default 0 (unlimited)
 # rgb-matrix drops root to user "daemon" after GPIO init by default, which breaks
 # the visualizer's post-init mic capture (daemon isn't in the audio group). Keep
 # privileges off so the dedicated appliance process retains mic + file access.

@@ -30,6 +30,7 @@ import threading
 import time
 
 import np_config
+import np_control
 import np_viz
 
 FFT_SIZE = 2048          # matches viz.js; 44.1k/2048 -> ~21Hz bins, 1024 of them
@@ -439,6 +440,69 @@ class CoverPalette:
         print(f"album embers: {cover} -> {self.renderer.art0}, {self.renderer.art1}")
 
 
+# --- live runtime controls: mode / brightness / mic-sensitivity -------------
+
+def _control_state_dir():
+    """Where to read the daemon's viz control file (np_control): NP_STATE_DIR, then
+    the /data carve-out, then the XDG dir — the first that *exists*. Mirrors
+    _cover_state_dir's candidate order (and the daemon's np_store.state_dir, which
+    creates the XDG dir), but keyed on the directory existing rather than a
+    manifest, since the control file may not be written until the user first taps.
+    Re-resolved each poll, so it picks up the dir the moment the daemon makes it."""
+    env = os.environ.get("NP_STATE_DIR")
+    cands = [env] if env else []
+    cands += ["/data/now-playing",
+              os.path.expanduser("~/.local/share/nowplaying")]
+    for d in cands:
+        if d and os.path.isdir(d):
+            return d
+    return None
+
+
+class VizControls:
+    """Applies the daemon's live mode/brightness/sensitivity changes to the running
+    panel, the read-side twin of nowplaying's controls page.
+
+    The daemon (Display 1's touch UI) writes an np_control file; this polls it —
+    throttled, but faster than CoverPalette since it's reacting to a human tap — and
+    on a change applies it the cheapest way:
+    - gain / brightness: set on the live renderer (it reads both per frame), instant;
+    - mode: rebuild the VizRenderer (it only re-precomputes static grids) and
+      attach a fresh Mode-10 CoverPalette or drop it.
+    maybe_apply returns the (possibly new) renderer + cover so the loop swaps them.
+    `forced_mode` (NP_VIZ_MODE) pins the mode so a manual/debug run ignores the file."""
+
+    POLL_SECONDS = 0.4
+
+    def __init__(self, state, w, h, forced_mode=None):
+        self.applied = dict(state)
+        self.w, self.h = w, h
+        self.forced_mode = forced_mode
+        self._next_poll = 0.0
+
+    def maybe_apply(self, now, renderer, cover):
+        if now < self._next_poll:
+            return renderer, cover
+        self._next_poll = now + self.POLL_SECONDS
+        new = np_control.load(_control_state_dir(), self.applied)
+        if self.forced_mode is not None:
+            new = dict(new, mode=self.forced_mode)
+        if new == self.applied:
+            return renderer, cover
+        renderer.gain = new["gain"]                # read per frame → instant
+        renderer.brightness = new["brightness"]
+        if new["mode"] != self.applied["mode"]:
+            renderer = VizRenderer(new["mode"], gain=new["gain"],
+                                   brightness=new["brightness"], w=self.w, h=self.h)
+            cover = CoverPalette(renderer) if new["mode"] == 10 else None
+            print(f"viz controls: mode -> {new['mode']} "
+                  f"({np_viz.MODE_NAMES.get(new['mode'], '?')})")
+        else:
+            print(f"viz controls: gain={new['gain']} brightness={new['brightness']}")
+        self.applied = new
+        return renderer, cover
+
+
 # --- config -----------------------------------------------------------------
 
 def _cfg():
@@ -454,9 +518,11 @@ def _cfg():
         chain=int(g("chain", default=1)),
         parallel=int(g("parallel", default=1)),
         mapping=g("gpio_mapping", default="adafruit-hat"),
+        rotate=int(os.environ.get("NP_VIZ_ROTATE", g("rotate", default=0))),
         slowdown=int(g("slowdown_gpio", default=2)),
         pwm_bits=int(g("pwm_bits", default=11)),
         hw_brightness=int(g("hw_brightness", default=70)),
+        limit_refresh=int(g("limit_refresh_hz", default=0)),
         drop_privileges=bool(g("drop_privileges", default=False)),
     )
 
@@ -503,9 +569,20 @@ def _run_panel():
     opts.rows, opts.cols = cfg["rows"], cfg["cols"]
     opts.chain_length, opts.parallel = cfg["chain"], cfg["parallel"]
     opts.hardware_mapping = cfg["mapping"]
+    # Panel orientation, done in the matrix lib's pixel mapper (not by rotating our
+    # frame). 180 flips the panel for an upside-down mount and keeps 64x32 as-is;
+    # 90/270 would swap the visible geometry to 32x64 and aren't wired up here.
+    if cfg["rotate"]:
+        opts.pixel_mapper_config = f"Rotate:{cfg['rotate']}"
     opts.gpio_slowdown = cfg["slowdown"]
     opts.pwm_bits = cfg["pwm_bits"]
     opts.brightness = cfg["hw_brightness"]
+    # Pin a constant refresh rate (0 = unlimited). Our Python load varies frame to
+    # frame, which makes an unlimited refresh fluctuate and show as flickering
+    # horizontal bands; a fixed rate the panel can always hit removes that. The
+    # hzeller C demo holds ~190Hz at our settings, so any cap below that is safe.
+    opts.limit_refresh_rate_hz = cfg["limit_refresh"]
+    opts.show_refresh_rate = 1 if os.environ.get("NP_VIZ_SHOW_REFRESH") else 0
     # rgb-matrix drops root to user `daemon` after GPIO init by default. That
     # would leave our post-init arecord (and Mode 10's art-file reads) running as
     # `daemon`, which isn't in the audio group — the mic open then fails with
@@ -517,17 +594,30 @@ def _run_panel():
     mic = np_config.get("audio", "mic", default="plughw:CARD=Device,DEV=0")
     reader = SpectrumReader(Spectrum(mic))
     reader.start()
-    renderer = VizRenderer(cfg["mode"], gain=cfg["gain"],
-                           brightness=cfg["brightness"],
+    # Seed mode/gain/brightness from the daemon's live control file (persisted across
+    # reboot), falling back to config.toml's [visualizer] defaults. NP_VIZ_MODE still
+    # pins the mode (env beats file beats config) and disables runtime mode switching,
+    # keeping the manual/debug single-mode run intact.
+    forced_mode = cfg["mode"] if "NP_VIZ_MODE" in os.environ else None
+    fallback = np_control.clamp_state({"mode": cfg["mode"], "gain": cfg["gain"],
+                                       "brightness": cfg["brightness"]})
+    state = np_control.load(_control_state_dir(), fallback)
+    if forced_mode is not None:
+        state = dict(state, mode=forced_mode)
+    renderer = VizRenderer(state["mode"], gain=state["gain"],
+                           brightness=state["brightness"],
                            w=cfg["cols"], h=cfg["rows"])
     # Mode 10 alone tracks the now-playing cover's colors; no-op for other modes.
-    cover = CoverPalette(renderer) if cfg["mode"] == 10 else None
+    cover = CoverPalette(renderer) if state["mode"] == 10 else None
+    controls = VizControls(state, w=cfg["cols"], h=cfg["rows"], forced_mode=forced_mode)
     frame_dt = 1.0 / max(cfg["fps"], 1.0)
-    print(f"visualizer up: mode {cfg['mode']} ({np_viz.MODE_NAMES[cfg['mode']]}), "
+    print(f"visualizer up: mode {state['mode']} ({np_viz.MODE_NAMES[state['mode']]}), "
+          f"gain={state['gain']} brightness={state['brightness']}, "
           f"{cfg['cols']}x{cfg['rows']} via {cfg['mapping']}")
     try:
         while True:
             t0 = time.monotonic()
+            renderer, cover = controls.maybe_apply(t0, renderer, cover)
             if cover:
                 cover.maybe_update(t0)
             levels, ended = reader.snapshot()

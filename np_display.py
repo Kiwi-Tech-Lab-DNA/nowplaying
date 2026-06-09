@@ -11,9 +11,11 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 import np_album
+import np_control
 import np_pager
 import np_progress
 import np_setup
+import np_viz
 
 FB = "/dev/fb0"
 PANEL_W, PANEL_H = 800, 480
@@ -30,6 +32,20 @@ NET_ICON_DOWN_FILL = (90, 90, 90)                # dimmer tint for a confirmed o
                                                  # ('-off' glyph): slash shape + dim
 PROGRESS_Y = 676                                 # progress row top, CANVAS coords
 BUTTON = (80, 712, 400, 772)                     # bottom button, CANVAS coords
+VIZ_BUTTON = (8, 712, 74, 772)                   # bottom-left chip → the Display 2
+                                                 # (LED visualizer) controls page.
+                                                 # Disjoint from BUTTON (x>=80), the
+                                                 # net corner (right), the now-strip
+                                                 # and mosaic (higher up).
+# Controls-page touch zones (CANVAS coords). Big (~88px) targets either side of a
+# centered readout; BACK reuses the bottom BUTTON. viz_control_hit maps them to the
+# np_control action names; compose_viz_controls draws them.
+VIZ_MODE_PREV   = (40, 176, 104, 268)        # narrower than the −/+ steppers so the
+VIZ_MODE_NEXT   = (376, 176, 440, 268)        # mode name has room between the arrows
+VIZ_BRIGHT_DOWN = (40, 346, 128, 438)
+VIZ_BRIGHT_UP   = (352, 346, 440, 438)
+VIZ_GAIN_DOWN   = (40, 516, 128, 608)
+VIZ_GAIN_UP     = (352, 516, 440, 608)
 HEADER_H = 68                                    # header tab-bar height; a tap in
                                                  # this top strip selects the NOW
                                                  # PLAYING (left) or RECENTLY
@@ -136,6 +152,43 @@ def _button(d, status=None, label="RE-CHECK"):
     d.text(((x0+x1)/2 - d.textlength(label, font=lf)/2, (y0+y1)/2 - 16),
            label, font=lf, fill=(150,170,205) if busy else (215,215,215))
 
+def _viz_chip(img, d):
+    """A small tappable chip in the bottom-left corner — a 3x3 LED-grid glyph that
+    opens the Display 2 (LED visualizer) controls page. Mirrors the uplink glyph's
+    corner placement; shared by the now-playing and recently-played cards."""
+    x0, y0, x1, y1 = VIZ_BUTTON
+    d.rounded_rectangle(VIZ_BUTTON, radius=12, fill=(24, 24, 26),
+                        outline=(70, 70, 78), width=2)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    gap, r = 13, 3                                # 3x3 dots, evoking the LED matrix
+    for ry in (-1, 0, 1):
+        for rx in (-1, 0, 1):
+            px, py = cx + rx * gap, cy + ry * gap
+            d.ellipse((px - r, py - r, px + r, py + r), fill=(150, 150, 150))
+
+def _ctl_btn(d, region, glyph):
+    """A square stepper button (the ‹ › − + targets on the controls page) with a
+    centred glyph. textbbox-centred so the off-baseline glyphs sit true."""
+    x0, y0, x1, y1 = region
+    d.rounded_rectangle(region, radius=14, fill=(28, 28, 30),
+                        outline=(95, 95, 102), width=2)
+    f = font("DejaVuSans-Bold.ttf", 44)
+    bb = d.textbbox((0, 0), glyph, font=f)
+    d.text(((x0 + x1) / 2 - (bb[2] - bb[0]) / 2 - bb[0],
+            (y0 + y1) / 2 - (bb[3] - bb[1]) / 2 - bb[1]),
+           glyph, font=f, fill=(215, 215, 215))
+
+def _ctl_bar(d, cy, frac, label):
+    """A horizontal level bar (brightness / sensitivity) between the −/+ buttons,
+    filled to `frac` (0..1), with `label` (e.g. '70%' / '1.5×') centred beneath."""
+    bx0, bx1 = 150, 330
+    frac = max(0.0, min(1.0, frac))
+    d.rounded_rectangle((bx0, cy - 6, bx1, cy + 6), radius=6, fill=(55, 55, 60))
+    if frac > 0:
+        d.rounded_rectangle((bx0, cy - 6, bx0 + (bx1 - bx0) * frac, cy + 6),
+                            radius=6, fill=(150, 170, 205))
+    _center(d, cy + 16, label, font("DejaVuSans.ttf", 20), (170, 170, 170))
+
 def draw_progress(d, position, duration):
     """A thin track-progress bar with elapsed / total times, on one row:
         m:ss [=========------] m:ss
@@ -190,6 +243,7 @@ def compose(title, artist, album=None, year=None, art=None, status=None,
     # re-check button (or a status while busy)
     _button(d, status)
     _net_corner(img, net)
+    _viz_chip(img, d)
     return img
 
 def _qr_image(data, box_px):
@@ -407,6 +461,46 @@ def compose_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages
         _pulse(d, level)
     _button(d, status)
     _net_corner(img, net)
+    _viz_chip(img, d)
+    return img
+
+# --- Display 2 (LED visualizer) controls page ---
+def compose_viz_controls(state):
+    """The modal that drives the LED visualizer (Display 2): step the mode, dim the
+    panel, and change its mic sensitivity (the visualizer gain). `state` is an
+    np_control dict {mode,gain,brightness}; the daemon owns it and is the only
+    writer, so the values shown here are the source of truth (no read-back from the
+    viz process). The ‹/›/−/+ targets and the bottom '‹ BACK' map to viz_control_hit;
+    each tap re-renders with the new state."""
+    img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    m = 40
+    d.text((m, 28), "DISPLAY 2", font=font("DejaVuSans-Bold.ttf", 20), fill=(110, 110, 110))
+    _center(d, 62, "LED Visualizer", font("DejaVuSans-Bold.ttf", 30), (235, 240, 255))
+
+    mode = int(state.get("mode", np_viz.MODE_DEFAULT))
+    gain = float(state.get("gain", 1.0))
+    bright = float(state.get("brightness", 1.0))
+
+    d.text((m, 150), "MODE", font=font("DejaVuSans-Bold.ttf", 18), fill=(130, 140, 160))
+    _ctl_btn(d, VIZ_MODE_PREV, "‹")
+    _ctl_btn(d, VIZ_MODE_NEXT, "›")
+    nf = font("DejaVuSans-Bold.ttf", 22)         # fits the longest name in the gap
+    name = _ellipsize(d, f"{mode} · {np_viz.MODE_NAMES.get(mode, '?')}", nf, 256)
+    _center(d, 210, name, nf, (255, 255, 255))
+
+    d.text((m, 320), "BRIGHTNESS", font=font("DejaVuSans-Bold.ttf", 18), fill=(130, 140, 160))
+    _ctl_btn(d, VIZ_BRIGHT_DOWN, "−")
+    _ctl_btn(d, VIZ_BRIGHT_UP, "+")
+    _ctl_bar(d, 392, bright, f"{round(bright * 100)}%")
+
+    d.text((m, 490), "MIC SENSITIVITY", font=font("DejaVuSans-Bold.ttf", 18), fill=(130, 140, 160))
+    _ctl_btn(d, VIZ_GAIN_DOWN, "−")
+    _ctl_btn(d, VIZ_GAIN_UP, "+")
+    span = np_control.GAIN_MAX - np_control.GAIN_MIN
+    _ctl_bar(d, 562, (gain - np_control.GAIN_MIN) / span if span else 0.0, f"{gain:g}×")
+
+    _button(d, label="‹ BACK")
     return img
 
 # --- album detail page (drill-down from a tapped recently-played tile) ---
@@ -533,6 +627,9 @@ def show_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages=1)
 def show_detail(info, art, tracks):
     to_fb(compose_detail(info, art, tracks))
 
+def show_viz_controls(state):
+    to_fb(compose_viz_controls(state))
+
 def panel_to_canvas(fx, fy):
     """Map a touch point in panel pixels (800x480) to portrait canvas (480x800)."""
     if ROTATE == 90:
@@ -548,6 +645,27 @@ def _in_region(fx, fy, region):
 
 def in_button(fx, fy):
     return _in_region(fx, fy, BUTTON)
+
+def in_viz_button(fx, fy):
+    """A tap on the bottom-left chip → open the Display 2 controls page. Disjoint
+    from in_button / in_strip / header_tab / mosaic_cell, so it slots into the
+    daemon's first-hit-wins tap dispatch."""
+    return _in_region(fx, fy, VIZ_BUTTON)
+
+def viz_control_hit(fx, fy):
+    """Which controls-page action a panel tap requests: an np_control action name
+    ('mode_prev'|'mode_next'|'bright_down'|'bright_up'|'gain_down'|'gain_up'),
+    'back' (the bottom button), or None outside every target. Only meaningful while
+    the controls page is up — the daemon routes taps here then (see touch_listener)."""
+    cx, cy = panel_to_canvas(fx, fy)
+    for region, action in ((VIZ_MODE_PREV, "mode_prev"), (VIZ_MODE_NEXT, "mode_next"),
+                           (VIZ_BRIGHT_DOWN, "bright_down"), (VIZ_BRIGHT_UP, "bright_up"),
+                           (VIZ_GAIN_DOWN, "gain_down"), (VIZ_GAIN_UP, "gain_up"),
+                           (BUTTON, "back")):
+        x0, y0, x1, y1 = region
+        if x0 <= cx <= x1 and y0 <= cy <= y1:
+            return action
+    return None
 
 def header_tab(fx, fy):
     """Which header tab a tap hits: 'now' (left half) or 'recent' (right half),
@@ -637,6 +755,13 @@ if __name__ == "__main__":
             tracks = None
         img = compose_detail(info, None, tracks)
         what = "album detail" + (" (no tracklist)" if tracks is None else "")
+    elif os.environ.get("NP_VIZCTL"):
+        # NP_VIZCTL previews the Display 2 controls page. NP_VIZ_MODE picks the
+        # shown mode (default 10); gain/brightness are fixed dummies for the mock.
+        state = {"mode": int(os.environ.get("NP_VIZ_MODE", "10")),
+                 "gain": 1.5, "brightness": 0.7}
+        img = compose_viz_controls(state)
+        what = f"viz controls (mode {state['mode']})"
     else:
         img = compose(title, artist, album="Random Access Memories", year="2013",
                       position=83, duration=225, net=net)
