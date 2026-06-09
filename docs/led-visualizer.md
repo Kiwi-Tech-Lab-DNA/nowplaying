@@ -18,14 +18,21 @@ is done; this doc is now the *why*, and the **as-built specifics live in
 [CLAUDE.md](../CLAUDE.md)** ("Display 2 — the LED visualizer"). In short:
 
 - `np_viz.py` — pure render math: 10 modes ported from the songid web GLSL
-  visualizer, a native **mode 11 "Block Spectrum"**, and a native **time-driven
-  scrolling-shape family, modes 12–14** (`test_np_viz.py`).
+  visualizer, a native **mode 11 "Block Spectrum"**, a native **time-driven
+  scrolling-shape family, modes 12–14**, and the cover-colored **Warp starfield,
+  mode 15** (`test_np_viz.py`).
   `np_matrix.py` — the IO half (mic→numpy FFT→HUB75), with a `SpectrumReader`
   capture thread and a vectorized `VizRenderer` for Pi-3 speed
   (`test_np_matrix_viz.py` pins it to `np_viz`).
 - Runs as its own `nowplaying-viz.service`, pinned via `isolcpus=3`. On a single-Pi
   build it shares the USB mic with the recognizer through an ALSA `dsnoop` device.
 - Mode 10 "Album Embers" colors itself from the now-playing track's cover art.
+- **Mode 16 "Lyrics"** flashes the song's words one at a time, synced to the music
+  (`np_lyrics.py` + `np_matrix.LyricsFace`). Source chain (fetched on the main Pi,
+  pushed over the LAN sync as `lyrics.json`): **NetEase `yrc` word-level → LRCLIB
+  line-level → spectrum fallback.** Each word is its own hashed color; long gaps
+  between lines render an audio-reactive "Lyric Ribbon" instead of black. See the
+  "Lyrics mode" section below and **[CLAUDE.md](../CLAUDE.md)**.
 - The `adafruit-hat-pwm` mapping is now the default in `config.toml` — the
   GPIO4→GPIO18 hardware-PWM jumper is **soldered** (done 2026-06-09).
 - **As of 2026-06-09 the dev rig moved Display 2 onto its own Pi** (the two-Pi
@@ -221,6 +228,49 @@ the room's ambient level changes.
 **Preview** off-Pi: `python3 np_clock.py 9:08` (ASCII to the terminal) or
 `NP_PNG=/tmp/clock.png python3 np_clock.py 9:08` (upscaled PNG, needs PIL).
 
+## Lyrics mode (Mode 16)
+
+A one-word-at-a-time **karaoke face**: the song's words flash on the panel, big and
+in sync with the music. Like the idle clock it's a **synthetic mode** (not an
+`np_viz` render mode) — `np_control.LYRICS_MODE` (16), rendered by
+`np_matrix.LyricsFace` from the pure, tested `np_lyrics.py`.
+
+- **Where lyrics come from.** The **main Pi's** recognizer fetches synced lyrics
+  best-effort, in a **background thread** (LRCLIB/NetEase are slow and flaky — they
+  must never block the recognize→render path). Source chain:
+  1. **NetEase Cloud Music `yrc`** — *word-level*, exact per-word start+duration
+     (`[lineMs,durMs](wordMs,durMs,0)word …`). The ideal: each word lands on its
+     real sung beat and holds for its real duration (incl. long held notes), no
+     interpolation. Unofficial endpoint; needs a `Referer` header; coverage skews
+     popular (Western-indie is spotty).
+  2. **LRCLIB** — *line-level* LRC (free, no auth). `np_lyrics` interpolates words
+     within each line at a natural singing pace (per-word base + per-char), flowing
+     from the line's timestamp rather than stretched across the whole gap.
+  3. **None** → the panel shows `[visualizer] lyrics_fallback_mode` (a spectrum).
+- **How it reaches the panel.** The daemon writes the raw lyrics string + a
+  track-position anchor to `lyrics.json` in the state dir; the existing
+  `nowplaying-sync` mirrors it to the panel (same as the cover). `LyricsFace` polls
+  it and **re-anchors a local monotonic clock on every fresh position write**, so
+  word timing can't drift over a long song and a re-identify silently corrects it.
+- **Format-agnostic.** `np_lyrics.build_timeline()` auto-detects yrc-vs-LRC, so
+  swapping/adding a lyrics source needs no schema change. The panel rebuilds its
+  timeline when the lyrics arrive mid-song (the background fetch lands after the
+  match) or the song changes.
+- **Look.** Each word is its own vivid color (`word_color`, hash→hue — deterministic
+  but "random"). **Long gaps between sung lines render the "Lyric Ribbon"** — a
+  flowing neon waveform whose swing + glow react to the room audio (numpy, in
+  `LyricsFace._ribbon`) — instead of black.
+- **Knobs** (`config.toml [visualizer]`): **`lyrics_fallback_mode`** (default 8 —
+  spectrum shown when a track has no lyrics) and **`lyrics_debug`** (default false;
+  also `NP_LYRICS_DEBUG=1`) which stamps the panel's believed position (M:SS) in the
+  corner to confirm its clock matches the song.
+- **Product path.** NetEase + LRCLIB are unofficial/community (like shazamio). For a
+  shipped product, license **Musixmatch richsync** (word-level) or bundle lyrics
+  with a licensed recognizer (AudD/ACRCloud — line-level only).
+
+**Preview** the word font off-Pi: `python3 np_lyrics.py DANCING` (ASCII) or
+`NP_PNG=/tmp/word.png python3 np_lyrics.py LOVE` (upscaled PNG, needs PIL).
+
 ## Hardware context
 
 - **Personal / prototype board:** Raspberry Pi 3 B/B+ (the unit this repo
@@ -233,7 +283,12 @@ notes are in **[hardware-bom.md](hardware-bom.md)**.
 
 ## Relationship to recognition
 
-Song recognition is **not** tied to the visualizer. Recognition runs **on the
-Pi via `shazamio`** (see `recognizer.py`); the desktop GLava prototype is purely
-the visualizer and shares no recognition path with it. (`feed.py` /
-`songid` is a *legacy* desktop bridge, unrelated to Display 2.)
+The **spectrum modes** are **not** tied to recognition — they react to raw room
+audio. Recognition runs **on the Pi via `shazamio`** (see `recognizer.py`); the
+desktop GLava prototype is purely the visualizer and shares no recognition path
+with it. (`feed.py` / `songid` is a *legacy* desktop bridge, unrelated to Display 2.)
+
+Two faces **do** consume the recognized track, fed from the main Pi over the LAN
+sync (never a direct recognition path on the panel): **Mode 10 "Album Embers"**
+(cover-art colors, via `np_store`'s manifest) and **Mode 16 "Lyrics"** (synced
+lyrics, via `lyrics.json`). Both degrade gracefully when there's no current track.

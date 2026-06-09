@@ -122,7 +122,8 @@ Bit-bang HUB75 stays CPU-hungry and fragile regardless. **Least preferred.**
 ## What exists today (and why it's not the product)
 The dev rig is **two Raspberry Pis**: a main Pi (`np`/`nowplaying`: Display 1 +
 recognizer, BRIO mic) and a dedicated panel Pi (`viz`/`vis.local`: visualizer
-only, C-Media mic), with the panel's control + cover synced over the LAN. That
+only, C-Media mic), with the panel's control + cover + synced lyrics pulled over
+the LAN. That
 split is the **right fix for the hardware on hand** — it gives zero flicker today
 — but two Pis, two mics, two supplies, two SD cards is the *opposite* of a minimal
 product BOM. The product collapses back to **one board**; this doc is about doing
