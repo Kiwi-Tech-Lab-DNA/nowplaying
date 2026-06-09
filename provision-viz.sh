@@ -62,7 +62,7 @@ echo "==> [4/9] viz code + LAN sync -> ~/now-playing/"
 # `recognizer` only in its __main__ calibration block, so no shazamio is needed.
 # nowplaying-sync.sh pulls the main Pi's control file + cover (see step 9).
 "${SSH[@]}" "$HOST" 'mkdir -p ~/now-playing'
-"${SCP[@]}" np_matrix.py np_viz.py np_clock.py np_config.py np_control.py \
+"${SCP[@]}" np_matrix.py np_viz.py np_clock.py np_lyrics.py np_config.py np_control.py \
             np_silence.py nowplaying-sync.sh config.toml "$HOST:~/now-playing/"
 "${SSH[@]}" "$HOST" 'chmod +x ~/now-playing/nowplaying-sync.sh'
 
@@ -74,6 +74,12 @@ echo "==> [5/9] systemd units (viz + LAN sync) + single-client ALSA mic"
   rm -f /tmp/nowplaying-viz.service /tmp/nowplaying-sync.service /tmp/asound-viz.conf && \
   sudo systemctl daemon-reload && \
   sudo systemctl enable nowplaying-viz.service nowplaying-sync.service'
+# Pick up new render code / sync script when re-provisioning a LIVE panel.
+# try-restart restarts each only if it's already running, so it's a safe no-op on
+# a first provision (services not started until the post-provision reboot, which
+# the isolcpus/snd-blacklist steps below require anyway).
+echo "==> [5b/9] restart viz + sync if already running (pick up updated code)"
+"${SSH[@]}" "$HOST" 'sudo systemctl try-restart nowplaying-viz.service nowplaying-sync.service && echo "   restarted (or no-op if not yet running)"'
 
 echo "==> [6/9] kernel cmdline: reserve CPU 3 for the HUB75 refresh thread"
 # isolcpus=3 keeps general tasks off core 3; rpi-rgb-led-matrix auto-pins its

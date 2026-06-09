@@ -32,21 +32,31 @@ import os
 import np_viz
 
 # Valid (selectable) mode range. The visualizer's render modes come from np_viz's
-# one mode table (1..N). Mode 0 is a synthetic "Clock" face the user can also pick
-# from the Display 1 controls page — it shows np_clock instead of the spectrum
-# (handy for a quiet placement, or just to read the time). So the selectable range
-# is CLOCK_MODE..last-viz-mode and stepping wraps across all of it.
+# one mode table (1..N). Two SYNTHETIC faces bracket them, neither an np_viz mode:
+# mode 0 is "Clock" (np_clock instead of the spectrum — handy for a quiet placement
+# or just to read the time), and the last slot is "Lyrics" (np_lyrics one-word-at-
+# a-time, when the now-playing track has synced lyrics; np_matrix renders both, the
+# same way it swaps in the clock on silence). So the selectable range is
+# CLOCK_MODE..LYRICS_MODE and stepping wraps across all of it.
 CLOCK_MODE = 0
 CLOCK_NAME = "Clock"
+LYRICS_MODE = max(np_viz.MODE_NAMES) + 1    # synthetic, sits after the viz modes
+LYRICS_NAME = "Lyrics"
 MODE_MIN = CLOCK_MODE                       # the clock sits first in the cycle
-MODE_MAX = max(np_viz.MODE_NAMES)           # ...through the last visualizer mode
+MODE_MAX = LYRICS_MODE                      # ...lyrics last, viz modes between
 
 
 def mode_name(m):
-    """Display name for a selectable mode: 'Clock' for CLOCK_MODE, otherwise the
-    viz mode table's name ('?' for an unknown value). The one place mode→label
-    lives, so Display 1's controls and the visualizer's logs agree."""
-    return CLOCK_NAME if int(m) == CLOCK_MODE else np_viz.MODE_NAMES.get(int(m), "?")
+    """Display name for a selectable mode: 'Clock' for CLOCK_MODE, 'Lyrics' for
+    LYRICS_MODE, otherwise the viz mode table's name ('?' for an unknown value).
+    The one place mode→label lives, so Display 1's controls and the visualizer's
+    logs agree."""
+    m = int(m)
+    if m == CLOCK_MODE:
+        return CLOCK_NAME
+    if m == LYRICS_MODE:
+        return LYRICS_NAME
+    return np_viz.MODE_NAMES.get(m, "?")
 
 # Spectrum amplification ("mic sensitivity"): the songid Gain slider. 1.0 is the
 # shipped default; the range/step give a useful spread without a dead or clipped

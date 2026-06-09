@@ -4,6 +4,7 @@
 # visualizer tracks the main box across the network:
 #   - viz_control.json : Display 1's touch controls (mode/gain/brightness)
 #   - recent.json + cover_*.jpg : Mode 10 "Album Embers" colors from the cover
+#   - lyrics.json : the now-playing track's synced lyrics + position, for mode 16
 #
 # One-way mirror — the panel only ever READS these. Runs as a loop under
 # nowplaying-sync.service (user doug); the viz process (root, HOME=/home/doug)
@@ -34,7 +35,7 @@ SSH_CMD="ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accep
 while true; do
     rsync -a --timeout=10 -e "$SSH_CMD" \
         --include='recent.json' --include='viz_control.json' \
-        --include='cover_*.jpg' --exclude='*' \
+        --include='lyrics.json' --include='cover_*.jpg' --exclude='*' \
         "${SRC_USER}@${SRC_HOST}:${SRC_DIR}" "$DST_DIR" 2>/dev/null || true
     sleep "$INTERVAL"
 done

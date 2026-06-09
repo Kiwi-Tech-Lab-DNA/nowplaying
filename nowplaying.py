@@ -22,6 +22,7 @@ import np_config
 import np_control
 import np_display
 import np_idle
+import np_lyrics
 import np_pager
 import np_progress
 import np_setup
@@ -440,6 +441,17 @@ def setup_loop():
     time.sleep(CONNECTED_DWELL)
 
 
+def _write_lyrics_sync(info, pos):
+    """Write Display 2's lyrics sync file for `info` at track position `pos`, using
+    the BACKGROUND-fetched lyrics (recognizer.cached_lyrics — None until the LRCLIB
+    fetch lands, so this never blocks). Returns the lyrics string written, so the
+    caller can re-write once when lyrics arrive mid-song."""
+    lrc = recognizer.cached_lyrics((info or {}).get("artist"), (info or {}).get("title"))
+    np_lyrics.save_sync(_viz_dir or np_store.state_dir(),
+                        np_lyrics.sync_payload(dict(info or {}, lyrics=lrc), pos))
+    return lrc
+
+
 def now_playing_loop():
     """ONLINE: the identify→render loop. Returns when connectivity drops (moved
     house / changed password) so the top-level machine flips back to setup."""
@@ -452,6 +464,8 @@ def now_playing_loop():
     page = 0                  # which mosaic page the recently-played screen shows;
                               # swipes step it, a new track resets it to 0 (newest)
     misses = 0
+    lyrics_sig = None          # the lyrics string last written to the sync file for
+                               # the current track (None until the bg fetch lands)
     strikes = 0
     down_strikes = 0
     idle_quiet = False        # while idle, is the room currently silent? gates the
@@ -683,6 +697,14 @@ def now_playing_loop():
                 pos, playing = 0.0, True      # known length, unknown position
             else:
                 playing = False               # no duration → no bar this round
+            # Hand the synced lyrics + current track position to Display 2's lyrics
+            # mode (a separate Pi, via the LAN sync). The match offset is the true
+            # position at capture start, so we anchor on offset+elapsed regardless
+            # of whether we have a duration; the panel re-anchors its own clock on
+            # each fresh write, so its word timing can't drift over a long song.
+            lyr_pos = (off + (time.monotonic() - req_start)) if off is not None \
+                else (pos if playing else None)
+            lyrics_sig = _write_lyrics_sync(new, lyr_pos)
         else:
             # ---- a miss: debounce a run of them into the no-music screen ----
             misses += 1
@@ -705,6 +727,7 @@ def now_playing_loop():
         next_net = last + NET_CHECK_SECONDS
         next_probe = last + PROBE_SECONDS
         next_silence = last + np_silence.SILENCE_CHECK_SECONDS
+        next_lyrics = last + 2.0   # poll the bg lyrics fetch; push once it lands
         silent_runs = 0
         change_ref = None       # this song's spectral fingerprint (first probe)
         change_runs = 0         # consecutive probes that look like a different song
@@ -715,6 +738,12 @@ def now_playing_loop():
             last = now
             paint()                           # redraw the current screen (animates
                                               # the bar / breathes the pulse)
+            if playing and lyrics_sig is None and now >= next_lyrics:
+                next_lyrics = now + 2.0        # bg LRCLIB fetch landed mid-song?
+                lrc = recognizer.cached_lyrics(
+                    (info or {}).get("artist"), (info or {}).get("title"))
+                if lrc is not None:            # → push it to Display 2 once, now
+                    lyrics_sig = _write_lyrics_sync(info, pos)
             if now >= next_probe:             # confirmed ISP outage? → 'down' glyph
                 next_probe = now + PROBE_SECONDS
                 reach = reachable()

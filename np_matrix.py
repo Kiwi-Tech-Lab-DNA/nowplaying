@@ -32,6 +32,7 @@ import time
 import np_clock
 import np_config
 import np_control
+import np_lyrics
 import np_silence
 import np_viz
 
@@ -650,12 +651,20 @@ class VizControls:
 
     POLL_SECONDS = 0.4
 
-    def __init__(self, state, w, h, forced_mode=None, nstars=np_viz.NSTARS):
+    def __init__(self, state, w, h, forced_mode=None, nstars=np_viz.NSTARS,
+                 lyrics_fallback=np_viz.MODE_DEFAULT):
         self.applied = dict(state)
         self.w, self.h = w, h
         self.forced_mode = forced_mode
         self.nstars = nstars                       # config-only; preserved on rebuild
+        self.lyrics_fallback = lyrics_fallback     # spectrum shown when no lyrics
         self._next_poll = 0.0
+
+    def render_mode(self, mode):
+        """The mode the VizRenderer is actually built for. LYRICS_MODE has no
+        spectrum of its own, so the renderer is built for the lyrics fallback
+        (shown when the track has no synced lyrics); every other mode is itself."""
+        return self.lyrics_fallback if mode == np_control.LYRICS_MODE else mode
 
     def maybe_apply(self, now, renderer, cover):
         if now < self._next_poll:
@@ -668,11 +677,12 @@ class VizControls:
             return renderer, cover
         renderer.gain = new["gain"]                # read per frame → instant
         renderer.brightness = new["brightness"]
-        if new["mode"] != self.applied["mode"]:
-            renderer = VizRenderer(new["mode"], gain=new["gain"],
+        rmode = self.render_mode(new["mode"])
+        if rmode != renderer.mode:                 # selected mode changed the render
+            renderer = VizRenderer(rmode, gain=new["gain"],
                                    brightness=new["brightness"], w=self.w, h=self.h,
                                    nstars=self.nstars)
-            cover = CoverPalette(renderer) if new["mode"] == 10 else None
+            cover = CoverPalette(renderer) if rmode == 10 else None
             print(f"viz controls: mode -> {new['mode']} "
                   f"({np_control.mode_name(new['mode'])})")
         else:
@@ -714,7 +724,149 @@ class ClockFace:
         return self._img
 
 
+# --- lyrics: one word at a time, synced to the song (np_control.LYRICS_MODE) -
+
+class LyricsFace:
+    """Renders Display 2's one-word lyrics mode, the read-side of the daemon's
+    lyrics-sync file (np_lyrics.save_sync on the main Pi → LAN sync → here).
+
+    Mirrors ClockFace/CoverPalette: it polls the sync file (throttled — the file
+    changes per identify, not per frame), and on a new track rebuilds the
+    per-word timeline (np_lyrics.word_timeline). The file's `pos` is the true
+    track position at write time, so on every fresh `pos` we re-anchor a local
+    monotonic clock — between writes the current position is extrapolated on the
+    panel's own clock (so word timing can't drift over a long song, and a re-
+    identify of the same song silently corrects any error).
+
+    frame() returns a PIL image: the current word (cached on (word, brightness),
+    so a held word costs ~0/frame like ClockFace), or — during a long gap between
+    sung lines (intro, instrumental break, outro) — an animated "Lyric Ribbon"
+    instead of black (a flowing neon waveform whose swing + glow react to the
+    music). Returns None only when the track has NO synced lyrics at all, so the
+    loop falls back to the spectrum."""
+
+    POLL_SECONDS = 0.3
+
+    def __init__(self, w, h, show_pos=False):
+        self.w, self.h = w, h
+        self.show_pos = show_pos     # overlay the believed song position (debug)
+        self._next_poll = 0.0
+        self._song = None            # (title, artist) of the loaded timeline
+        self._lrc = None             # raw LRC of the loaded timeline (lyrics can
+                                     # arrive AFTER the track, via a bg fetch)
+        self._last_pos = None        # last `pos` seen in the file (re-anchor key)
+        self._timeline = []
+        self._anchor_pos = None      # track position at the last fresh write…
+        self._anchor_mono = 0.0      # …and the panel-monotonic time we saw it
+        self._key = None             # render cache key (word, brightness)
+        self._img = None
+
+    def _poll(self, now):
+        if now < self._next_poll:
+            return
+        self._next_poll = now + self.POLL_SECONDS
+        payload = np_lyrics.load_sync(_control_state_dir())
+        if not payload:
+            return
+        song = (payload.get("title"), payload.get("artist"))
+        lrc = payload.get("lyrics") or ""
+        pos = payload.get("pos")
+        if song != self._song or lrc != self._lrc:   # new track, or lyrics just
+            self._song, self._lrc = song, lrc        # arrived for the same track →
+            self._timeline = np_lyrics.build_timeline(  # (re)build the word timeline
+                lrc, duration=payload.get("duration"))  # (yrc word-level or LRC)
+            self._anchor_pos, self._anchor_mono = pos, now
+        elif pos != self._last_pos:             # same track re-identified → resync
+            self._anchor_pos, self._anchor_mono = pos, now
+        self._last_pos = pos
+
+    def frame(self, now, levels, t, brightness):
+        """PIL image for the lyrics face, or None when the track has no synced
+        lyrics (caller shows the spectrum). A current word renders as that word
+        (each in its own vivid hashed color); a long gap between sung lines renders
+        the animated Lyric Ribbon (driven by `levels` + elapsed time `t`) instead
+        of black. `brightness` dims to match the panel-wide software brightness."""
+        from PIL import Image
+        self._poll(now)
+        if not self._timeline:
+            return None                          # no lyrics → spectrum fallback
+        pos = None if self._anchor_pos is None else \
+            self._anchor_pos + (now - self._anchor_mono)
+        word = np_lyrics.word_at(self._timeline, pos)
+        if not word:                             # gap between lines → ribbon, not black
+            img = self._ribbon(levels, t, brightness)
+        else:
+            key = (word, round(brightness, 3))
+            if key != self._key:
+                # each word gets its own vivid, deterministic color (hash → hue)
+                buf = np_lyrics.render(word, w=self.w, h=self.h,
+                                       color=np_lyrics.word_color(word),
+                                       brightness=brightness)
+                self._img = Image.frombytes("RGB", (self.w, self.h), bytes(buf))
+                self._key = key
+            img = self._img
+        return self._stamp_pos(img, pos) if self.show_pos else img
+
+    def _stamp_pos(self, img, pos):
+        """Overlay the panel's believed song position (M:SS) tiny + dim in the
+        bottom-right corner — a debug aid to confirm the panel's clock matches the
+        main Pi / the song. Draws onto a copy (word frames are cached)."""
+        secs = max(0, int(pos)) if pos is not None else 0
+        text = "%d:%02d" % (secs // 60, secs % 60)
+        glyphs = [np_lyrics.FONT[c] for c in text if c in np_lyrics.FONT]
+        tw = sum(len(g[0]) for g in glyphs) + max(0, len(glyphs) - 1)
+        img = img.copy()
+        px = img.load()
+        cx = self.w - tw - 1
+        y0 = self.h - np_lyrics.GLYPH_H - 1
+        for g in glyphs:
+            gw = len(g[0])
+            for ry in range(np_lyrics.GLYPH_H):
+                row = g[ry]
+                for rx in range(gw):
+                    if row[rx] == "1":
+                        x, y = cx + rx, y0 + ry
+                        if 0 <= x < self.w and 0 <= y < self.h:
+                            px[x, y] = (80, 80, 80)
+            cx += gw + 1
+        return img
+
+    def _ribbon(self, levels, t, brightness):
+        """The gap visualization: a flowing neon waveform ('Lyric Ribbon'). A soft
+        glowing horizontal ribbon whose vertical swing + brightness pulse with the
+        music (bass-weighted spectrum energy), with a rainbow hue streaming along
+        it and drifting over time. Vectorized numpy (cheap at 64x32, animated every
+        frame) — distinct from every spectrum mode, so the gaps feel alive."""
+        import numpy as np
+        from PIL import Image
+        w, h = self.w, self.h
+        lv = np.asarray(levels, dtype=float)
+        amp = float(np.clip(lv[:max(1, lv.size // 3)].mean(), 0.0, 1.0)) if lv.size else 0.0
+        x = np.arange(w)
+        ph = t * 1.6
+        wave = np.sin(x * 0.20 + ph) + 0.5 * np.sin(x * 0.075 - ph * 0.7)
+        swing = (0.10 + 0.80 * amp) * (h * 0.5)        # audio drives the amplitude
+        yc = (h - 1) / 2.0 + swing * wave / 1.5        # ribbon center per column (w,)
+        Y = np.arange(h)[:, None]
+        glow = np.clip(1.0 - np.abs(Y - yc[None, :]) / 2.3, 0.0, 1.0) ** 1.6   # (h,w)
+        hue = ((x / float(w)) * 0.85 + t * 0.07) % 1.0                          # (w,)
+        R, G, B = _vhsv2rgb(np, hue[None, :], 1.0, 1.0)                         # (1,w) each
+        bri = brightness * (0.55 + 0.45 * amp)         # the whole ribbon pulses too
+        frame = np.stack([np.broadcast_to(c, (h, w)) * glow for c in (R, G, B)],
+                         axis=-1) * bri
+        buf = (np.clip(frame, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8).tobytes()
+        return Image.frombytes("RGB", (w, h), buf)
+
+
 # --- config -----------------------------------------------------------------
+
+def _lyrics_fallback(m):
+    """A valid spectrum mode for the lyrics-mode no-lyrics fallback: the config
+    value if it's a real viz render mode, else the viz default (a clock/lyrics
+    value would make the fallback un-renderable)."""
+    m = int(m)
+    return m if m in np_viz.MODE_NAMES else np_viz.MODE_DEFAULT
+
 
 def _cfg():
     """Visualizer settings from config.toml [visualizer], with np_viz defaults."""
@@ -744,6 +896,15 @@ def _cfg():
         clock_blink=bool(g("clock_blink", default=True)),
         clock_rms=float(g("clock_rms", default=np_silence.SILENCE_RMS)),
         clock_hold=float(g("clock_hold_seconds", default=15.0)),
+        # Lyrics mode (np_control.LYRICS_MODE): which spectrum mode to show when
+        # the now-playing track has NO synced lyrics. Must be a real viz mode
+        # (1..N) — a clock/lyrics value falls back to the viz default.
+        lyrics_fallback=_lyrics_fallback(g("lyrics_fallback_mode",
+                                           default=np_viz.MODE_DEFAULT)),
+        # Overlay the panel's believed song position (M:SS) on the lyrics face — a
+        # debug aid to confirm the panel's clock tracks the main Pi / the song.
+        lyrics_debug=bool(os.environ.get("NP_LYRICS_DEBUG")
+                          or g("lyrics_debug", default=False)),
         rows=int(g("rows", default=np_viz.HEIGHT)),
         cols=int(g("cols", default=np_viz.WIDTH)),
         chain=int(g("chain", default=1)),
@@ -769,9 +930,11 @@ def _png_preview(path):
     levels = np_viz.log_gravity(
         [v for v in np_viz.demo_spectrum()], out_sz=np_viz.AUDIO_SZ)
     modes = [cfg["mode"]] if "NP_VIZ_MODE" in os.environ else list(np_viz.MODE_NAMES)
-    modes = [m for m in modes if m != np_control.CLOCK_MODE]   # clock has no spectrum tile
-    if not modes:                                              # NP_VIZ_MODE=0 (Clock)
-        print("clock mode has no spectrum preview — see: python3 np_clock.py")
+    # the clock + lyrics faces have no spectrum tile (preview them on their own:
+    # python3 np_clock.py / python3 np_lyrics.py WORD)
+    modes = [m for m in modes if m not in (np_control.CLOCK_MODE, np_control.LYRICS_MODE)]
+    if not modes:                                              # NP_VIZ_MODE=0 / Lyrics
+        print("clock/lyrics modes have no spectrum preview — see np_clock.py / np_lyrics.py")
         return
     scale, pad, label_h = 6, 8, 14
     cw, ch = np_viz.WIDTH * scale, np_viz.HEIGHT * scale
@@ -865,13 +1028,20 @@ def _run_panel():
     state = np_control.load(_control_state_dir(), fallback)
     if forced_mode is not None:
         state = dict(state, mode=forced_mode)
-    renderer = VizRenderer(state["mode"], gain=state["gain"],
+    controls = VizControls(state, w=cfg["cols"], h=cfg["rows"],
+                           forced_mode=forced_mode, nstars=cfg["stars"],
+                           lyrics_fallback=cfg["lyrics_fallback"])
+    # The renderer is built for the *render* mode: LYRICS_MODE has no spectrum of
+    # its own, so it builds the lyrics fallback (shown when a track has no lyrics).
+    render_mode = controls.render_mode(state["mode"])
+    renderer = VizRenderer(render_mode, gain=state["gain"],
                            brightness=state["brightness"],
                            w=cfg["cols"], h=cfg["rows"], nstars=cfg["stars"])
     # Mode 10 alone tracks the now-playing cover's colors; no-op for other modes.
-    cover = CoverPalette(renderer) if state["mode"] == 10 else None
-    controls = VizControls(state, w=cfg["cols"], h=cfg["rows"],
-                           forced_mode=forced_mode, nstars=cfg["stars"])
+    cover = CoverPalette(renderer) if render_mode == 10 else None
+    # Display 2's lyrics face: one word at a time, synced to the song (a separate
+    # Pi's daemon writes the sync file; the LAN sync mirrors it here).
+    lyricsface = LyricsFace(cfg["cols"], cfg["rows"], show_pos=cfg["lyrics_debug"])
     frame_dt = 1.0 / max(cfg["fps"], 1.0)
     start = time.monotonic()                   # t=0 for the time-driven shape modes
     print(f"visualizer up: mode {state['mode']} ({np_control.mode_name(state['mode'])}), "
@@ -886,7 +1056,14 @@ def _run_panel():
             levels, ended, silent = reader.snapshot()
             if ended:                              # mic stream gone
                 break
-            if renderer.mode == np_control.CLOCK_MODE or silent:   # clock face:
+            selected = controls.applied["mode"]    # selected mode (renderer.mode may
+                                                   # be the lyrics fallback spectrum)
+            if selected == np_control.LYRICS_MODE:          # one-word lyrics face…
+                img = lyricsface.frame(t0, levels, t0 - start, renderer.brightness)
+                if img is None:                             # …no lyrics → spectrum
+                    img = Image.frombytes("RGB", (cfg["cols"], cfg["rows"]),
+                                          renderer.render(levels, t0 - start))
+            elif selected == np_control.CLOCK_MODE or silent:   # clock face:
                 img = clockface.image(time.localtime(), renderer.brightness)  # selected, or silence-gated
             else:
                 img = Image.frombytes("RGB", (cfg["cols"], cfg["rows"]),

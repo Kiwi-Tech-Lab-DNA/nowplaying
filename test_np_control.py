@@ -20,9 +20,9 @@ def test_wrap_mode_steps_and_wraps():
     assert c.wrap_mode(5, -1) == 4
     assert c.wrap_mode(c.MODE_MAX, +1) == c.MODE_MIN     # last -> Clock (wrap up)
     assert c.wrap_mode(c.MODE_MIN, -1) == c.MODE_MAX     # Clock -> last (wrap down)
-    # the selectable set is the Clock plus every viz render mode
+    # the selectable set is the Clock, every viz render mode, then Lyrics
     assert c.MODE_MIN == c.CLOCK_MODE
-    assert c.MODE_MAX == max(np_viz.MODE_NAMES)
+    assert c.MODE_MAX == c.LYRICS_MODE == max(np_viz.MODE_NAMES) + 1
 
 
 def test_wrap_mode_stays_in_range_over_a_full_loop():
@@ -32,13 +32,14 @@ def test_wrap_mode_stays_in_range_over_a_full_loop():
         assert c.MODE_MIN <= m <= c.MODE_MAX
         seen.add(m)
         m = c.wrap_mode(m, +1)
-    # visits the clock + every viz mode once, then returns to the start
-    assert seen == {c.CLOCK_MODE} | set(np_viz.MODE_NAMES)
+    # visits the clock + every viz mode + lyrics once, then returns to the start
+    assert seen == {c.CLOCK_MODE, c.LYRICS_MODE} | set(np_viz.MODE_NAMES)
     assert m == c.MODE_MIN
 
 
 def test_mode_name_clock_and_viz():
     assert c.mode_name(c.CLOCK_MODE) == c.CLOCK_NAME
+    assert c.mode_name(c.LYRICS_MODE) == c.LYRICS_NAME
     some = max(np_viz.MODE_NAMES)
     assert c.mode_name(some) == np_viz.MODE_NAMES[some]
     assert c.mode_name(999) == "?"                       # unknown viz mode

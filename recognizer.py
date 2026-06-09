@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -35,6 +36,24 @@ _DURATION_TIMEOUT = 4  # seconds; never block recognition on this lookup
 # opened by hand, so a hit is common). Key: apple_id, else "artist|title".
 # Value: list[track dict] or None (offline / not found — drawn as "unavailable").
 _TRACKLIST_CACHE = {}
+
+# Time-synced lyrics (LRC) for Display 2's one-word lyrics mode, cached per track.
+# Key: "artist|title". Value: the raw synced-LRC string, or None (no match — the
+# panel falls back to the spectrum). Fetched from LRCLIB, best-effort like the
+# duration/tracklist lookups above.
+_LYRICS_CACHE = {}
+# LRCLIB is slow and flaky from the Pi (often 6-8s, or a timeout), so the fetch
+# runs in a BACKGROUND thread (prefetch_lyrics) — never on the recognize→render
+# path — and a generous timeout is fine since nothing waits on it.
+_LYRICS_TIMEOUT = 10
+_LRCLIB = "https://lrclib.net/api/"
+# NetEase Cloud Music: unofficial, but its 'yrc' lyrics carry per-WORD timing —
+# exact karaoke data the one-word display wants (no interpolation). Tried first;
+# LRCLIB (line-level) is the fallback. Needs a Referer header or it 400s.
+_NETEASE = "https://music.163.com/api/"
+_NETEASE_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://music.163.com"}
+_LYRICS_LOCK = threading.Lock()
+_LYRICS_INFLIGHT = set()     # track keys with a fetch thread running (de-dupe)
 
 
 def _gain_card():
@@ -204,6 +223,140 @@ def lookup_duration(apple_id, artist, title):
     return secs
 
 
+def _lrclib_json(url):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "now-playing/1.0 (https://github.com/now-playing)"})
+    with urllib.request.urlopen(req, timeout=_LYRICS_TIMEOUT) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _title_variants(title):
+    """Title strings to try against LRCLIB, best first: the title as-is, then with
+    a trailing parenthetical/bracketed qualifier stripped. Shazam often tags a
+    track '... (Remastered 2011)' / '(Live)' / '(Instrumental)', which won't match
+    LRCLIB's bare title — so a miss on the full title retries on the stripped one."""
+    variants = [title]
+    stripped = re.sub(r"\s*[\(\[][^\(\[]*[\)\]]\s*$", "", title or "").strip()
+    if stripped and stripped != title:
+        variants.append(stripped)
+    return variants
+
+
+def _lrclib_search(artist, title, duration):
+    """Synced LRC for one artist+title via LRCLIB search, or None. Prefers the
+    closest-duration result when `duration` is known (LRCLIB hosts several versions
+    of a song). Never raises — all best-effort."""
+    try:
+        q = urllib.parse.urlencode({"track_name": title or "",
+                                    "artist_name": artist or ""})
+        results = _lrclib_json(_LRCLIB + "search?" + q)
+        cands = [r for r in (results or []) if r.get("syncedLyrics")]
+        if cands and duration:
+            cands.sort(key=lambda r: abs((r.get("duration") or 0) - duration))
+        return cands[0].get("syncedLyrics") if cands else None
+    except Exception as e:        # network / JSON / timeout — all best-effort
+        print("lyrics lookup failed:", e)
+        return None
+
+
+def _netease_json(url):
+    req = urllib.request.Request(url, headers=_NETEASE_HEADERS)
+    with urllib.request.urlopen(req, timeout=_LYRICS_TIMEOUT) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _norm_title(t):
+    """Lowercased title with any '(Live)'/'(Remastered…)' qualifier and punctuation
+    stripped — for loosely matching a Shazam title to a NetEase search result."""
+    t = re.sub(r"[\(\[].*?[\)\]]", "", t or "").lower()
+    return re.sub(r"[^a-z0-9 ]", "", t).strip()
+
+
+def _netease_word_lyrics(artist, title, duration):
+    """NetEase word-level 'yrc' lyrics for a track, or None. Searches by
+    artist+title, keeps results whose (normalized) title matches, prefers the
+    closest duration, and returns that song's yrc if it has one. Best-effort —
+    never raises (a failure just falls through to LRCLIB)."""
+    try:
+        q = urllib.parse.quote(f"{artist or ''} {title or ''}".strip())
+        data = _netease_json(_NETEASE + f"search/get?s={q}&type=1&limit=10")
+        songs = ((data.get("result") or {}).get("songs")) or []
+        want = _norm_title(title)
+        cands = [s for s in songs
+                 if want and want in _norm_title(s.get("name"))] or songs
+        if duration:
+            cands.sort(key=lambda s: abs((s.get("duration") or 0) / 1000.0 - duration))
+        # Try the best few duration-matches and take the first that actually has a
+        # yrc — different releases of a song (e.g. an "Album Version") share a
+        # duration but only some carry word-level timing.
+        for s in cands[:4]:
+            sid = s.get("id")
+            if not sid:
+                continue
+            ly = _netease_json(_NETEASE + f"song/lyric/v1?id={sid}&lv=1&yv=1")
+            yrc = (ly.get("yrc") or {}).get("lyric")
+            if yrc:
+                return yrc
+        return None
+    except Exception as e:        # network / JSON / timeout — all best-effort
+        print("netease lyrics failed:", e)
+        return None
+
+
+def lookup_lyrics(artist, title, album=None, duration=None):
+    """Best-effort time-synced lyrics for a heard track (or None).
+
+    Prefers NetEase word-level 'yrc' (exact per-word timing — the ideal for the
+    one-word display); falls back to LRCLIB line-level (trying the title as-is then
+    with a '(Remastered…)'-style qualifier stripped). Returns the raw lyrics string
+    (np_lyrics auto-detects yrc vs LRC). Cached per track and never raises: a total
+    miss just leaves Display 2's lyrics mode on its spectrum fallback. `album` is
+    unused for now (search keys on artist+title), kept for signature symmetry."""
+    if not title:
+        return None
+    key = f"{artist}|{title}"
+    if key in _LYRICS_CACHE:
+        return _LYRICS_CACHE[key]
+    lyrics = _netease_word_lyrics(artist, title, duration)
+    if not lyrics:                               # no word-level → LRCLIB line-level
+        for tname in _title_variants(title):
+            lyrics = _lrclib_search(artist, tname, duration)
+            if lyrics:
+                break
+    _LYRICS_CACHE[key] = lyrics
+    return lyrics
+
+
+def cached_lyrics(artist, title):
+    """The track's synced LRC if already fetched, else None — NEVER blocks or
+    fetches. (None covers both 'not fetched yet' and 'fetched, no match'; either
+    way Display 2's lyrics mode shows its spectrum fallback.) The daemon reads this
+    when writing the lyrics sync file, so a slow LRCLIB can't stall the card."""
+    return _LYRICS_CACHE.get(f"{artist}|{title}")
+
+
+def prefetch_lyrics(artist, title, album=None, duration=None):
+    """Start a background LRCLIB fetch for a track (if not already cached or in
+    flight) and return immediately. Keeps the slow/flaky lookup off the
+    recognize→render path; cached_lyrics() picks up the result once it lands."""
+    if not title:
+        return
+    key = f"{artist}|{title}"
+    with _LYRICS_LOCK:
+        if key in _LYRICS_CACHE or key in _LYRICS_INFLIGHT:
+            return
+        _LYRICS_INFLIGHT.add(key)
+
+    def _worker():
+        try:
+            lookup_lyrics(artist, title, album, duration)   # fills _LYRICS_CACHE
+        finally:
+            with _LYRICS_LOCK:
+                _LYRICS_INFLIGHT.discard(key)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _lookup(params):
     """One itunes.apple.com query -> parsed JSON, or {} on any failure. Never
     raises — every tracklist hop is best-effort, a miss just means no tracklist."""
@@ -281,6 +434,11 @@ def identify(seconds=8):
         if info and info.get("title"):
             info["duration"] = lookup_duration(
                 info.get("apple_id"), info.get("artist"), info.get("title"))
+            # Kick off the synced-lyrics fetch in the background (Display 2's lyrics
+            # mode) — never block the card on slow/flaky LRCLIB. The daemon reads
+            # recognizer.cached_lyrics() when it writes the lyrics sync file.
+            prefetch_lyrics(info.get("artist"), info.get("title"),
+                            info.get("album"), info.get("duration"))
         return info
 
 
