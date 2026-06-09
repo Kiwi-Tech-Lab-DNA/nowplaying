@@ -133,7 +133,7 @@ rows = 32             # default 32
 cols = 64             # default 64
 chain = 1             # panels daisy-chained. default 1
 parallel = 1          # parallel chains. default 1
-gpio_mapping = "adafruit-hat"   # "adafruit-hat-pwm" iff the GPIO4-GPIO18 jumper is soldered
+gpio_mapping = "adafruit-hat-pwm"   # GPIO4-GPIO18 jumper soldered 2026-06-09 (hardware-PWM OE, fixes ~1Hz flicker)
 # Panel orientation via the matrix lib's pixel mapper. 180 flips it for an
 # upside-down mount (dimensions stay 64x32); 0 = no rotation. 90/270 would swap
 # the visible geometry to 32x64 and aren't supported here. NP_VIZ_ROTATE overrides
