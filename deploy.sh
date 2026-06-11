@@ -6,7 +6,8 @@
 # Since the 2026-06-11 consolidation the appliance is ONE Pi — both displays,
 # recognizer, touch, one dsnoop-shared mic — hostname `nowplaying`, reachable
 # via ssh alias `viz` or `nowplaying` (both -> nowplaying.local). The old main
-# Pi (alias `np`, powered off) is a decommissioned spare.
+# Pi is the decommissioned spare, renamed `np-spare` (alias `np`) so it can
+# never collide with the appliance over nowplaying.local again.
 # The Pi has no git; this is how code gets there. The venv and deployed copies
 # live in ~/now-playing/ on the Pi.
 set -euo pipefail
