@@ -55,11 +55,17 @@ software** via ALSA `dsnoop` — exactly the original single-Pi design (the
 recognizer and the visualizer both open `shared_mic`). No streaming, no second
 mic.
 
-And the minimal-parts *mic upgrade* for a product: drop the USB mic for an **I2S
-MEMS mic** (INMP441 / SPH0645, ~$1, soldered to the carrier). That removes a USB
-device, a panel-mount USB-A port, and **all** the capture-gain/card-name friction
-we just hit (the `amixer` gain dance, the `CARD=Device` vs `CARD=BRIO`
-resolution). One soldered part, no enumeration.
+And the minimal-parts *mic upgrade* for a product — **corrected 2026-06-11**: a
+bare I2S MEMS mic (INMP441/SPH0645) **does NOT work with the stock Adafruit
+matrix pin mapping** — I2S/PCM needs GPIO 18/19/20/21 and the mapping consumes
+21 (strobe), 20, and 18 (the hardware-PWM OE jumper). I2S is only on the table
+with a custom GPIO mapping compiled into the matrix lib, i.e. only as part of a
+full custom carrier + re-validation. The professional soldered-mic path that
+keeps the proven pin config: the carrier's **internal USB hub** (needed anyway —
+one Pi USB port must serve touch + mic) carries a **USB audio codec + MEMS mic
+on-board** (FE1.1s/USB2514-class hub + CM108-class codec). Enumerates exactly
+like today's USB mic — zero software change — and removes the external mic and
+its panel-mount port.
 
 ## Resolving the flicker on one board — options, cheapest-BOM first
 
