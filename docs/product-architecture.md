@@ -1,9 +1,18 @@
 # Product architecture — toward a minimal-BOM single-board unit
 
 Forward-looking design notes for *if/when* this is produced in volume. Written
-2026-06-09, right after the two-Pi split shipped on the dev rig. **This is a
-"future you" planning doc, not a description of what's running** — the current
-appliance is the two-Pi setup (see [the topology below](#what-exists-today-and-why-its-not-the-product)).
+2026-06-09, right after the two-Pi split shipped on the dev rig.
+
+> **2026-06-11 update — the headline tension below is RESOLVED.** The dev rig
+> is consolidated back onto **one Pi 3** running both displays with zero
+> visible flicker (option (A) below, plus system hardening), so the
+> single-board Zero 2 W product path is validated on even weaker silicon than
+> the target. What it took, and the corrected root cause (any 1 Hz burst of
+> daemon work via the shared L2 — not fb writes specifically):
+> `docs/flicker-single-pi-investigation.md`. `provision.sh` now installs the
+> whole recipe. The sections below keep the original 06-09 analysis for the
+> record; read "will very likely flicker" as "flickered until the 06-11 fix
+> stack".
 
 It builds on, and must be read with, the **Productization / business notes in
 [hardware-bom.md](hardware-bom.md)** (board choice, the two must-fixes, and the
@@ -119,12 +128,9 @@ Bit-bang HUB75 stays CPU-hungry and fragile regardless. **Least preferred.**
   `display2-flicker-root-cause` and `two-pi-split-topology` memories.
 - **Display 2 design intent** — [led-visualizer.md](led-visualizer.md).
 
-## What exists today (and why it's not the product)
-The dev rig is **two Raspberry Pis**: a main Pi (`np`/`nowplaying`: Display 1 +
-recognizer, BRIO mic) and a dedicated panel Pi (`viz`/`vis.local`: visualizer
-only, C-Media mic), with the panel's control + cover + synced lyrics pulled over
-the LAN. That
-split is the **right fix for the hardware on hand** — it gives zero flicker today
-— but two Pis, two mics, two supplies, two SD cards is the *opposite* of a minimal
-product BOM. The product collapses back to **one board**; this doc is about doing
-that without the flicker coming back.
+## What exists today
+Since 2026-06-11 the rig is **one Pi 3** (ssh alias `viz`, hostname `vis`)
+running the full appliance — both displays, recognizer, touch, one C-Media mic
+via dsnoop — flicker-free. That is the product configuration, minus the
+board-level BOM work (carrier, I2S mic, licensed recognizer) described above.
+The 2026-06-09→11 two-Pi split is retired; its scripts live in git history.

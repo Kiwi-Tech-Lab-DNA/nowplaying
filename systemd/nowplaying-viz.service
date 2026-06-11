@@ -28,13 +28,19 @@ Environment=PYTHONUNBUFFERED=1
 # the daemon writes under the appliance user's XDG dir, so pin HOME to it — the
 # root visualizer would otherwise look in /root and never find the covers.
 Environment=HOME=/home/doug
-# Self-healing mic gain: the C-Media USB mic powers up near 0% capture, and on
-# the panel Pi nothing else manages the mixer (no recognizer here). Setting it
-# at every service start covers the first boot after the mic is moved over AND
-# any later replug; `-` tolerates a missing mic (or a box whose mic isn't the
-# C-Media "Device") without failing the unit. %% is a literal % to systemd.
+# Self-healing mic gain: the C-Media USB mic powers up near 0% capture. The
+# recognizer also sets gain at ITS start, but this unit must not depend on
+# that ordering surviving forever — re-asserting here covers any mic replug
+# too. `-` tolerates a missing/different mic without failing the unit. %% is
+# a literal % to systemd.
 ExecStartPre=-/usr/bin/amixer -c Device sset Mic 100%% cap
-ExecStart=/usr/bin/python3 -u /home/doug/now-playing/np_matrix.py
+# taskset -c 2: the Python feed threads (capture/FFT/render) live on isolated
+# core 2 (cmdline isolcpus=domain,...,2,3 — set by provision.sh) at RT priority,
+# while the library's refresh thread auto-pins to isolated core 3. Together with
+# force_turbo and np_display's banded writes this is what keeps the bit-banged
+# panel flicker-free NEXT TO Display 1 on one board — don't remove one leg of it
+# without re-running the bench judgment (docs/flicker-single-pi-investigation.md).
+ExecStart=/usr/bin/taskset -c 2 /usr/bin/chrt -f 99 /usr/bin/python3 -u /home/doug/now-playing/np_matrix.py
 Restart=always
 RestartSec=3
 

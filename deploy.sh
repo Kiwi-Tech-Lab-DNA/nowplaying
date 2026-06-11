@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Push the now-playing Python code to the Pi and restart the service.
 #
-#   ./deploy.sh [ssh-host]      # default host: np  (see ~/.ssh/config)
+#   ./deploy.sh [ssh-host]      # default host: viz  (see ~/.ssh/config)
 #
+# Since the 2026-06-11 consolidation the appliance is ONE Pi — both displays,
+# recognizer, touch, one dsnoop-shared mic — currently the box at ssh alias
+# `viz` (hostname `vis`). The old main Pi (`np`) is a decommissioned spare.
 # The Pi has no git; this is how code gets there. The venv and deployed copies
 # live in ~/now-playing/ on the Pi.
 set -euo pipefail
-PI="${1:-np}"
+PI="${1:-viz}"
 DEST="now-playing"
 cd "$(dirname "$0")"
 
@@ -36,14 +39,13 @@ ssh -t "${PI}" "sudo systemctl restart nowplaying && sleep 2 && systemctl --no-p
 # code push reaches the panel. Best-effort: not every box has the HUB75 panel /
 # unit installed, so a missing unit is a no-op, never a deploy failure.
 echo "-> restarting nowplaying-viz.service if ENABLED"
-# Guard on is-enabled, not just installed: on the two-Pi rig the visualizer lives
-# on the panel Pi (updated via provision-viz.sh) and the main Pi's nowplaying-viz
-# is installed-but-DISABLED. A blind `restart` would START it there and grab the
-# single-client BRIO mic, starving the recognizer (see the viz-on-main-pi-starves-
-# mic incident). So only restart where viz is actually enabled — i.e. a single-Pi
-# build, where it shares the mic via dsnoop and SHOULD pick up new render code.
+# Guard on is-enabled, not just installed: on the consolidated appliance viz is
+# enabled (dsnoop shares the mic, so restarting is safe and picks up new render
+# code); on a spare/decommissioned box it's disabled and a blind restart would
+# wrongly start it (the historical viz-steals-the-mic incident on the old
+# two-Pi rig). is-enabled does the right thing on both.
 ssh "${PI}" "if systemctl is-enabled --quiet nowplaying-viz.service 2>/dev/null; then \
   sudo systemctl restart nowplaying-viz.service && echo '   viz restarted'; \
-else echo '   (nowplaying-viz not enabled here; skipped — viz runs on the panel Pi)'; fi"
+else echo '   (nowplaying-viz not enabled here; skipped — not the appliance box)'; fi"
 
 echo "ok. live logs:  ssh ${PI} 'journalctl -u nowplaying -f'"

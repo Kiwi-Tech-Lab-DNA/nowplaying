@@ -35,7 +35,7 @@ is done; this doc is now the *why*, and the **as-built specifics live in
   "Lyrics mode" section below and **[CLAUDE.md](../CLAUDE.md)**.
 - The `adafruit-hat-pwm` mapping is now the default in `config.toml` — the
   GPIO4→GPIO18 hardware-PWM jumper is **soldered** (done 2026-06-09).
-- **As of 2026-06-09 the dev rig moved Display 2 onto its own Pi** (the two-Pi
+- **(Historical — superseded 2026-06-11, see below.)** As of 2026-06-09 the dev rig moved Display 2 onto its own Pi (the two-Pi
   split) to eliminate the residual flicker — on one Pi, Display-1 framebuffer
   writes contend with the panel's bit-bang refresh. The panel Pi runs only the
   visualizer + a LAN sync that pulls the control file + cover from the main Pi
@@ -248,10 +248,11 @@ in sync with the music. Like the idle clock it's a **synthetic mode** (not an
      from the line's timestamp rather than stretched across the whole gap.
   3. **None** → the panel shows `[visualizer] lyrics_fallback_mode` (a spectrum).
 - **How it reaches the panel.** The daemon writes the raw lyrics string + a
-  track-position anchor to `lyrics.json` in the state dir; the existing
-  `nowplaying-sync` mirrors it to the panel (same as the cover). `LyricsFace` polls
-  it and **re-anchors a local monotonic clock on every fresh position write**, so
-  word timing can't drift over a long song and a re-identify silently corrects it.
+  track-position anchor (+ a `written` epoch that absorbs write→read latency) to
+  `lyrics.json` in the state dir, where `LyricsFace` polls it (same box since the
+  2026-06-11 consolidation) and **re-anchors a local monotonic clock on every
+  fresh write**, so word timing can't drift over a long song and a re-identify
+  silently corrects it.
 - **Format-agnostic.** `np_lyrics.build_timeline()` auto-detects yrc-vs-LRC, so
   swapping/adding a lyrics source needs no schema change. The panel rebuilds its
   timeline when the lyrics arrive mid-song (the background fetch lands after the
