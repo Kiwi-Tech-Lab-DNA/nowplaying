@@ -6,7 +6,9 @@ Touch:    np_display.in_button / in_strip (panel_x, panel_y) -> bool; header_tab
 Run:      python3 np_display.py ["Title"] ["Artist"]
 Rotate:   NP_ROTATE=90 (default, CW) or 270 (CCW) to match the physical mount.
 """
+import mmap
 import os, sys, hashlib
+import time
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -598,19 +600,146 @@ def _draw_tracklist(d, info, tracks):
         d.text((nx, y), f"…+{more_after} more", font=font("DejaVuSans.ttf", 20),
                fill=(110,110,110))
 
-def to_fb(img):
+# Flicker-aware framebuffer writer. On a single-board build, Display 2's HUB75
+# refresh is CPU bit-banged and every burst of memory-bus traffic from an fb0
+# write disturbs it (see docs/flicker-single-pi-investigation.md). So instead of
+# rewriting the whole 768KB frame each tick, keep the previous RGB565 frame and
+# write only the contiguous band of rows that actually changed — the 1Hz
+# progress-bar/pulse tick becomes a few-KB write. Full frames (track change,
+# screen switch) are paced in row chunks with tiny sleeps so the burst stays
+# below the contention threshold instead of one long memcpy.
+_FB_CHUNK_ROWS = 48        # rows per chunk on big writes (48*1600B = 76.8KB)
+_FB_CHUNK_PAUSE = 0.002    # seconds between chunks (full frame ≈ +18ms latency)
+_fb_mm = None              # mmap of /dev/fb0 (opened once)
+_fb_last = None            # previous RGB565 frame (h, w) — the diff baseline
+
+
+def _fb_write_box(rgb565, r0, r1, c0, c1):
+    """Write the [r0:r1, c0:c1] box of the RGB565 frame into the fb mmap,
+    pausing every _FB_CHUNK_ROWS rows to pace the bus burst. The column slice
+    matters as much as the row band: the portrait canvas is rotated 90° onto
+    the panel, so a horizontal canvas element (the progress bar) lands as a
+    VERTICAL panel strip — hundreds of rows but few columns. A row-band-only
+    diff degenerates to nearly the full frame there; the box stays small."""
+    if os.environ.get("NP_FB_OFF"):            # diagnostics: all compose/pack
+        return 0                               # work runs, zero fb traffic
+    w = rgb565.shape[1]
+    row_bytes = w * 2
+    if (c0, c1) == (0, w):                     # full-width: bulk row chunks
+        for start in range(r0, r1, _FB_CHUNK_ROWS):
+            end = min(start + _FB_CHUNK_ROWS, r1)
+            _fb_mm[start * row_bytes:end * row_bytes] = rgb565[start:end].tobytes()
+            if end < r1:
+                time.sleep(_FB_CHUNK_PAUSE)
+        return (r1 - r0) * row_bytes
+    b0, b1 = c0 * 2, c1 * 2                    # narrow box: per-row column slice
+    for r in range(r0, r1):
+        off = r * row_bytes
+        _fb_mm[off + b0:off + b1] = rgb565[r, c0:c1].tobytes()
+        if (r - r0) % _FB_CHUNK_ROWS == _FB_CHUNK_ROWS - 1:
+            time.sleep(_FB_CHUNK_PAUSE)
+    return (r1 - r0) * (b1 - b0)
+
+
+def _pack565(img):
+    a = np.asarray(img, dtype=np.uint16)
+    return ((((a[:,:,0]>>3)&0x1F)<<11) | (((a[:,:,1]>>2)&0x3F)<<5) | ((a[:,:,2]>>3)&0x1F)).astype("<u2")
+
+
+def to_fb(img, band=None):
+    global _fb_mm, _fb_last
+    # Band fast path: the caller patched only canvas rows [band) on a cached
+    # canvas (show()/show_idle cache hit). Rotating + packing the WHOLE frame
+    # per tick is ~3-4MB of memory traffic — the kind of per-second burst the
+    # single-board build can't afford — so crop just the band strip, rotate and
+    # pack that (~30 rows), splice it into the cached packed frame, and write
+    # only its panel columns. Falls through to the full path on any miss.
+    if band is not None and ROTATE == 90 and _fb_mm is not None \
+            and _fb_last is not None and _fb_last.shape == (PANEL_H, PANEL_W):
+        y0, y1 = band
+        strip = img.crop((0, y0, CANVAS_W, y1)).rotate(-90, expand=True)
+        # canvas rows y0..y1 land on panel columns PANEL_W-y1 .. PANEL_W-y0
+        # (clockwise rotate: panel_x = PANEL_W-1-canvas_y, panel_y = canvas_x)
+        px0, px1 = PANEL_W - y1, PANEL_W - y0
+        _fb_last[:, px0:px1] = _pack565(strip)
+        try:
+            wrote = _fb_write_box(_fb_last, 0, PANEL_H, px0, px1)
+            if wrote and os.environ.get("NP_FB_DEBUG"):
+                print(f"fb band write: {wrote} bytes")
+            return
+        except OSError as e:
+            print("fb band write failed; falling back to full:", e)
+            _fb_mm, _fb_last = None, None
     if ROTATE == 90:   img = img.rotate(-90, expand=True)   # clockwise
     elif ROTATE == 270: img = img.rotate(90, expand=True)   # counter-clockwise
     if img.size != (PANEL_W, PANEL_H):
         raise ValueError(f"frame {img.size} != {(PANEL_W, PANEL_H)}")
-    a = np.asarray(img, dtype=np.uint16)
-    rgb565 = ((((a[:,:,0]>>3)&0x1F)<<11) | (((a[:,:,1]>>2)&0x3F)<<5) | ((a[:,:,2]>>3)&0x1F)).astype("<u2")
-    with open(FB, "wb") as f:
-        f.write(rgb565.tobytes())
+    rgb565 = _pack565(img)
+    try:
+        if _fb_mm is None:
+            fd = os.open(FB, os.O_RDWR)
+            try:
+                _fb_mm = mmap.mmap(fd, rgb565.nbytes)
+            finally:
+                os.close(fd)
+        wrote = 0
+        if _fb_last is not None and _fb_last.shape == rgb565.shape:
+            diff = rgb565 != _fb_last
+            rows = np.flatnonzero(diff.any(axis=1))
+            if rows.size:
+                cols = np.flatnonzero(diff.any(axis=0))
+                wrote = _fb_write_box(rgb565, int(rows[0]), int(rows[-1]) + 1,
+                                      int(cols[0]), int(cols[-1]) + 1)
+        else:
+            wrote = _fb_write_box(rgb565, 0, rgb565.shape[0], 0, rgb565.shape[1])
+        _fb_last = rgb565
+        if wrote and os.environ.get("NP_FB_DEBUG"):
+            print(f"fb write: {wrote} bytes")
+    except OSError as e:
+        # mmap path unavailable (odd fb driver, permissions) — fall back to the
+        # original full-frame write so the card still renders.
+        print("fb mmap write failed; falling back to full write:", e)
+        _fb_mm, _fb_last = None, None
+        with open(FB, "wb") as f:
+            f.write(rgb565.tobytes())
+
+# Per-tick band patching. The daemon redraws ~1x/s to animate the progress bar
+# (full card) or the breathing pulse (idle mosaic). Recomposing the whole canvas
+# each tick is ~100ms of PIL allocation/copy churn — and on a single-board build
+# that burst alone disturbs the HUB75 bit-bang via the shared L2 (proven with fb
+# writes at zero; see docs/flicker-single-pi-investigation.md). So cache the
+# composed canvas keyed on everything EXCEPT the animated element, and per tick
+# clear + redraw only that element's row band in place (~2ms, no allocations).
+# Any other change (track, status, net, page…) misses the key -> full compose.
+_PROGRESS_BAND = (672, 706)     # rows spanning draw_progress's text + bar
+_PULSE_BAND = (566, 640)        # rows spanning the breathing dot + its caption
+_show_cache = {"key": None, "img": None}
+_idle_cache = {"key": None, "img": None}
+
+
+def _patched(cache, key, full_compose, band, redraw):
+    """(canvas, hit) for this tick: on a cache hit, patch `band` (clear +
+    `redraw`) on the cached image in place; else run `full_compose` and cache."""
+    if cache["key"] == key and cache["img"] is not None:
+        img = cache["img"]
+        d = ImageDraw.Draw(img)
+        d.rectangle((0, band[0], CANVAS_W, band[1]), fill=(0, 0, 0))
+        redraw(d)
+        return img, True
+    img = full_compose()
+    cache["key"], cache["img"] = key, img
+    return img, False
+
 
 def show(title, artist, album=None, year=None, art=None, status=None,
          position=None, duration=None, net=None):
-    to_fb(compose(title, artist, album, year, art, status, position, duration, net))
+    key = ("now", title, artist, album, year, id(art), status, net, duration)
+    img, hit = _patched(
+        _show_cache, key,
+        lambda: compose(title, artist, album, year, art, status, position,
+                        duration, net),
+        _PROGRESS_BAND, lambda d: draw_progress(d, position, duration))
+    to_fb(img, band=_PROGRESS_BAND if hit else None)
 
 def show_setup(ap_ssid, status=None):
     to_fb(compose_setup(ap_ssid, status))
@@ -622,7 +751,19 @@ def show_connected(ssid=None):
     to_fb(compose_connected(ssid))
 
 def show_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages=1):
-    to_fb(compose_idle(arts, level, net, status, now=now, page=page, pages=pages))
+    if now is not None:
+        # now-strip variant: its mini progress bar sits inside the strip's own
+        # footprint, not a clean band — and this screen only shows when the user
+        # flips to RECENT mid-song, so the full recompose stays acceptable.
+        to_fb(compose_idle(arts, level, net, status, now=now, page=page, pages=pages))
+        return
+    key = ("idle", tuple(id(a) for a in (arts or [])), net, status, page, pages)
+    img, hit = _patched(
+        _idle_cache, key,
+        lambda: compose_idle(arts, level, net, status, now=None, page=page,
+                             pages=pages),
+        _PULSE_BAND, lambda d: _pulse(d, level))
+    to_fb(img, band=_PULSE_BAND if hit else None)
 
 def show_detail(info, art, tracks):
     to_fb(compose_detail(info, art, tracks))
