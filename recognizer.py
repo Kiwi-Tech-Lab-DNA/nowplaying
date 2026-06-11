@@ -12,6 +12,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -101,11 +102,18 @@ def set_capture_gain():
 
 
 def capture(seconds, path):
-    subprocess.run(
-        ["arecord", "-D", MIC, "-f", "S16_LE", "-r", "44100", "-c", "1",
-         "-d", str(seconds), str(path)],
-        capture_output=True, text=True, check=False,
-    )
+    """Capture `seconds` of mic audio to a WAV at `path`. Timeout-bounded: a
+    wedged arecord (USB mic drop mid-capture, ALSA stall) must not hang the
+    daemon's listen thread forever — on timeout run() kills the child and we
+    return with no/partial file, which identify() treats as a miss."""
+    try:
+        subprocess.run(
+            ["arecord", "-D", MIC, "-f", "S16_LE", "-r", "44100", "-c", "1",
+             "-d", str(seconds), str(path)],
+            capture_output=True, text=True, check=False, timeout=seconds + 5,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"capture: arecord hung past {seconds}s window — killed")
 
 
 _PCM_RATE = 44100
@@ -427,11 +435,17 @@ async def _recognize(path):
 def identify(seconds=8):
     with tempfile.TemporaryDirectory() as tmp:
         wav = Path(tmp) / "clip.wav"
+        # Shazam's match offset is the track position at the START of the captured
+        # window, so the daemon needs this instant — not when the whole identify
+        # (capture + roundtrip, or a retried long listen) returns — to seed the
+        # progress bar and the lyrics anchor without running fast.
+        captured_at = time.monotonic()
         capture(seconds, wav)
         if not wav.exists() or wav.stat().st_size < 1000:
             return None
         info = extract(asyncio.run(_recognize(wav)))
         if info and info.get("title"):
+            info["captured_at"] = captured_at
             info["duration"] = lookup_duration(
                 info.get("apple_id"), info.get("artist"), info.get("title"))
             # Kick off the synced-lyrics fetch in the background (Display 2's lyrics
@@ -457,7 +471,11 @@ def identify_listening(short_seconds, long_seconds, retries, audible_floor):
     if info and info.get("title"):
         return info
     for _ in range(max(0, retries)):
-        if np_silence.rms_s16le(capture_pcm(0.7)) <= audible_floor:
+        # An empty probe (mic read failed) must count as AUDIBLE so a flaky mic
+        # degrades to retrying, never to a phantom "quiet room" skip — the same
+        # convention as the daemon's idle probe.
+        pcm = capture_pcm(0.7)
+        if pcm and np_silence.rms_s16le(pcm) <= audible_floor:
             return None              # quiet room — nothing to match, don't retry
         info = identify(long_seconds)
         if info and info.get("title"):

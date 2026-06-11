@@ -179,6 +179,8 @@ def save(dirpath, state):
         tmp = os.path.join(dirpath, CONTROL_FILE + ".tmp")
         with open(tmp, "w") as f:
             json.dump(clamp_state(state), f)
+            f.flush()
+            os.fsync(f.fileno())   # hard-power-cut safety; see np_store.save_recent
         os.replace(tmp, os.path.join(dirpath, CONTROL_FILE))
         return True
     except (OSError, ValueError) as e:

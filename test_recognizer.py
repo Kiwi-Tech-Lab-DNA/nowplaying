@@ -46,6 +46,26 @@ def test_extract_no_track():
     assert r.extract(None) is None
 
 
+# The real network function, restored after every stubbing test — otherwise the
+# stub leaks for the rest of the pytest session and any later-collected test that
+# exercises lookup_duration/lookup_tracklist silently runs against it.
+_REAL_ITUNES = r._itunes_json
+
+
+def _restoring(fn):
+    """Decorator: run the test, then put _itunes_json + the duration cache back.
+    Plain try/finally (not a pytest fixture) so the stdlib __main__ runner below
+    gets the same hygiene."""
+    def wrapper():
+        try:
+            fn()
+        finally:
+            r._itunes_json = _REAL_ITUNES
+            r._DURATION_CACHE.clear()
+    wrapper.__name__ = fn.__name__
+    return wrapper
+
+
 def _stub_itunes(monkeyed):
     """Replace _itunes_json with a recorder returning a canned payload."""
     calls = []
@@ -58,18 +78,21 @@ def _stub_itunes(monkeyed):
     return calls
 
 
+@_restoring
 def test_lookup_duration_by_apple_id():
     calls = _stub_itunes({"results": [{"trackTimeMillis": 225000}]})
     assert r.lookup_duration("697194953", "Daft Punk", "Get Lucky") == 225
     assert "lookup?id=697194953" in calls[0]
 
 
+@_restoring
 def test_lookup_duration_text_search_fallback():
     calls = _stub_itunes({"results": [{"trackTimeMillis": 200000}]})
     assert r.lookup_duration(None, "Daft Punk", "Get Lucky") == 200
     assert "search?term=" in calls[0]
 
 
+@_restoring
 def test_lookup_duration_falls_back_when_apple_id_misses():
     """Real-Pi case: the Shazam adamId lookup returns no trackTimeMillis, so the
     text search must still resolve the length."""
@@ -86,6 +109,7 @@ def test_lookup_duration_falls_back_when_apple_id_misses():
     assert "lookup?id=123" in calls[0] and "search?term=" in calls[1]
 
 
+@_restoring
 def test_lookup_duration_caches():
     calls = _stub_itunes({"results": [{"trackTimeMillis": 225000}]})
     r.lookup_duration("abc", "A", "B")
@@ -93,11 +117,13 @@ def test_lookup_duration_caches():
     assert len(calls) == 1                      # second call served from cache
 
 
+@_restoring
 def test_lookup_duration_rejects_implausible():
     _stub_itunes({"results": [{"trackTimeMillis": 5000}]})   # 5s preview
     assert r.lookup_duration("z1", "A", "B") is None
 
 
+@_restoring
 def test_lookup_duration_never_raises():
     def boom(url):
         raise OSError("network down")

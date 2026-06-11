@@ -122,6 +122,10 @@ def save_recent(recent, dirpath=None):
         tmp = os.path.join(d, MANIFEST + ".tmp")
         with open(tmp, "w") as f:
             json.dump({"version": 1, "items": items}, f)
+            f.flush()
+            os.fsync(f.fileno())   # survive the hard 5V power toggle: rename-
+                                   # replace alone doesn't guarantee the data hit
+                                   # disk on every fs (f2fs /data in particular)
         os.replace(tmp, os.path.join(d, MANIFEST))
         for name in os.listdir(d):                 # drop covers no longer cited
             if name.startswith("cover_") and name.endswith(".jpg") and name not in keep:

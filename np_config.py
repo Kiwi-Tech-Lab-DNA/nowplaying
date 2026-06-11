@@ -54,3 +54,29 @@ def get(*path, default=None):
     """Value at `path` in config.toml, else `default`. E.g.
     get('detection', 'change', 'delta', default=0.18)."""
     return lookup(_CFG, *path, default=default)
+
+
+def coerce(value, kind, default):
+    """`value` as `kind` (int/float/…), else `default` (logged). Pure — the
+    unit-testable core of get_int/get_float. This is what makes the module's
+    never-crash promise hold for *typed* knobs too: a valid-TOML but wrong-typed
+    value (`capture_seconds = "10s"`) must degrade to the built-in default, not
+    raise ValueError at daemon import and crash-loop the service."""
+    try:
+        return kind(value)
+    except (TypeError, ValueError):
+        print(f"config: using default {default!r} (can't read {value!r} as "
+              f"{kind.__name__})")
+        return default
+
+
+def get_int(*path, default):
+    """Like get(), but coerced to int — falls back to `default` on a mis-typed
+    value instead of raising."""
+    return coerce(get(*path, default=default), int, default)
+
+
+def get_float(*path, default):
+    """Like get(), but coerced to float — falls back to `default` on a mis-typed
+    value instead of raising."""
+    return coerce(get(*path, default=default), float, default)

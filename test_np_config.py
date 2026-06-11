@@ -60,6 +60,24 @@ def test_load_malformed_falls_back_to_empty():
         os.unlink(path)
 
 
+def test_coerce_valid_and_mistyped():
+    # the never-crash promise must hold for TYPED knobs too: a valid-TOML but
+    # wrong-typed value ("10s") degrades to the default instead of raising
+    # ValueError at daemon import (which would crash-loop the service)
+    assert c.coerce("10", int, 99) == 10
+    assert c.coerce(10.0, int, 99) == 10
+    assert c.coerce("0.25", float, 1.0) == 0.25
+    assert c.coerce("10s", int, 99) == 99
+    assert c.coerce(None, float, 1.5) == 1.5
+    assert c.coerce({"nested": 1}, int, 7) == 7
+
+
+def test_get_int_float_fall_back_on_missing_key():
+    # missing path -> default flows through the coercion unchanged
+    assert c.get_int("no", "such", "key", default=42) == 42
+    assert c.get_float("no", "such", "key", default=0.5) == 0.5
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

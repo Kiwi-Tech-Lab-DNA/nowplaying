@@ -8,7 +8,11 @@ real state layer; the state_dir() resolution is exercised separately via env.
 import os
 import tempfile
 
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:          # a PIL-less host: skip THIS module, don't abort the
+    import pytest            # whole pytest collection (which would lose every
+    pytest.skip("Pillow not installed", allow_module_level=True)  # pure test too)
 
 import np_idle
 import np_store as s

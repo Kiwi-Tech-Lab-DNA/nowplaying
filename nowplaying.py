@@ -36,10 +36,10 @@ POLL_SECONDS = 25       # fallback re-identify cadence when no duration is known
 # common easy case; a longer "listen harder" window for re-listens on a miss and
 # for idle re-acquisition, so dense tracks that a 10s clip can't fingerprint still
 # get caught. Defaults resolved at import; edit config.toml + redeploy to retune.
-CAPTURE_SECONDS = int(np_config.get("identify", "capture_seconds", default=10))
-LONG_CAPTURE_SECONDS = int(np_config.get("identify", "long_capture_seconds",
-                                         default=18))
-IDENTIFY_RETRIES = max(0, int(np_config.get("identify", "retries", default=1)))
+CAPTURE_SECONDS = np_config.get_int("identify", "capture_seconds", default=10)
+LONG_CAPTURE_SECONDS = np_config.get_int("identify", "long_capture_seconds",
+                                         default=18)
+IDENTIFY_RETRIES = max(0, np_config.get_int("identify", "retries", default=1))
 IDLE_AFTER = 3          # consecutive identify misses before the no-music screen
 IDLE_POLL_SECONDS = 20  # re-identify cadence while idle, so resumed music is caught
 DETAIL_DISMISS_SECONDS = 30  # auto-close the album-detail page if untouched, so
@@ -90,14 +90,14 @@ AP_SSID = os.environ.get("NP_AP_SSID", "Now Playing")
 # Detection tuning — read from config.toml (same file on every device, no env;
 # see np_config). Each falls back to the pure helper's own module default, so a
 # missing/partial config still runs. Edit config.toml + redeploy to retune.
-CHANGE_DELTA = float(np_config.get("detection", "change", "delta",
-                                   default=np_change.CHANGE_DELTA))
-CHANGE_NEEDED = max(1, int(np_config.get("detection", "change", "needed",
-                                         default=np_change.CHANGE_NEEDED)))
-SILENCE_RMS = float(np_config.get("detection", "silence", "rms",
-                                  default=np_silence.SILENCE_RMS))
-SILENCE_HOLD_SECONDS = float(np_config.get("detection", "silence", "hold_seconds",
-                                           default=np_silence.SILENCE_HOLD_SECONDS))
+CHANGE_DELTA = np_config.get_float("detection", "change", "delta",
+                                   default=np_change.CHANGE_DELTA)
+CHANGE_NEEDED = max(1, np_config.get_int("detection", "change", "needed",
+                                         default=np_change.CHANGE_NEEDED))
+SILENCE_RMS = np_config.get_float("detection", "silence", "rms",
+                                  default=np_silence.SILENCE_RMS)
+SILENCE_HOLD_SECONDS = np_config.get_float("detection", "silence", "hold_seconds",
+                                           default=np_silence.SILENCE_HOLD_SECONDS)
 # Per-probe debug logging (off by default — ~1 line/3s/song). Flip in config's
 # [debug] table to calibrate the thresholds above against real tracks in
 # journalctl: watch RMS for the silence floor, spectral distance for the change
@@ -292,35 +292,45 @@ def _find_touch_device():
 
 
 def touch_listener():
-    try:
-        dev = _find_touch_device()
-    except Exception as e:
-        print("touch: no device:", e)
-        return
-    x = y = None
-    down = None                                  # finger-down point (panel px)
-    for ev in dev.read_loop():
-        if ev.type == ecodes.EV_ABS:
-            if ev.code in (ecodes.ABS_X, ecodes.ABS_MT_POSITION_X):
-                x = ev.value
-            elif ev.code in (ecodes.ABS_Y, ecodes.ABS_MT_POSITION_Y):
-                y = ev.value
-        elif ev.type == ecodes.EV_KEY and ev.code == ecodes.BTN_TOUCH:
-            if ev.value == 1:                    # finger down: remember the start
-                down = (x, y) if x is not None and y is not None else None
-            elif ev.value == 0 and down is not None:   # finger up: swipe or tap?
-                up = (x, y) if x is not None and y is not None else down
-                if _viz_open.is_set():           # the Display 2 controls page owns the
-                    action = np_display.viz_control_hit(*down)   # screen → its own zones
-                    if action:                   # (swipes ignored while it's up)
-                        taps.put("viz_" + action)
-                else:
-                    swipe = _swipe(down, up)     # classify the whole drag on release,
-                    if swipe:                    # so a horizontal drag pages instead
-                        taps.put(swipe)          # of opening whatever tile it began on
-                    else:
-                        _dispatch_tap(*down)
-                down = None
+    # Outer retry loop: the touch panel can vanish mid-session (USB renumbering,
+    # a cable blip) — read_loop() then raises OSError. Without the retry the
+    # daemon thread would die silently and touch would stay dead until a service
+    # restart (the process itself never crashes, so Restart=always can't help).
+    while True:
+        try:
+            dev = _find_touch_device()
+        except Exception as e:
+            print("touch: no device:", e)
+            time.sleep(5)
+            continue
+        x = y = None
+        down = None                              # finger-down point (panel px)
+        try:
+            for ev in dev.read_loop():
+                if ev.type == ecodes.EV_ABS:
+                    if ev.code in (ecodes.ABS_X, ecodes.ABS_MT_POSITION_X):
+                        x = ev.value
+                    elif ev.code in (ecodes.ABS_Y, ecodes.ABS_MT_POSITION_Y):
+                        y = ev.value
+                elif ev.type == ecodes.EV_KEY and ev.code == ecodes.BTN_TOUCH:
+                    if ev.value == 1:            # finger down: remember the start
+                        down = (x, y) if x is not None and y is not None else None
+                    elif ev.value == 0 and down is not None:  # finger up: swipe or tap?
+                        up = (x, y) if x is not None and y is not None else down
+                        if _viz_open.is_set():   # the Display 2 controls page owns the
+                            action = np_display.viz_control_hit(*down)  # screen → its zones
+                            if action:           # (swipes ignored while it's up)
+                                taps.put("viz_" + action)
+                        else:
+                            swipe = _swipe(down, up)  # classify the whole drag on release,
+                            if swipe:            # so a horizontal drag pages instead
+                                taps.put(swipe)  # of opening whatever tile it began on
+                            else:
+                                _dispatch_tap(*down)
+                        down = None
+        except OSError as e:
+            print("touch: device lost, re-acquiring:", e)
+            time.sleep(2)
 
 
 def load_art(url):
@@ -407,6 +417,12 @@ def _viz_controls_screen():
             if region.startswith("viz_"):
                 action = region[len("viz_"):]
                 if action in np_control.ACTIONS:
+                    # reload-before-apply: another writer (the physical knobs, on
+                    # a single-Pi build) may have changed the file since we loaded
+                    # it — re-read so a touch tap can't clobber a knob turn with
+                    # stale state. Shrinks the lost-update window to milliseconds.
+                    viz_control = np_control.load(
+                        _viz_dir or np_store.state_dir(), viz_control)
                     viz_control = np_control.apply_action(viz_control, action)
                     np_control.save(_viz_dir or np_store.state_dir(), viz_control)
                     np_display.show_viz_controls(viz_control)
@@ -448,7 +464,8 @@ def _write_lyrics_sync(info, pos):
     caller can re-write once when lyrics arrive mid-song."""
     lrc = recognizer.cached_lyrics((info or {}).get("artist"), (info or {}).get("title"))
     np_lyrics.save_sync(_viz_dir or np_store.state_dir(),
-                        np_lyrics.sync_payload(dict(info or {}, lyrics=lrc), pos))
+                        np_lyrics.sync_payload(dict(info or {}, lyrics=lrc), pos,
+                                               written=time.time()))
     return lrc
 
 
@@ -466,6 +483,10 @@ def now_playing_loop():
     misses = 0
     lyrics_sig = None          # the lyrics string last written to the sync file for
                                # the current track (None until the bg fetch lands)
+    lyr_anchor = None          # the track position last written to the sync file…
+    lyr_anchor_t = 0.0         # …and the monotonic instant it was true, so a late
+                               # lyrics push can re-anchor without relying on `pos`
+                               # (which doesn't advance for duration-less tracks)
     strikes = 0
     down_strikes = 0
     idle_quiet = False        # while idle, is the room currently silent? gates the
@@ -583,7 +604,12 @@ def now_playing_loop():
                     detail_shown = True
                     _detail_screen(entries[n])      # modal
             return "view"
-        return "recheck"                            # button → re-identify now
+        if region == "button":
+            return "recheck"                        # RE-CHECK → re-identify now
+        # anything else is a stale item (e.g. a viz_* queued in the beat between a
+        # modal returning and _viz_open clearing) — ignore it rather than burning
+        # a spurious Shazam call on it.
+        return "view"
 
     def listen(fn):
         """Run a blocking identify `fn` in a worker thread while keeping the UI
@@ -687,14 +713,27 @@ def now_playing_loop():
                     dwell = TRANSITION_BEAT - (time.monotonic() - beat_start)
                     if dwell > 0:                      # if the art loaded instantly
                         time.sleep(dwell)
-            # (re-)sync the live progress estimate from this match
+            # (re-)sync the live progress estimate from this match. Elapsed time is
+            # measured from the START of the successful capture window (the match
+            # offset's reference point) — NOT from req_start, which predates any
+            # failed short listen on the retry path and would run the bar (and the
+            # lyrics) ~10-15s fast on every hard track.
+            anchor = new.get("captured_at") or req_start
             dur = float(new.get("duration") or 0)
             off = new.get("offset")
             if dur and off is not None:
-                pos = np_progress.live_position(off, dur, time.monotonic() - req_start)
+                pos = np_progress.live_position(off, dur, time.monotonic() - anchor)
                 playing = True
             elif dur:
-                pos, playing = 0.0, True      # known length, unknown position
+                if changed or not playing:
+                    pos = 0.0             # new track, unknown position
+                else:
+                    # same track, just no offset this round — keep the live
+                    # estimate (advanced across the listen) instead of snapping
+                    # the bar back to 0:00 mid-song.
+                    pos = np_progress.live_position(
+                        pos, dur, time.monotonic() - req_start)
+                playing = True
             else:
                 playing = False               # no duration → no bar this round
             # Hand the synced lyrics + current track position to Display 2's lyrics
@@ -702,11 +741,17 @@ def now_playing_loop():
             # position at capture start, so we anchor on offset+elapsed regardless
             # of whether we have a duration; the panel re-anchors its own clock on
             # each fresh write, so its word timing can't drift over a long song.
-            lyr_pos = (off + (time.monotonic() - req_start)) if off is not None \
+            lyr_pos = (off + (time.monotonic() - anchor)) if off is not None \
                 else (pos if playing else None)
             lyrics_sig = _write_lyrics_sync(new, lyr_pos)
+            lyr_anchor, lyr_anchor_t = lyr_pos, time.monotonic()
         else:
             # ---- a miss: debounce a run of them into the no-music screen ----
+            if playing and dur:
+                # the bar otherwise loses the whole listen window (the wait loop
+                # resets `last` below), falling further behind on every miss.
+                pos = np_progress.live_position(pos, dur,
+                                                time.monotonic() - req_start)
             misses += 1
             if not idle and misses >= IDLE_AFTER:
                 idle, playing = True, False   # stop ticking the last song's bar
@@ -738,12 +783,17 @@ def now_playing_loop():
             last = now
             paint()                           # redraw the current screen (animates
                                               # the bar / breathes the pulse)
-            if playing and lyrics_sig is None and now >= next_lyrics:
-                next_lyrics = now + 2.0        # bg LRCLIB fetch landed mid-song?
+            if info is not None and not idle and lyrics_sig is None \
+                    and now >= next_lyrics:
+                next_lyrics = now + 2.0        # bg lyrics fetch landed mid-song?
                 lrc = recognizer.cached_lyrics(
                     (info or {}).get("artist"), (info or {}).get("title"))
                 if lrc is not None:            # → push it to Display 2 once, now
-                    lyrics_sig = _write_lyrics_sync(info, pos)
+                    # advance the last written anchor rather than reading `pos`
+                    # (which is 0/stale for a track with no known duration).
+                    cur = (lyr_anchor + (now - lyr_anchor_t)) \
+                        if lyr_anchor is not None else None
+                    lyrics_sig = _write_lyrics_sync(info, cur)
             if now >= next_probe:             # confirmed ISP outage? → 'down' glyph
                 next_probe = now + PROBE_SECONDS
                 reach = reachable()
