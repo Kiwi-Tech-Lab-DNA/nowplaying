@@ -84,6 +84,7 @@ FONT = {
     "8": ("111", "101", "111", "101", "111"),
     "9": ("111", "101", "111", "001", "111"),
     "'": ("1", "1", "0", "0", "0"),
+    ":": ("0", "1", "0", "1", "0"),   # used by the M:SS debug position overlay
     "-": ("000", "000", "111", "000", "000"),
     "!": ("1", "1", "1", "0", "1"),
     "?": ("110", "001", "010", "000", "010"),
@@ -161,7 +162,11 @@ def word_timeline(lines, *, duration=None, word_base=WORD_BASE,
         else:
             gap = final_line_span
         if gap <= 0:
-            continue                       # zero/negative window — skip
+            # real-world LRC carries duplicate (or decreasing) timestamps — e.g.
+            # overlapping/backing-vocal lines sharing one time. Don't drop the
+            # line: give it the capped natural window instead (the sort at the
+            # end keeps the result time-ordered either way).
+            gap = max_line_span
         durs = [max(min_word, word_base + sec_per_char * len(w)) for w in words]
         natural = sum(durs)
         budget = min(gap, max_line_span)
@@ -187,8 +192,14 @@ YRC_GAP = 1.2            # max seconds a word lingers past its sung end before t
 
 def is_yrc(text):
     """True if `text` is NetEase word-level 'yrc' (has inline per-word timing tags)
-    rather than line-level LRC — the format switch build_timeline uses."""
-    return bool(_YRC_WORD.search(text or ""))
+    rather than line-level LRC — the format switch build_timeline uses. A line
+    must carry BOTH the [startMs,durMs] line header and a word tag: an LRC lyric
+    whose *text* merely contains a "(12,34,0)"-shaped literal must not route the
+    whole file to the yrc parser (it would parse to garbage timing)."""
+    for ln in (text or "").splitlines():
+        if _YRC_LINE.match(ln) and _YRC_WORD.search(ln):
+            return True
+    return False
 
 
 def parse_yrc(text):
@@ -234,13 +245,17 @@ def build_timeline(lyrics, *, duration=None):
     return word_timeline(parse_lrc(lyrics), duration=duration)
 
 
-def word_at(timeline, t):
+def word_at(timeline, t, starts=None):
     """The word to show at position `t` seconds, or None if `t` falls in a gap
     (before the first word, between a line's last word and the next, or past the
-    end). `timeline` is word_timeline()'s output (sorted by start)."""
+    end). `timeline` is word_timeline()'s output (sorted by start). Callers on a
+    per-frame path should pass `starts` — the precomputed `[e[0] for e in
+    timeline]` — so a long timeline isn't rebuilt into a list every frame."""
     if t is None or not timeline:
         return None
-    i = bisect.bisect_right([e[0] for e in timeline], t) - 1
+    if starts is None:
+        starts = [e[0] for e in timeline]
+    i = bisect.bisect_right(starts, t) - 1
     if i < 0:
         return None
     start, end, word = timeline[i]
@@ -349,17 +364,22 @@ def render(word, *, w=WIDTH, h=HEIGHT, scale=None, color=COLOR, bg=BG,
 SYNC_FILE = "lyrics.json"
 
 
-def sync_payload(info, pos):
+def sync_payload(info, pos, written=None):
     """Build the lyrics-sync dict from an identify's `info` + track `pos` (seconds,
     or None if unknown). `info["lyrics"]` is the raw synced-LRC string the
     recognizer attached (or falsy → no lyrics, panel falls back to the spectrum).
-    Pure, so the format is unit-testable."""
+    `written` is the wall-clock epoch when `pos` was true (the daemon passes
+    time.time(); kept a parameter so this stays pure) — the panel adds the file's
+    age to `pos` on read, compensating the LAN-sync + poll latency that would
+    otherwise lag every word, and uses it to spot a re-identify that landed on
+    the same offset. Optional: an absent/None `written` reads as 0 latency."""
     info = info or {}
     return {
         "title": info.get("title"),
         "artist": info.get("artist"),
         "duration": info.get("duration"),
         "pos": pos,
+        "written": written,
         "lyrics": info.get("lyrics") or "",
     }
 
@@ -374,6 +394,8 @@ def save_sync(dirpath, payload):
         tmp = os.path.join(dirpath, SYNC_FILE + ".tmp")
         with open(tmp, "w") as f:
             json.dump(payload, f)
+            f.flush()
+            os.fsync(f.fileno())   # hard-power-cut safety; see np_store.save_recent
         os.replace(tmp, os.path.join(dirpath, SYNC_FILE))
         return True
     except (OSError, ValueError) as e:

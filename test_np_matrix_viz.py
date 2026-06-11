@@ -109,7 +109,49 @@ def test_matches_warp_with_custom_star_count():
         _check(levels, np_viz.STAR_MODE, t=0.6, nstars=nstars)
 
 
+def test_matches_field_modes_across_time():
+    # The ambiance family (16-35) is time-driven like 12-15, so the numpy twin must
+    # match the per-LED reference at arbitrary t, spectra, gain and brightness — and
+    # for the spectrum-sampling members (Sunburst/Oscilloscope/Mirror Bars) on a
+    # log-binned spectrum too. This is the byte-match the dual-backend design buys.
+    demo = np_viz.demo_spectrum()
+    cases = {"silent": [0.0] * np_viz.AUDIO_SZ,
+             "full": [1.0] * np_viz.AUDIO_SZ,
+             "demo": demo,
+             "log": np_viz.log_gravity(demo)}
+    for t in (0.0, 0.37, 1.5, 10.0, 123.456):
+        for mode in np_viz.FIELD_MODES:
+            for levels in cases.values():
+                _check(levels, mode, t=t)
+                _check(levels, mode, gain=2.0, brightness=0.4, t=t)
+
+
 def test_render_returns_bytes():
     levels = np_viz.demo_spectrum()
     out = np_matrix.VizRenderer(8).render(levels)
     assert isinstance(out, (bytes, bytearray))
+
+
+def test_matches_at_huge_t():
+    # The panel's t grows unbounded (days of uptime); sin argument-reduction is
+    # where the math.sin reference and numpy's SIMD paths would first disagree,
+    # and the hash amplifier (fract(sin(x)*43758)) magnifies any drift. One huge
+    # t over every time-driven mode pins it.
+    levels = np_viz.log_gravity(np_viz.demo_spectrum())
+    for mode in (*np_viz.SHAPE_MODES, np_viz.STAR_MODE, *np_viz.FIELD_MODES):
+        _check(levels, mode, t=1e5)
+
+
+def test_matches_at_non_default_geometry():
+    # Everything above runs the default 64x32, but w/h are parameters and config
+    # exposes rows/cols/chain — mode 11's centered block grid and the coarse/fine
+    # cell grids are exactly where a non-default size would diverge first. One
+    # representative from each render family at a chained-panel width.
+    levels = np_viz.log_gravity(np_viz.demo_spectrum())
+    w, h = 128, 32
+    for mode in (4, 8, 11, 13, np_viz.STAR_MODE, 16, 32):
+        ref = np_viz.render(levels, mode=mode, w=w, h=h, t=0.7)
+        got = np_matrix.VizRenderer(mode, w=w, h=h).render(levels, 0.7)
+        assert len(got) == len(ref) == w * h * 3
+        d = _max_diff(ref, got)
+        assert d <= 1, f"mode {mode} at {w}x{h}: max channel diff {d}"

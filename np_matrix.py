@@ -141,21 +141,27 @@ class SpectrumReader(threading.Thread):
 
     def run(self):
         levels = [0.0] * np_viz.AUDIO_SZ
-        while not self._stop:
-            freq = self.spec.read()
-            if freq is None:                       # mic stream ended/closed
+        # The finally guarantees _ended is set however this thread exits — without
+        # it an unexpected exception (e.g. an OSError off the mic pipe) would kill
+        # the thread silently and the render loop would paint the last levels
+        # forever, instead of seeing `ended` and exiting for systemd to restart.
+        try:
+            while not self._stop:
+                freq = self.spec.read()
+                if freq is None:                   # mic stream ended/closed
+                    return
+                levels = np_viz.log_gravity(freq, prev=levels,
+                                            min_bin=self.min_bin, max_bin=self.max_bin)
+                silent = self.gate.update(self.spec.last_rms) if self.gate else False
                 with self._lock:
-                    self._ended = True
-                return
-            levels = np_viz.log_gravity(freq, prev=levels,
-                                        min_bin=self.min_bin, max_bin=self.max_bin)
-            silent = self.gate.update(self.spec.last_rms) if self.gate else False
+                    self._levels = levels
+                    self._silent = silent
+                if self.debug:
+                    self._rms_max = max(self._rms_max, self.spec.last_rms)
+                    self._log_bands(levels)
+        finally:
             with self._lock:
-                self._levels = levels
-                self._silent = silent
-            if self.debug:
-                self._rms_max = max(self._rms_max, self.spec.last_rms)
-                self._log_bands(levels)
+                self._ended = True
 
     def _log_bands(self, levels):
         """Throttled calibration print (NP_VIZ_DEBUG / [visualizer] debug), watched
@@ -242,6 +248,57 @@ def _vseg_dist(np, px, py, ax, ay, bx, by):
     return np.sqrt((px - qx) ** 2 + (py - qy) ** 2)
 
 
+class _NumpyMath(np_viz.FieldMath):
+    """numpy backend for np_viz's field modes (16-35) — the vectorized twin of
+    np_viz._ScalarMath. The FieldMath-derived ops (fract/clamp/smoothstep/segdist…)
+    are shared; only the primitives below are rebound to whole-array numpy calls.
+    So np_viz._field_color renders a full frame in array ops yet stays byte-matched
+    to the per-LED scalar reference (test_np_matrix_viz pins it), with the mode's
+    visual math living in exactly one place (np_viz)."""
+
+    def __init__(self, np):
+        self.np = np
+
+    def sin(self, x):
+        return self.np.sin(x)
+
+    def cos(self, x):
+        return self.np.cos(x)
+
+    def sqrt(self, x):
+        return self.np.sqrt(x)
+
+    def floor(self, x):
+        return self.np.floor(x)
+
+    def exp(self, x):
+        return self.np.exp(x)
+
+    def abs(self, x):
+        return self.np.abs(x)
+
+    def atan2(self, y, x):
+        return self.np.arctan2(y, x)
+
+    def minimum(self, a, b):
+        return self.np.minimum(a, b)
+
+    def maximum(self, a, b):
+        return self.np.maximum(a, b)
+
+    def where(self, c, a, b):
+        return self.np.where(c, a, b)
+
+    def hsv(self, h, s, v):
+        return _vhsv2rgb(self.np, h, s, v)
+
+    def hash(self, x, y):
+        return _vhash(self.np, x, y)
+
+    def audio_read(self, lv, idx):
+        return _vaudio_read(self.np, lv, idx)
+
+
 class VizRenderer:
     """Vectorized numpy twin of np_viz.render for the live-panel hot path.
 
@@ -268,6 +325,7 @@ class VizRenderer:
         self.art0, self.art1 = art0, art1
         self.w, self.h = w, h
         self.nstars = nstars                        # mode-15 Warp field size (config)
+        self._fieldM = _NumpyMath(np)               # numpy backend for modes 16-35
         self._precompute()
 
     def _precompute(self):
@@ -322,6 +380,11 @@ class VizRenderer:
         bhue = v.BLOCK_HUE_LO + (v.BLOCK_HUE_HI - v.BLOCK_HUE_LO) * bt
         self.blk_cr, self.blk_cg, self.blk_cb = _vhsv2rgb(np, bhue, 1.0, 1.0)
 
+        # shared all-False mask for the full-panel modes (12-35) — they own every
+        # pixel, so `black` never varies; one precomputed array beats a fresh
+        # np.zeros per frame in the hot loop.
+        self.no_black = np.zeros((h, w), dtype=bool)
+
         # per-cell static noise/hue used by the fine + snake modes
         cx, cy = self.cx, self.cy
         self.fbin = _vhash(np, cx, cy)
@@ -337,17 +400,25 @@ class VizRenderer:
         drives the time-based shape modes 12-14; ignored by the audio-only modes."""
         np = self.np
         v = np_viz
-        lv = np.asarray(levels, dtype=float)
         g, mode, h, w = self.gain, self.mode, self.h, self.w
         ROWS = v.ROWS
+        # the full-panel modes (12-35) take `levels` raw; only the per-cell
+        # spectrum modes (1-11) sample the asarray copy, so skip it for the rest
+        full_panel = (mode in v.SHAPE_MODES or mode == v.STAR_MODE
+                      or mode in v.FIELD_MODES)
+        lv = None if full_panel else np.asarray(levels, dtype=float)
 
         if mode in v.SHAPE_MODES:                           # SCROLLING SHAPES 12-14
             R, G, B = self._render_shapes(np, v, levels, t)
-            black = np.zeros((h, w), dtype=bool)            # shapes own the whole panel
+            black = self.no_black                           # shapes own the whole panel
 
         elif mode == v.STAR_MODE:                           # WARP starfield (15)
             R, G, B = self._render_stars(np, v, levels, t)
-            black = np.zeros((h, w), dtype=bool)            # stars own the whole panel
+            black = self.no_black                           # stars own the whole panel
+
+        elif mode in v.FIELD_MODES:                         # AMBIANCE FIELD (16-35)
+            R, G, B = self._render_field(np, v, levels, t)
+            black = self.no_black                           # the field owns the whole panel
 
         elif mode in (1, 2, 3, 4):                          # COARSE BARS
             val = np.clip(_vaudio_read(np, lv, self.coarse_idx) * g, 0.0, 1.0)
@@ -480,6 +551,17 @@ class VizRenderer:
             G = G + wgt * s.col[1]
             B = B + wgt * s.col[2]
         return R, G, B
+
+    def _render_field(self, np, v, levels, t):
+        """Vectorized twin of np_viz's ambiance modes 16-35. There's no per-mode
+        code here at all: the visual math lives once in np_viz._field_color, written
+        branchlessly against a math backend (np_viz.FieldMath). We hand it the numpy
+        backend (self._fieldM) and the precomputed X/Y meshgrid, so the whole frame
+        is array ops while the per-LED scalar reference runs the identical source —
+        byte-matched by construction (test_np_matrix_viz pins it)."""
+        sc = v._field_scalars(levels, self.gain)            # same scalars as the reference
+        lv = np.asarray(levels, dtype=float)                # for the per-pixel spectrum modes
+        return v._field_color(self._fieldM, self.mode, self.X, self.Y, t, sc, lv)
 
     def _render_stars(self, np, v, levels, t):
         """Vectorized twin of np_viz's mode 15 (Warp). The whole starfield (head/tail
@@ -682,7 +764,9 @@ class VizControls:
             renderer = VizRenderer(rmode, gain=new["gain"],
                                    brightness=new["brightness"], w=self.w, h=self.h,
                                    nstars=self.nstars)
-            cover = CoverPalette(renderer) if rmode == 10 else None
+            # modes that color from the now-playing cover (Album Embers + Warp —
+            # both read art0/art1 per frame) get the palette poller; others drop it
+            cover = CoverPalette(renderer) if rmode in (10, np_viz.STAR_MODE) else None
             print(f"viz controls: mode -> {new['mode']} "
                   f"({np_control.mode_name(new['mode'])})")
         else:
@@ -754,12 +838,30 @@ class LyricsFace:
         self._song = None            # (title, artist) of the loaded timeline
         self._lrc = None             # raw LRC of the loaded timeline (lyrics can
                                      # arrive AFTER the track, via a bg fetch)
-        self._last_pos = None        # last `pos` seen in the file (re-anchor key)
+        self._last_write = None      # (pos, written) last seen (re-anchor key —
+                                     # `written` alone distinguishes a re-identify
+                                     # that landed on the same offset)
         self._timeline = []
+        self._starts = []            # timeline start times, built once per track,
+                                     # so word_at doesn't rebuild a 500-entry list
+                                     # every frame
         self._anchor_pos = None      # track position at the last fresh write…
         self._anchor_mono = 0.0      # …and the panel-monotonic time we saw it
         self._key = None             # render cache key (word, brightness)
         self._img = None
+
+    @staticmethod
+    def _write_age(payload):
+        """Seconds since the daemon wrote this payload, per its `written` wall
+        clock — the LAN-sync + poll latency the anchor must add back, or words
+        permanently lag by ~the sync interval. Clamped to [0, 30] so a skewed
+        wall clock between the two Pis degrades to the old (uncompensated)
+        behavior instead of throwing the words far off; 0 when `written` is
+        absent (an old-format file)."""
+        written = payload.get("written")
+        if not isinstance(written, (int, float)):
+            return 0.0
+        return min(max(time.time() - written, 0.0), 30.0)
 
     def _poll(self, now):
         if now < self._next_poll:
@@ -771,14 +873,17 @@ class LyricsFace:
         song = (payload.get("title"), payload.get("artist"))
         lrc = payload.get("lyrics") or ""
         pos = payload.get("pos")
+        anchor = None if pos is None else pos + self._write_age(payload)
+        write_key = (pos, payload.get("written"))
         if song != self._song or lrc != self._lrc:   # new track, or lyrics just
             self._song, self._lrc = song, lrc        # arrived for the same track →
             self._timeline = np_lyrics.build_timeline(  # (re)build the word timeline
                 lrc, duration=payload.get("duration"))  # (yrc word-level or LRC)
-            self._anchor_pos, self._anchor_mono = pos, now
-        elif pos != self._last_pos:             # same track re-identified → resync
-            self._anchor_pos, self._anchor_mono = pos, now
-        self._last_pos = pos
+            self._starts = [e[0] for e in self._timeline]
+            self._anchor_pos, self._anchor_mono = anchor, now
+        elif write_key != self._last_write:     # same track re-identified → resync
+            self._anchor_pos, self._anchor_mono = anchor, now
+        self._last_write = write_key
 
     def frame(self, now, levels, t, brightness):
         """PIL image for the lyrics face, or None when the track has no synced
@@ -792,7 +897,7 @@ class LyricsFace:
             return None                          # no lyrics → spectrum fallback
         pos = None if self._anchor_pos is None else \
             self._anchor_pos + (now - self._anchor_mono)
-        word = np_lyrics.word_at(self._timeline, pos)
+        word = np_lyrics.word_at(self._timeline, pos, starts=self._starts)
         if not word:                             # gap between lines → ribbon, not black
             img = self._ribbon(levels, t, brightness)
         else:
@@ -1037,8 +1142,9 @@ def _run_panel():
     renderer = VizRenderer(render_mode, gain=state["gain"],
                            brightness=state["brightness"],
                            w=cfg["cols"], h=cfg["rows"], nstars=cfg["stars"])
-    # Mode 10 alone tracks the now-playing cover's colors; no-op for other modes.
-    cover = CoverPalette(renderer) if render_mode == 10 else None
+    # Modes 10 (Album Embers) + 15 (Warp) color from the now-playing cover — both
+    # read art0/art1 per frame; every other mode skips the palette poller.
+    cover = CoverPalette(renderer) if render_mode in (10, np_viz.STAR_MODE) else None
     # Display 2's lyrics face: one word at a time, synced to the song (a separate
     # Pi's daemon writes the sync file; the LAN sync mirrors it here).
     lyricsface = LyricsFace(cfg["cols"], cfg["rows"], show_pos=cfg["lyrics_debug"])
@@ -1058,13 +1164,18 @@ def _run_panel():
                 break
             selected = controls.applied["mode"]    # selected mode (renderer.mode may
                                                    # be the lyrics fallback spectrum)
-            if selected == np_control.LYRICS_MODE:          # one-word lyrics face…
+            # The silence gate outranks every face, lyrics included: a room that
+            # has held quiet for clock_hold_seconds has no music for words to sync
+            # to (stale lyrics would keep extrapolating; the no-lyrics fallback
+            # would just twitch on the noise floor). A quiet passage inside a song
+            # can't trip this — the gate needs ~15s of sustained sub-floor level.
+            if selected == np_control.CLOCK_MODE or silent:     # clock face:
+                img = clockface.image(time.localtime(), renderer.brightness)  # selected, or silence-gated
+            elif selected == np_control.LYRICS_MODE:        # one-word lyrics face…
                 img = lyricsface.frame(t0, levels, t0 - start, renderer.brightness)
                 if img is None:                             # …no lyrics → spectrum
                     img = Image.frombytes("RGB", (cfg["cols"], cfg["rows"]),
                                           renderer.render(levels, t0 - start))
-            elif selected == np_control.CLOCK_MODE or silent:   # clock face:
-                img = clockface.image(time.localtime(), renderer.brightness)  # selected, or silence-gated
             else:
                 img = Image.frombytes("RGB", (cfg["cols"], cfg["rows"]),
                                       renderer.render(levels, t0 - start))

@@ -23,7 +23,6 @@ def test_clamp_fract_mix_smoothstep():
 
 
 def test_hsv2rgb_primaries():
-    assert np_viz.hsv2rgb(0.0, 1.0, 1.0) == (1.0, 1.0 * 0, 1.0 * 0) or True  # red-ish
     r, g, b = np_viz.hsv2rgb(0.0, 1.0, 1.0)
     assert r > 0.99 and g < 0.01 and b < 0.01                  # hue 0 -> red
     r, g, b = np_viz.hsv2rgb(1.0 / 3.0, 1.0, 1.0)
@@ -396,6 +395,46 @@ def test_warp_uses_cover_palette():
     # blue field should carry more blue than red; the fire field the reverse.
     assert sum(blue[2::3]) > sum(blue[0::3])
     assert sum(fire[0::3]) > sum(fire[2::3])
+
+
+# --- ambiance field family (modes 16-35): the time-driven shader modes ---------
+
+def test_field_modes_count_and_names():
+    # Exactly twenty new modes, numbered 16-35, each with a display name, all part
+    # of the one selectable mode table (so Display 1's stepper reaches them).
+    assert np_viz.FIELD_MODES == tuple(range(16, 36))
+    assert len(np_viz.FIELD_MODES) == 20
+    for m in np_viz.FIELD_MODES:
+        assert m in np_viz.MODE_NAMES and np_viz.MODE_NAMES[m]
+
+
+def test_field_modes_move_with_time_and_are_deterministic():
+    # Every ambiance mode is autonomous (the frame evolves over time on a fixed
+    # spectrum) yet deterministic at a fixed t — the same contract as 12-15.
+    levels = [0.7] * np_viz.AUDIO_SZ
+    for mode in np_viz.FIELD_MODES:
+        a = np_viz.render(levels, mode=mode, t=0.0)
+        b = np_viz.render(levels, mode=mode, t=2.0)
+        assert a != b, f"mode {mode} ({np_viz.MODE_NAMES[mode]}) did not move with t"
+        assert a == np_viz.render(levels, mode=mode, t=0.0)   # deterministic at fixed t
+
+
+def test_field_modes_default_t_is_zero():
+    # Omitting t must equal t=0.0 (existing callers/determinism unchanged).
+    levels = np_viz.demo_spectrum()
+    for mode in np_viz.FIELD_MODES:
+        assert np_viz.render(levels, mode=mode) == np_viz.render(levels, mode=mode, t=0.0)
+
+
+def test_field_modes_react_to_energy():
+    # A louder room lights each ambiance mode more than a quiet one (audio-reactive,
+    # not a fixed animation). Checked at a non-zero t so time-only modes still count.
+    quiet = [0.12] * np_viz.AUDIO_SZ
+    loud = [0.95] * np_viz.AUDIO_SZ
+    for mode in np_viz.FIELD_MODES:
+        assert sum(np_viz.render(loud, mode=mode, t=1.0)) > \
+            sum(np_viz.render(quiet, mode=mode, t=1.0)), \
+            f"mode {mode} ({np_viz.MODE_NAMES[mode]}) not energy-reactive"
 
 
 def test_demo_spectrum_range_and_length():

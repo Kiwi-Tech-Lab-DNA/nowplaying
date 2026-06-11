@@ -121,6 +121,15 @@ def test_is_yrc_detects_word_timing():
     assert not nl.is_yrc("")
 
 
+def test_is_yrc_not_fooled_by_tuple_shaped_lyric_text():
+    # an LRC lyric whose TEXT contains a "(12,34,0)x"-shaped literal must stay
+    # LRC — routing it to the yrc parser would yield garbage timing
+    lrc = "[00:10.00]counting (12,34,0)down the days\n[00:14.00]next line"
+    assert not nl.is_yrc(lrc)
+    tl = nl.build_timeline(lrc)
+    assert "days" in [w for _, _, w in tl]         # parsed as LRC words
+
+
 def test_parse_yrc_exact_word_timing():
     raw = nl.parse_yrc(YRC)
     assert [w for _, _, w in raw] == ["wants", "to", "bring", "me", "down"]
@@ -168,6 +177,32 @@ def test_word_at_gaps_return_none():
     assert nl.word_at(tl, 6.0) is None         # past the end (end is exclusive)
     assert nl.word_at(tl, None) is None
     assert nl.word_at([], 1.0) is None
+
+
+def test_word_at_precomputed_starts_matches():
+    # the per-frame caller passes a cached starts list — same answers as without
+    tl = [(1.0, 2.0, "hi"), (2.0, 3.0, "yo"), (5.0, 6.0, "bye")]
+    starts = [e[0] for e in tl]
+    for t in (0.0, 1.5, 2.0, 4.0, 5.5, 7.0):
+        assert nl.word_at(tl, t, starts=starts) == nl.word_at(tl, t)
+
+
+def test_duplicate_line_timestamps_keep_both_lines():
+    # real-world LRC: overlapping/backing-vocal lines share one timestamp; the
+    # first line used to be silently dropped (gap <= 0)
+    tl = nl.word_timeline(nl.parse_lrc("[00:10.00]first line\n[00:10.00]second one\n"))
+    words = [w for _, _, w in tl]
+    assert "first" in words and "second" in words
+
+
+def test_yrc_min_word_floor_overlap_next_word_wins_at_its_start():
+    # two words 0.05s apart: the first gets floored to MIN_WORD and overlaps the
+    # second's start — the SECOND must show at its own start time (bisect_right
+    # picks the later entry), pinning that accident as the contract
+    txt = "[0,500](0,50,0)be(50,300,0)cause\n"
+    tl = nl.word_timeline_yrc(txt)
+    assert tl[0][1] > tl[1][0]                     # the floor created an overlap
+    assert nl.word_at(tl, 0.06) == "cause"         # later word wins at its start
 
 
 # --- render -----------------------------------------------------------------
@@ -246,9 +281,11 @@ def test_too_long_word_still_draws_at_scale_one():
 
 def test_sync_payload_shape():
     info = {"title": "T", "artist": "A", "duration": 200, "lyrics": "[00:01]hi"}
-    p = nl.sync_payload(info, 12.5)
+    p = nl.sync_payload(info, 12.5, written=1000.0)
     assert p == {"title": "T", "artist": "A", "duration": 200,
-                 "pos": 12.5, "lyrics": "[00:01]hi"}
+                 "pos": 12.5, "written": 1000.0, "lyrics": "[00:01]hi"}
+    # `written` is optional (an old-format writer) — reads as None, not missing
+    assert nl.sync_payload(info, 12.5)["written"] is None
 
 
 def test_sync_payload_missing_lyrics_is_empty_string():

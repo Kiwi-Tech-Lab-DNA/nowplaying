@@ -524,7 +524,375 @@ def _star_pixel(x, y, stars):
     return (racc, gacc, bacc)
 
 
-def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h, field=None):
+# --- field modes (16-35): the "ambiance" family ------------------------------
+# Twenty smooth, full-panel, time-driven shader-style modes (kaleidoscopes,
+# tunnels, auroras, lava lamps, plasma, synthwave, ripples, …). They share a
+# single trick that keeps the pure reference and the numpy twin in byte-lockstep
+# with ZERO duplicated visual code: each mode is written ONCE as a *branchless*
+# function of an abstract math object `M`. np_viz drives it with a scalar M
+# (stdlib `math`, looping per-LED — the reference the tests pin); np_matrix drives
+# the SAME function with a numpy M (whole-array ops — the fast panel path). Only
+# the sin/cos/sqrt backend differs (math vs numpy, agreeing to ~1e-13), so the two
+# frames match to within the ±1/255 the equivalence test allows. See FieldMath.
+#
+# Because there is no Python `if` on pixel coordinates (numpy can't branch per
+# element), every spatial choice goes through `M.where(cond, a, b)` — which is a
+# scalar ternary in the reference and `np.where` in the twin — and every divisor is
+# floored away from zero, so the unselected branch stays finite and identical too.
+
+class FieldMath:
+    """Backend-agnostic math used by the field modes (16-35). Subclasses bind the
+    primitives (`sin`, `where`, `hsv`, …) to either stdlib `math` (the scalar
+    reference, _ScalarMath here) or numpy (the vectorized twin, np_matrix._NumpyMath);
+    the derived ops below are written once and work in both worlds, which is what
+    lets every mode be authored a single time and still match byte-for-byte."""
+    pi = math.pi
+
+    def fract(self, x):
+        return x - self.floor(x)
+
+    def clamp(self, x, lo, hi):
+        return self.minimum(self.maximum(x, lo), hi)
+
+    def mix(self, a, b, t):
+        return a + (b - a) * t
+
+    def smoothstep(self, e0, e1, x):
+        # Guard the e0 == e1 degenerate case the same way in both backends —
+        # without it the scalar reference raises ZeroDivisionError where numpy
+        # would return inf, the exact asymmetry FieldMath exists to prevent.
+        # `where` keeps it branchless so array-valued edges work too; a non-zero
+        # span is passed through bit-identically.
+        span = e1 - e0
+        span = span + self.where(span == 0.0, 1e-12, 0.0)
+        t = self.clamp((x - e0) / span, 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    def length(self, x, y):
+        return self.sqrt(x * x + y * y)
+
+    def segdist(self, px, py, ax, ay, bx, by):
+        """Distance from (px,py) to segment (ax,ay)-(bx,by); endpoints scalar, the
+        point may be an array. The denominator is floored so a zero-length segment
+        is finite and identical in both backends."""
+        vx, vy = bx - ax, by - ay
+        vv = self.maximum(vx * vx + vy * vy, 1e-9)
+        tt = self.clamp(((px - ax) * vx + (py - ay) * vy) / vv, 0.0, 1.0)
+        return self.length(px - (ax + tt * vx), py - (ay + tt * vy))
+
+
+class _ScalarMath(FieldMath):
+    """Scalar backend (stdlib math) — the per-LED reference the tests pin."""
+    sin = staticmethod(math.sin)
+    cos = staticmethod(math.cos)
+    sqrt = staticmethod(math.sqrt)
+    floor = staticmethod(math.floor)
+    exp = staticmethod(math.exp)
+
+    def abs(self, x):
+        return x if x >= 0.0 else -x
+
+    def atan2(self, y, x):
+        return math.atan2(y, x)
+
+    def minimum(self, a, b):
+        return a if a < b else b
+
+    def maximum(self, a, b):
+        return a if a > b else b
+
+    def where(self, c, a, b):
+        return a if c else b
+
+    def hsv(self, h, s, v):
+        return hsv2rgb(h, s, v)
+
+    def hash(self, x, y):
+        return _hash(x, y)
+
+    def audio_read(self, lv, idx):
+        return audio_read(lv, idx)
+
+
+_SCALAR_M = _ScalarMath()
+
+FieldSc = collections.namedtuple("FieldSc", "bass low mid treble energy")
+
+
+def _field_scalars(levels, gain):
+    """The handful of audio scalars every field mode reacts to, sampled ONCE per
+    frame (not per pixel): bass / low / mid / treble taps plus a broadband energy.
+    Computed from the same pure audio_read in both the reference and the twin, so
+    they're byte-identical there and the only per-pixel difference is the math
+    backend. All clamped 0..1 after `gain`."""
+    g = gain
+    bass = _clamp(audio_read(levels, 0.02) * g, 0.0, 1.0)
+    low = _clamp(audio_read(levels, 0.10) * g, 0.0, 1.0)
+    mid = _clamp(audio_read(levels, 0.35) * g, 0.0, 1.0)
+    treble = _clamp(audio_read(levels, 0.68) * g, 0.0, 1.0)
+    energy = _clamp((audio_read(levels, 0.05) + audio_read(levels, 0.20) +
+                     audio_read(levels, 0.40) + audio_read(levels, 0.60))
+                    * 0.25 * g, 0.0, 1.0)
+    return FieldSc(bass, low, mid, treble, energy)
+
+
+# Field-mode numbers (16-35). Kept as one tuple so np_control's selectable range,
+# the renderers, and the tests all agree on which modes use the field pipeline.
+FIELD_MODE_NAMES = {
+    16: "Kaleidoscope", 17: "Tunnel", 18: "Ripples", 19: "Aurora",
+    20: "Lava Lamp", 21: "Spiral", 22: "Sunburst", 23: "Oscilloscope",
+    24: "Moire", 25: "Wormhole", 26: "Plasma Storm", 27: "Starlit",
+    28: "Color Rain", 29: "Pulse Rings", 30: "Vortex", 31: "Mandala",
+    32: "Checker Warp", 33: "Synthwave", 34: "Comets", 35: "Mirror Bars",
+}
+FIELD_MODES = tuple(sorted(FIELD_MODE_NAMES))
+MODE_NAMES.update(FIELD_MODE_NAMES)          # 16-35 join the selectable mode table
+TWO_PI = 2.0 * math.pi
+
+
+def _field_color(M, mode, x, y, t, sc, levels):
+    """The 20 ambiance modes, authored once for both backends (see FieldMath).
+
+    `x,y` are canvas coords (y up), scalar in the reference / arrays in the twin;
+    `sc` is the per-frame FieldSc; `levels` is the spectrum (only the spectrum
+    modes 22/23/35 sample it per pixel, via M.audio_read). Returns a raw (r,g,b)
+    tuple (0..1-ish, clamped by the caller). Pure and branchless."""
+    bass, low, mid, treble, energy = sc.bass, sc.low, sc.mid, sc.treble, sc.energy
+    cx, cy = WIDTH * 0.5, HEIGHT * 0.5            # panel center (32, 16)
+    dx, dy = (x - cx) / 16.0, (y - cy) / 16.0     # normalized: |dx|<=2, |dy|<=1
+    r = M.length(dx, dy)
+    ang = M.atan2(dy, dx)
+    a01 = ang / TWO_PI + 0.5                       # angle in 0..1
+
+    if mode == 16:                                 # KALEIDOSCOPE
+        seg = 6.0
+        wedge = M.abs(M.fract(a01 * seg) - 0.5) * 2.0      # mirrored wedge 0..1
+        v1 = M.sin(r * 9.0 - t * 2.0 + bass * 6.0)
+        v2 = M.sin(wedge * 16.0 + t * 1.3)
+        inten = M.clamp((0.5 + 0.5 * v1) * (0.5 + 0.5 * v2) *
+                        (0.35 + 0.85 * energy), 0.0, 1.0)
+        hue = M.fract(wedge * 0.5 + r * 0.22 + t * 0.04)
+        return M.hsv(hue, 0.9, inten)
+
+    if mode == 17:                                 # TUNNEL
+        rr = r + 0.15
+        v = M.fract(0.5 / rr + t * 0.7)            # rings rushing inward
+        shade = 0.30 + 0.70 * v                    # far rings dim, near bright
+        hue = M.fract(v + a01 * 0.4 + t * 0.05)
+        bright = M.clamp(shade * (0.45 + 0.7 * energy), 0.0, 1.0)
+        return M.hsv(hue, 0.85, bright)
+
+    if mode == 18:                                 # RIPPLES (water)
+        wave = M.sin(r * 13.0 - t * 4.0)
+        wave2 = M.sin(r * 6.0 - t * 2.0 + bass * 5.0)
+        inten = M.clamp((0.5 + 0.5 * wave) * (0.4 + 0.95 * energy) +
+                        0.12 * (0.5 + 0.5 * wave2), 0.0, 1.0)
+        hue = M.fract(0.55 + r * 0.08 - t * 0.03 + bass * 0.12)   # cyan/blue
+        return M.hsv(hue, 0.7, inten)
+
+    if mode == 19:                                 # AURORA (vertical curtains)
+        yn = y / (HEIGHT - 1.0)
+        flow = M.sin(x * 0.20 + t * 0.6) + M.sin(x * 0.07 - t * 0.35)
+        center = 0.5 + 0.18 * flow + 0.16 * mid * M.sin(x * 0.42 + t * 1.3)
+        d = yn - center
+        band = M.exp(-(d * d) / 0.02)
+        rays = 0.6 + 0.4 * M.sin(x * 1.7 + t * 0.9)
+        inten = M.clamp((0.45 + 0.8 * energy) * band * rays, 0.0, 1.0)
+        hue = M.fract(0.34 + 0.18 * M.sin(x * 0.1 + t * 0.2) + yn * 0.18)
+        return M.hsv(hue, 0.8, inten)
+
+    if mode == 20:                                 # LAVA LAMP (metaballs)
+        f = 0.0
+        for k in range(5):
+            fk = float(k)
+            bx = cx + 22.0 * M.sin(t * 0.3 + fk * 1.7)
+            by = cy + 12.0 * M.sin(t * 0.21 + fk * 2.3 + 1.0)
+            f = f + 26.0 / ((x - bx) ** 2 + (y - by) ** 2 + 12.0)
+        blob = M.smoothstep(0.8, 1.5, f * (0.7 + 0.7 * bass))
+        hue = M.fract(0.02 + 0.10 * f + t * 0.02)              # red->orange->yellow
+        return M.hsv(hue, 0.85, M.clamp(blob * (0.5 + 0.6 * energy) + 0.04, 0.0, 1.0))
+
+    if mode == 21:                                 # SPIRAL (galaxy arms)
+        spiral = 0.5 + 0.5 * M.sin(ang * 2.0 - r * 5.0 + t * 1.5 + bass * 3.0)
+        inten = M.clamp(spiral * spiral * (0.4 + 0.95 * energy), 0.0, 1.0)
+        hue = M.fract(a01 + r * 0.1 + t * 0.05)
+        core = M.exp(-(r * r) / 0.06)                          # bright galactic core
+        rgb = M.hsv(hue, 0.85, inten)
+        return (rgb[0] + core, rgb[1] + core * 0.9, rgb[2] + core)
+
+    if mode == 22:                                 # SUNBURST (radial spectrum)
+        idx = M.abs(a01 * 2.0 - 1.0)               # angle -> spectrum index (mirrored)
+        amp = M.clamp(M.audio_read(levels, idx), 0.0, 1.0)
+        reach = 0.15 + amp * 1.7
+        lit = M.smoothstep(0.0, 0.14, reach - r)
+        tip = M.smoothstep(0.13, 0.0, M.abs(r - reach)) * amp
+        hue = M.fract(idx * 0.66 + t * 0.05)
+        rgb = M.hsv(hue, 1.0, lit * (0.45 + 0.55 * amp))
+        return (rgb[0] + tip, rgb[1] + tip, rgb[2] + tip)
+
+    if mode == 23:                                 # OSCILLOSCOPE (neon waveform)
+        amp = 0.2 + 0.8 * M.clamp(M.audio_read(levels, M.fract(x / WIDTH)), 0.0, 1.0)
+        carrier = M.sin(x * 0.5 + t * 5.0)
+        yc = cy + carrier * amp * (HEIGHT * 0.45)
+        glow = M.clamp(1.0 - M.abs(y - yc) / 2.2, 0.0, 1.0)
+        glow = glow * glow
+        hue = M.fract(x / WIDTH * 0.7 + t * 0.1)
+        return M.hsv(hue, 0.9, glow * (0.55 + 0.6 * energy))
+
+    if mode == 24:                                 # MOIRE (interference)
+        off = 10.0 * M.sin(t * 0.4)
+        r1 = M.length(x - (cx - off), y - cy)
+        r2 = M.length(x - (cx + off), y - cy)
+        w = M.sin(r1 * 1.2 - t * 2.0) + M.sin(r2 * 1.2 + t * 2.0)
+        s = 0.5 + 0.25 * w
+        inten = M.clamp(s * s * (0.4 + 0.95 * energy), 0.0, 1.0)
+        hue = M.fract(0.6 + 0.1 * w + t * 0.05 + bass * 0.12)
+        return M.hsv(hue, 0.8, inten)
+
+    if mode == 25:                                 # WORMHOLE (spiral tunnel)
+        v = M.fract(0.6 / (r + 0.2) + t * 0.5)
+        swirl = 0.5 + 0.5 * M.sin(ang * 4.0 + 8.0 / (r + 0.2) - t * 2.0)
+        hue = M.fract(v + swirl * 0.2 + t * 0.05)
+        bright = M.clamp(swirl * (0.35 + 0.65 * v) * (0.5 + 0.7 * energy), 0.0, 1.0)
+        return M.hsv(hue, 0.85, bright)
+
+    if mode == 26:                                 # PLASMA STORM (multi-octave)
+        px, py = x / WIDTH, y / HEIGHT
+        v = M.sin(px * 9.0 + t)
+        v = v + M.sin(px * 7.0 + py * 5.0 + t * 1.3)
+        v = v + M.sin(M.length(px - 0.5, py - 0.5) * 16.0 - t * 2.0 + bass * 5.0)
+        v = v + M.sin(py * 8.0 - t * 0.7)
+        v = v * 0.25
+        hue = M.fract(0.5 + 0.5 * v + t * 0.03 + mid * 0.2)
+        val = M.clamp((0.5 + 0.5 * M.sin(v * 3.14159 + bass * 3.0)) *
+                      (0.55 + 0.6 * energy), 0.0, 1.0)
+        return M.hsv(hue, 0.9, val)
+
+    if mode == 27:                                 # STARLIT (twinkle field)
+        ix, iy = M.floor(x), M.floor(y)
+        hv = M.hash(ix, iy)
+        thr = 0.93 - 0.12 * energy                 # louder room -> more stars
+        starness = M.smoothstep(thr, thr + 0.03, hv)
+        phase = M.hash(ix + 3.0, iy + 7.0) * TWO_PI
+        twinkle = 0.4 + 0.6 * (0.5 + 0.5 * M.sin(t * 3.0 + phase))
+        hue = M.fract(0.55 + 0.35 * M.hash(ix + 5.0, iy + 1.0))   # blue-white
+        bri = M.clamp(starness * twinkle * (0.5 + 0.7 * energy), 0.0, 1.0)
+        return M.hsv(hue, 0.55, bri)
+
+    if mode == 28:                                 # COLOR RAIN (falling streaks)
+        col = M.floor(x)
+        sp = 0.5 + M.hash(col, 1.0) * 1.6
+        fallpos = M.fract(t * sp * 0.20 + M.hash(col, 9.0)) * 1.3
+        yt = y / HEIGHT
+        head = 1.0 - fallpos                       # head travels top -> bottom
+        dist = head - yt                           # >0 below head = the trail
+        trail = M.smoothstep(0.0, 1.0, 1.0 - dist / 0.45) * M.where(dist >= 0.0, 1.0, 0.0)
+        hue = M.fract(M.hash(col, 3.0))
+        bri = M.clamp(trail * (0.4 + 0.8 * energy), 0.0, 1.0)
+        whead = M.smoothstep(0.06, 0.0, M.abs(dist)) * 0.8
+        rgb = M.hsv(hue, 0.85, bri)
+        return (rgb[0] + whead, rgb[1] + whead, rgb[2] + whead)
+
+    if mode == 29:                                 # PULSE RINGS (expanding on beat)
+        total = 0.0
+        for k in range(3):
+            rk = M.fract(t * 0.4 - float(k) * 0.333) * 2.3
+            total = total + (M.smoothstep(0.13, 0.0, M.abs(r - rk)) *
+                             (1.0 - rk / 2.3))
+        inten = M.clamp(total * (0.45 + 1.1 * bass + 0.3 * energy), 0.0, 1.0)
+        hue = M.fract(0.6 + r * 0.15 + t * 0.1)
+        return M.hsv(hue, 0.8, inten)
+
+    if mode == 30:                                 # VORTEX (swirl)
+        a = ang + 2.5 / (r + 0.4) + t * 1.2
+        spokes = 0.5 + 0.5 * M.sin(a * 5.0)
+        rings = 0.5 + 0.5 * M.sin(r * 8.0 - t * 2.0)
+        inten = M.clamp(spokes * (0.4 + 0.7 * rings) * (0.4 + 0.95 * energy), 0.0, 1.0)
+        hue = M.fract(a / TWO_PI * 0.2 + r * 0.1 + t * 0.05 + bass * 0.1)
+        return M.hsv(hue, 0.9, inten)
+
+    if mode == 31:                                 # MANDALA (high symmetry lace)
+        wedge = M.abs(M.fract(a01 * 12.0) - 0.5) * 2.0
+        petal = 0.5 + 0.5 * M.sin(r * 9.0 - t * 1.5)
+        lace = 0.5 + 0.5 * M.sin(wedge * 8.0 + r * 4.0)
+        ring = 0.5 + 0.5 * M.sin(r * 16.0 - t + bass * 4.0)
+        inten = M.clamp(petal * lace * (0.5 + 0.7 * ring) *
+                        (0.4 + 0.85 * energy), 0.0, 1.0)
+        hue = M.fract(r * 0.25 + wedge * 0.15 + t * 0.03)
+        return M.hsv(hue, 0.9, inten)
+
+    if mode == 32:                                 # CHECKER WARP
+        scale = 4.0 * (1.0 - 0.3 * bass)
+        wx = x + 4.0 * M.sin(y * 0.2 + t)
+        wy = y + 4.0 * M.sin(x * 0.2 - t)
+        cxi, cyi = M.floor(wx / scale), M.floor(wy / scale)
+        p = cxi + cyi
+        parity = p - 2.0 * M.floor(p * 0.5)        # p mod 2 (0 or 1)
+        hue = M.fract(cxi * 0.13 + cyi * 0.07 + t * 0.05)
+        bright = M.clamp((0.25 + 0.75 * parity) * (0.4 + 0.9 * energy), 0.0, 1.0)
+        return M.hsv(hue, 0.85, bright)
+
+    if mode == 33:                                 # SYNTHWAVE (neon grid + sun)
+        is_ground = y < cy
+        # ground: receding neon grid below the horizon
+        dh = M.maximum(cy - y, 0.0) + 1.0
+        persp = 8.0 / dh
+        scroll = t * 1.5 * (1.0 + bass)
+        fh = M.fract(persp * 1.5 - scroll)
+        hl = M.smoothstep(0.09, 0.0, M.minimum(fh, 1.0 - fh))
+        fv = M.fract((x - cx) * persp * 0.07)
+        vl = M.smoothstep(0.09, 0.0, M.minimum(fv, 1.0 - fv))
+        grid = M.maximum(hl, vl) * (0.5 + 0.7 * energy)
+        gr = M.hsv(M.fract(0.83 + dh * 0.01 + t * 0.02), 0.9, M.clamp(grid, 0.0, 1.0))
+        # sky: a banded synthwave sun
+        sy = cy + 8.0
+        sr = M.length(x - cx, y - sy)
+        body = M.smoothstep(11.0 + 2.0 * bass, 9.0 + 2.0 * bass, sr)
+        stripe = M.smoothstep(0.5, 0.2, M.abs(M.fract(y * 0.5) - 0.5))
+        sun = body * M.maximum(stripe, M.where(y - sy > 0.0, 1.0, 0.0))
+        shue = M.fract(0.95 - (y - sy) * 0.02)     # pink top -> orange bottom
+        sc_ = M.hsv(shue, 0.95, M.clamp(sun, 0.0, 1.0))
+        sky = M.hsv(0.78, 0.7, 0.04 + 0.06 * (y / HEIGHT))   # faint purple sky
+        skyR = M.maximum(sc_[0], sky[0])
+        skyG = M.maximum(sc_[1], sky[1])
+        skyB = M.maximum(sc_[2], sky[2])
+        return (M.where(is_ground, gr[0], skyR),
+                M.where(is_ground, gr[1], skyG),
+                M.where(is_ground, gr[2], skyB))
+
+    if mode == 34:                                 # COMETS (orbiting + trails)
+        accR = accG = accB = 0.0
+        for k in range(6):
+            fk = float(k)
+            angk = t * (0.5 + 0.18 * fk) + fk * 1.7
+            orx, ory = 8.0 + fk * 3.0, 6.0 + fk * 2.0
+            hx, hy = cx + M.cos(angk) * orx, cy + M.sin(angk) * ory
+            L = 4.0 + 7.0 * bass
+            tx, ty = hx + M.sin(angk) * L, hy - M.cos(angk) * L   # tail trails behind
+            d = M.segdist(x, y, tx, ty, hx, hy)
+            glow = M.smoothstep(1.6, 0.0, d)
+            head = M.smoothstep(2.2, 0.0, M.length(x - hx, y - hy))
+            hue = M.fract(fk / 6.0 + t * 0.05)
+            ck = M.hsv(hue, 0.85, 1.0)
+            w = glow * 0.55 + head
+            accR = accR + w * ck[0]
+            accG = accG + w * ck[1]
+            accB = accB + w * ck[2]
+        bri = 0.5 + 0.7 * energy
+        return (accR * bri, accG * bri, accB * bri)
+
+    # mode == 35:                                  MIRROR BARS (mirrored EQ)
+    colx = M.fract(x / WIDTH)
+    amp = M.clamp(M.audio_read(levels, colx), 0.0, 1.0)
+    d = M.abs(y - cy) / (HEIGHT * 0.5)             # 0 center .. 1 edge
+    lit = M.smoothstep(0.0, 0.06, amp - d)
+    tip = M.smoothstep(0.07, 0.0, M.abs(amp - d)) * amp
+    hue = M.fract(colx * 0.8 + t * 0.05)
+    rgb = M.hsv(hue, 1.0, lit * (0.5 + 0.5 * amp))
+    return (rgb[0] + tip, rgb[1] + tip, rgb[2] + tip)
+
+
+def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h, field=None, t=0.0):
     """Color (0..1 floats) of the fragment at canvas coord (x,y), y up.
 
     A near-line-for-line port of 1.frag's main(); `brightness` folds in the
@@ -541,6 +909,9 @@ def _shade(mode, x, y, levels, gain, brightness, art0, art1, w, h, field=None):
         return emit(_shape_pixel(mode, x, y, field or ()))
     if mode == STAR_MODE:
         return emit(_star_pixel(x, y, field or ()))
+    # MODES 16-35: the ambiance field family (one branchless function, both backends).
+    if mode in FIELD_MODES:
+        return emit(_field_color(_SCALAR_M, mode, x, y, t, field, levels))
 
     cell_w = w / COLS
     cell_h = h / ROWS
@@ -672,16 +1043,18 @@ def render(levels, mode=MODE_DEFAULT, gain=1.0, brightness=1.0,
     drops straight into a PIL Image or rgb-matrix SetImage). Bars grow upward,
     so the framebuffer is vertically flipped relative to the shader's y-up.
 
-    `t` (seconds) drives the time-based modes 12-14 (the scrolling-shape family)
-    and 15 (the Warp starfield); it's ignored by the audio-only modes 1-11, so it
-    defaults to 0.0 and leaves every existing caller/test unchanged. render stays a
-    pure function of (levels, t).
+    `t` (seconds) drives the time-based modes 12-14 (the scrolling-shape family),
+    15 (the Warp starfield) and 16-35 (the ambiance field family); it's ignored by
+    the audio-only modes 1-11, so it defaults to 0.0 and leaves every existing
+    caller/test unchanged. render stays a pure function of (levels, t).
     """
     buf = bytearray(w * h * 3)
     if mode in SHAPE_MODES:
         field = _shapes(mode, t, levels, gain)
     elif mode == STAR_MODE:
         field = _stars(t, levels, gain, art0, art1, nstars)
+    elif mode in FIELD_MODES:
+        field = _field_scalars(levels, gain)      # audio scalars, sampled once/frame
     else:
         field = None
     for py in range(h):
@@ -689,7 +1062,7 @@ def render(levels, mode=MODE_DEFAULT, gain=1.0, brightness=1.0,
         base = py * w * 3
         for px in range(w):
             r, g, b = _shade(mode, px + 0.5, y, levels, gain, brightness,
-                             art0, art1, w, h, field)
+                             art0, art1, w, h, field, t)
             i = base + px * 3
             buf[i] = int(_clamp(r, 0.0, 1.0) * 255.0 + 0.5)
             buf[i + 1] = int(_clamp(g, 0.0, 1.0) * 255.0 + 0.5)
