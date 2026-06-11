@@ -78,7 +78,7 @@ silence = false       # default false
 # redeploy won't change the live panel until that file is removed. The values here
 # are the shipped defaults for a box that's never been touched. (Step/range live as
 # np_control constants: gain 0.25..4.0 by 0.25, brightness 0.1..1.0 by 0.1.)
-mode = 15             # 0..16; 0 = Clock, 1..15 viz (10=Album Embers, 11=Block Spectrum, 12-14=scrolling shapes, 15=Warp), 16=Lyrics. default 8
+mode = 15             # 0..36; 0 = Clock, 1..35 viz (10=Album Embers, 11=Block Spectrum, 12-14=scrolling shapes, 15=Warp, 16-35=ambiance fields), 36=Lyrics (always the slot past the last viz mode). default 8
 gain = 1.0            # spectrum amplification = "mic sensitivity" on the UI. default 1.0
 brightness = 1.0      # software dim of the rendered colors, 0..1. default 1.0
 fps = 30.0            # render/redraw cap. default 30
@@ -106,17 +106,17 @@ clock_blink = true        # blink the colon once per second. default true
 # changes; lower it if the clock is slow to appear, raise it if it shows over music.
 clock_rms = 700           # default 300 (np_silence.SILENCE_RMS)
 clock_hold_seconds = 15   # sustained quiet before the clock takes over. default 15
-# --- lyrics mode (mode 16) -------------------------------------------------------
-# Mode 16 "Lyrics" flashes the song's words one at a time, synced to the music (it
-# needs synced lyrics, fetched from LRCLIB by the main Pi and pushed over the LAN
-# sync). When a track has NO synced lyrics — instrumental, obscure, or LRCLIB miss
-# — the panel shows this spectrum mode instead. Must be a real viz mode (1..15); a
+# --- lyrics mode (mode 36 — always the slot past the last viz mode) ---------------
+# "Lyrics" flashes the song's words one at a time, synced to the music (it needs
+# synced lyrics, fetched NetEase-then-LRCLIB by the main Pi and pushed over the LAN
+# sync). When a track has NO synced lyrics — instrumental, obscure, or a lookup miss
+# — the panel shows this spectrum mode instead. Must be a real viz mode (1..35); a
 # clock/lyrics value falls back to the viz default (8).
 lyrics_fallback_mode = 8  # spectrum shown when the track has no lyrics. default 8
 # Debug overlay: stamp the panel's believed song position (M:SS) tiny in the
 # corner of the lyrics face, to confirm the panel's clock tracks the song / main
 # Pi. Turn off once verified. (NP_LYRICS_DEBUG=1 also forces it on.)
-lyrics_debug = true       # default false
+lyrics_debug = false      # default false
 # --- spectrum reactive range (which frequencies move the panel) -------------
 # The panel's columns are log-spread over the [min_hz, max_hz] band of the mic
 # spectrum. Real room music has almost no energy above a few kHz, so spreading

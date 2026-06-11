@@ -10,6 +10,10 @@ Wants=network-online.target
 # (/home/doug/.local/share/nowplaying) which doug owns, and uses doug's ssh key to
 # pull from the main Pi. The viz process (root, HOME=/home/doug) reads the same dir.
 User=doug
+# Private dir under /run for the ssh ControlMaster socket: a system service has
+# no XDG_RUNTIME_DIR, and the script's /tmp fallback would put a predictable
+# socket path under a world-writable parent.
+RuntimeDirectory=np-sync
 ExecStart=/home/doug/now-playing/nowplaying-sync.sh
 Restart=always
 RestartSec=3

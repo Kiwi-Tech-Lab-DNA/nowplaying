@@ -33,8 +33,10 @@ echo "==> [1/6] apt deps (system site packages for the venv + capture tools)"
 
 echo "==> [2/6] code -> ~/now-playing/"
 "${SSH[@]}" "$HOST" 'mkdir -p ~/now-playing/assets'
-"${SCP[@]}" np_progress.py np_setup.py np_display.py np_show.py np_splash.py \
-            recognizer.py nowplaying.py requirements.txt \
+# Same glob as deploy.sh — every non-test module plus config.toml. NEVER go back
+# to a hand-list here: the old one silently rotted ~14 modules behind the daemon's
+# imports, so a fresh provision booted straight into an ImportError crash-loop.
+"${SCP[@]}" $(ls *.py | grep -v '^test_') config.toml requirements.txt \
             systemd/nowplaying-prep.sh systemd/clean-nm-keyfiles.sh "$HOST:~/now-playing/"
 "${SCP[@]}" assets/wifi.png assets/wifi-off.png assets/eth.png "$HOST:~/now-playing/assets/"
 "${SSH[@]}" "$HOST" 'chmod +x ~/now-playing/nowplaying-prep.sh ~/now-playing/clean-nm-keyfiles.sh'
@@ -47,13 +49,22 @@ echo "==> [4/6] systemd units (prep + splash + app + visualizer + keyfile cleanu
 "${SCP[@]}" systemd/nowplaying-prep.service systemd/nowplaying-splash.service \
             systemd/nowplaying.service systemd/nowplaying-viz.service \
             systemd/nm-keyfile-cleanup.service asound.conf "$HOST:/tmp/"
+# nowplaying-viz is installed but DELIBERATELY NOT ENABLED: this script has never
+# copied the viz code or built rgbmatrix (that's provision-viz.sh, on the panel
+# Pi), so enabling it here just crash-loops — and worse, deploy.sh's viz-restart
+# guard keys on `is-enabled`, so an enabled-but-broken viz on the main Pi gets
+# STARTED by the first deploy and steals the single-client BRIO mic from the
+# recognizer (the documented viz-on-main-pi-starves-mic incident). A future
+# single-Pi build enables it by hand after installing the viz stack. The explicit
+# `disable` heals boxes provisioned by older versions of this script.
 "${SSH[@]}" "$HOST" 'sudo cp /tmp/nowplaying-prep.service /tmp/nowplaying-splash.service \
     /tmp/nowplaying.service /tmp/nowplaying-viz.service /tmp/nm-keyfile-cleanup.service /etc/systemd/system/ && \
   sudo cp /tmp/asound.conf /etc/asound.conf && \
   rm -f /tmp/nowplaying-*.service /tmp/nm-keyfile-cleanup.service /tmp/asound.conf && \
   sudo systemctl daemon-reload && \
   sudo systemctl enable nowplaying-prep.service nowplaying-splash.service nowplaying.service \
-    nowplaying-viz.service nm-keyfile-cleanup.service'
+    nm-keyfile-cleanup.service'
+"${SSH[@]}" "$HOST" 'sudo systemctl disable --now nowplaying-viz.service 2>/dev/null || true'
 # /etc/asound.conf defines the `dsnoop` mic share so the recognizer and the LED
 # visualizer can capture the one USB mic simultaneously (see asound.conf). It's a
 # static system file, so it bakes into the read-only root before harden.sh locks.

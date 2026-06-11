@@ -28,6 +28,12 @@ Environment=PYTHONUNBUFFERED=1
 # the daemon writes under the appliance user's XDG dir, so pin HOME to it — the
 # root visualizer would otherwise look in /root and never find the covers.
 Environment=HOME=/home/doug
+# Self-healing mic gain: the C-Media USB mic powers up near 0% capture, and on
+# the panel Pi nothing else manages the mixer (no recognizer here). Setting it
+# at every service start covers the first boot after the mic is moved over AND
+# any later replug; `-` tolerates a missing mic (or a box whose mic isn't the
+# C-Media "Device") without failing the unit. %% is a literal % to systemd.
+ExecStartPre=-/usr/bin/amixer -c Device sset Mic 100%% cap
 ExecStart=/usr/bin/python3 -u /home/doug/now-playing/np_matrix.py
 Restart=always
 RestartSec=3

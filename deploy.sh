@@ -10,9 +10,23 @@ PI="${1:-np}"
 DEST="now-playing"
 cd "$(dirname "$0")"
 
+# Refuse to deploy into a LOCKED (overlayfs) field unit: scp would land on the
+# tmpfs overlay upper, the restart would run the new code, and the next power
+# cycle would silently revert to the old code with no error anywhere.
+if ssh "${PI}" 'findmnt -no FSTYPE /' 2>/dev/null | grep -q '^overlay'; then
+  echo "!! ${PI}'s root is a read-only overlay (locked field unit) — this deploy"
+  echo "   would silently evaporate on the next reboot. Unlock first:"
+  echo "       ./harden.sh ${PI} unlock    # then deploy, then: ./harden.sh ${PI} relock"
+  exit 1
+fi
+
 echo "-> copying *.py + config + assets to ${PI}:~/${DEST}/"
-scp -q np_progress.py np_setup.py np_display.py np_show.py np_splash.py np_idle.py np_pager.py np_silence.py np_change.py np_config.py np_control.py np_store.py np_view.py np_album.py np_viz.py np_matrix.py np_clock.py np_lyrics.py recognizer.py nowplaying.py config.toml "${PI}:~/${DEST}/"
 ssh "${PI}" "mkdir -p ~/${DEST}/assets"
+# Every non-test module ships, via glob: a hand-maintained list rots silently as
+# modules are added (provision.sh's once did, leaving a fresh box in an
+# ImportError crash-loop). A few never-imported extras (feed.py, touch_cal.py)
+# riding along is the cheap price of never rotting.
+scp -q $(ls *.py | grep -v '^test_') config.toml "${PI}:~/${DEST}/"
 scp -q assets/wifi.png assets/wifi-off.png assets/eth.png "${PI}:~/${DEST}/assets/"
 
 echo "-> restarting nowplaying.service (sudo on the Pi)"

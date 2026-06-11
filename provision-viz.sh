@@ -63,7 +63,7 @@ echo "==> [4/9] viz code + LAN sync -> ~/now-playing/"
 # nowplaying-sync.sh pulls the main Pi's control file + cover (see step 9).
 "${SSH[@]}" "$HOST" 'mkdir -p ~/now-playing'
 "${SCP[@]}" np_matrix.py np_viz.py np_clock.py np_lyrics.py np_config.py np_control.py \
-            np_silence.py nowplaying-sync.sh config.toml "$HOST:~/now-playing/"
+            np_knobs.py np_silence.py nowplaying-sync.sh config.toml "$HOST:~/now-playing/"
 "${SSH[@]}" "$HOST" 'chmod +x ~/now-playing/nowplaying-sync.sh'
 
 echo "==> [5/9] systemd units (viz + LAN sync) + single-client ALSA mic"
@@ -98,9 +98,15 @@ echo "==> [7/9] blacklist onboard audio (snd_bcm2835) so the USB mic is card 0"
 
 echo "==> [8/9] mic capture gain (set + persist for boot restore)"
 # np_matrix does NOT manage the mixer (the recognizer normally would, but it does
-# not run here), so set the capture level once and snapshot it for alsa-restore.
-"${SSH[@]}" "$HOST" 'amixer -c Device sset Mic 100% cap 2>/dev/null || true; \
-  sudo alsactl store 2>/dev/null || true; echo "   mic gain set"'
+# not run here). The real, self-healing gain set is the ExecStartPre in
+# nowplaying-viz.service (runs on every service start, so it works after the mic
+# is finally moved over AND after any replug); this provisioning attempt + store
+# is just a bonus for boot-time alsa-restore. It usually FAILS on a first
+# provision — the epilogue tells you to move the mic over afterward — and that's
+# fine: the ExecStartPre covers it.
+"${SSH[@]}" "$HOST" 'if amixer -c Device sset Mic 100% cap >/dev/null 2>&1; then \
+    sudo alsactl store 2>/dev/null || true; echo "   mic gain set + stored"; \
+  else echo "   mic not present yet (expected pre-move) — the viz unit sets gain at each start"; fi'
 
 echo "==> [9/9] LAN sync key: panel Pi -> main Pi (pull control + cover)"
 # nowplaying-sync.sh pulls over ssh as user doug; generate its key here. Its
@@ -115,6 +121,12 @@ panel Pi provisioned ($HOST).
     snd_bcm2835 blacklist take effect on the next REBOOT.
   - Authorize the panel Pi's sync key on the MAIN Pi (one-time), e.g.:
         echo '$VIZPUB' | ssh np 'cat >> ~/.ssh/authorized_keys'
+    Hardened alternative (the key only ever runs read-only rsync of the state
+    dir, so it shouldn't grant a full shell on the main Pi): authorize it as
+        command="/usr/bin/rrsync -ro /home/doug/.local/share/nowplaying",restrict $VIZPUB
+    and on THIS panel Pi point the sync at the jail root with a unit override:
+        sudo systemctl edit nowplaying-sync   ->   [Service] Environment=NP_SYNC_DIR=./
+    (rrsync ships with Debian's rsync package; both steps or neither.)
   - Move the HUB75 bonnet (jumpered) + panel + USB mic to this Pi, then:
         ssh $HOST 'sudo reboot'
   - After reboot it should light the panel. Logs:
