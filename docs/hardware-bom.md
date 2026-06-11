@@ -126,10 +126,17 @@ woodworking," via record-store consignment + Etsy.
 > Pis; the product must resolve it on one board (minimize `/dev/fb0` writes, or
 > offload the panel to a cheap MCU). See that doc.
 
-**Board:** the **product** board is the **Pi Zero 2 W** (the software is already
-designed for it); the **Pi 3 stays the personal/prototype rig**. ESP32-S3 was
-**rejected** — the margin win only pays off at volumes Doug isn't targeting, and
-the firmware/backend rewrite is negative ROI.
+**Board:** the **product** board is the **Pi Zero 2 W** — Adafruit **PID 5291**
+(bare, ~$15) or **PID 6008** (pre-soldered 2×20 header; the Matrix Bonnet needs
+the header, so it's 6008 or 5291 + solder a strip). Bench extras the full-size
+Pi didn't need: a mini-HDMI adapter for the 5" panel and a micro-USB OTG hub
+(one data port must carry both the mic and the panel's USB touch; the product
+carrier replaces the mic with I2S). The software is already designed for it —
+validated single-board on a Pi 3 (same SoC family) 2026-06-11, see
+[product-architecture.md](product-architecture.md). The **Pi 3 stays the
+personal/prototype rig**. ESP32-S3 was **rejected** — the margin win only pays
+off at volumes Doug isn't targeting, and the firmware/backend rewrite is
+negative ROI.
 
 **Two must-fixes for any sellable unit:**
 
