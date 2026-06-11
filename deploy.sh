@@ -4,8 +4,9 @@
 #   ./deploy.sh [ssh-host]      # default host: viz  (see ~/.ssh/config)
 #
 # Since the 2026-06-11 consolidation the appliance is ONE Pi — both displays,
-# recognizer, touch, one dsnoop-shared mic — currently the box at ssh alias
-# `viz` (hostname `vis`). The old main Pi (`np`) is a decommissioned spare.
+# recognizer, touch, one dsnoop-shared mic — hostname `nowplaying`, reachable
+# via ssh alias `viz` or `nowplaying` (both -> nowplaying.local). The old main
+# Pi (alias `np`, powered off) is a decommissioned spare.
 # The Pi has no git; this is how code gets there. The venv and deployed copies
 # live in ~/now-playing/ on the Pi.
 set -euo pipefail

@@ -129,7 +129,7 @@ Bit-bang HUB75 stays CPU-hungry and fragile regardless. **Least preferred.**
 - **Display 2 design intent** — [led-visualizer.md](led-visualizer.md).
 
 ## What exists today
-Since 2026-06-11 the rig is **one Pi 3** (ssh alias `viz`, hostname `vis`)
+Since 2026-06-11 the rig is **one Pi 3** (hostname `nowplaying`; ssh alias `viz` or `nowplaying`)
 running the full appliance — both displays, recognizer, touch, one C-Media mic
 via dsnoop — flicker-free. That is the product configuration, minus the
 board-level BOM work (carrier, I2S mic, licensed recognizer) described above.
