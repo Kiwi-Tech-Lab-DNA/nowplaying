@@ -162,6 +162,16 @@ def test_load_none_dir_returns_fallback():
     assert c.load(None, FB) == FB
 
 
+def test_save_non_durable_still_writes_atomically():
+    # The live-knob path saves without fsync; the file must still land (atomic
+    # os.replace), leaving no temp file behind.
+    with tempfile.TemporaryDirectory() as d:
+        s = {"mode": 9, "gain": 2.0, "brightness": 0.5}
+        assert c.save(d, s, durable=False) is True
+        assert c.load(d, FB) == s
+        assert not os.path.exists(os.path.join(d, c.CONTROL_FILE + ".tmp"))
+
+
 def test_save_none_dir_is_false():
     assert c.save(None, FB) is False
 

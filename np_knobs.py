@@ -93,12 +93,14 @@ class Knob:
 
 
 # Default physical layout: the three chained encoders at the default seesaw
-# address (0x36) plus the two address-jumper bumps (0x37, 0x38). Override per box
-# via config.toml [visualizer]; the IO reader builds this from config and only
-# falls back here. Order matches the build doc: mode, brightness, gain.
+# address (0x36) plus the two address-jumper bumps (0x37, 0x38). The axis each
+# address drives is just a label here — swap two rows to re-assign which physical
+# knob does what without re-jumpering the boards (done 2026-06-12 to put brightness
+# on 0x36 and mode on 0x37). Per-knob reverse / counts-per-detent still override
+# from config.toml [visualizer]; the IO reader builds the live layout from there.
 DEFAULT_LAYOUT = (
-    Knob(0x36, "mode"),
-    Knob(0x37, "brightness"),
+    Knob(0x36, "brightness"),
+    Knob(0x37, "mode"),
     Knob(0x38, "gain"),
 )
 

@@ -179,7 +179,7 @@ drop_privileges = false   # default false
 # chained on the panel's free I2C bus, driving the visualizer's mode / brightness /
 # gain — the same three settings as Display 1's touch UI, but as real knobs. Off by
 # default: a box without the encoders wired must not poke the I2C bus. Addresses are
-# fixed by np_knobs.DEFAULT_LAYOUT (0x36 mode, 0x37 brightness, 0x38 gain). If a knob
+# fixed by np_knobs.DEFAULT_LAYOUT (0x36 brightness, 0x37 mode, 0x38 gain). If a knob
 # turns the wrong way on first wiring (the seesaw often reports clockwise as
 # decreasing), flip just that axis with <axis>_reverse — no code change. A unit that
 # double-steps per click gets <axis>_counts_per_detent. knob_settle coalesces a fast

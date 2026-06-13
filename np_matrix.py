@@ -931,18 +931,24 @@ class KnobReader(threading.Thread):
     Two robustness legs from the build doc:
     - **Seed each baseline from a FIRST real read**, not 0: the seesaw keeps its
       accumulated count across a viz-service restart, so a 0 baseline would read as
-      a huge bogus turn. (np_knobs.apply_rotation *also* caps any delta past
-      MAX_DETENTS_PER_POLL as a glitch and resyncs — belt and suspenders.)
+      a huge bogus turn.
     - **Reload-then-persist** on each write: re-read the file immediately before
       applying, so a touch-UI write that landed between polls isn't clobbered with
       stale knob values.
 
-    Writes are coalesced: a fast spin updates the in-memory target every detent but
-    only writes the file once the knob settles (`settle` quiet), because every
-    *mode* write triggers a full VizRenderer rebuild in maybe_apply — a spin across
-    all modes would otherwise mean dozens of SD writes + rebuilds in a second. On a
-    real write it sets `event` so the render loop applies immediately (snappy feel)
-    rather than waiting out maybe_apply's poll.
+    Per-poll apply, live write. Each poll folds that poll's small count change into a
+    `_pending` detent tally, applying the glitch cap PER POLL — where
+    MAX_DETENTS_PER_POLL detents in one ~33ms sample is a counter reset, never a
+    human turn (so a fast spin, a few detents per poll, accumulates in full instead
+    of looking like one giant jump the old per-WRITE cap rejected wholesale — the
+    "fast spin does nothing" bug).
+
+    The pending detents are written to the file EVERY poll they're non-zero, so the
+    panel tracks the knob live (no settle lag) — each write sets `event` so maybe_apply
+    force-applies on the next frame. Those live writes are non-durable (no fsync) so a
+    fast spin can't block this thread on ~30 SD syncs/sec; once the knob goes quiet
+    (`settle`) the final value is hardened with one durable write. Mode rebuilds the
+    renderer per change, but that's cheap (small precomputed grids, frames decoupled).
     """
 
     POLL_SECONDS = 0.03                          # ~30 Hz sample of the seesaw counters
@@ -958,9 +964,10 @@ class KnobReader(threading.Thread):
         self.event = event or threading.Event()  # set on a write; render loop watches it
         self.settle = settle
         self._stop = False
-        self._baseline = {}                      # count adopted at the last write
-        self._last_counts = {}                   # previous poll's counts (motion detect)
+        self._last_counts = {}                   # per-poll detent baseline (carry-aware)
+        self._pending = {}                       # detents accumulated, not yet written
         self._moved_at = 0.0
+        self._unsynced = False                   # live (non-durable) writes pending fsync
         self._down = {}                          # previous poll's push-switch level
         self._press_seq = 0                      # monotonic nav-event counter
 
@@ -984,9 +991,9 @@ class KnobReader(threading.Thread):
             except Exception as e:                # a wedged knob mustn't kill the thread
                 print(f"knobs: seed read failed for {hex(k.address)}: {e}")
                 c = 0
-            self._baseline[k.address] = c
             self._last_counts[k.address] = c
             self._down[k.address] = self._read_pressed(k)   # no phantom press at boot
+        self._pending = {k.axis: 0 for k in self.knobs}
 
     def run(self):
         self._seed()
@@ -998,14 +1005,44 @@ class KnobReader(threading.Thread):
                 print("knobs: read failed:", e)
                 time.sleep(0.5)
                 continue
-            if counts != self._last_counts:       # still turning — push the settle out
-                self._moved_at = now
-                self._last_counts = counts
-            pending = any(counts[a] != self._baseline[a] for a in self._baseline)
-            if pending and (now - self._moved_at) >= self.settle:
-                self._flush(counts)
+            self._accumulate(counts, now)
+            if any(self._pending.values()):
+                # Live: write this poll's detents now (non-durable) so the panel
+                # tracks the knob without the settle lag; defer the fsync.
+                if self._flush(durable=False):
+                    self._unsynced = True
+            elif self._unsynced and (now - self._moved_at) >= self.settle:
+                # Spin finished — harden the final value once (power-cut safety).
+                np_control.save(self._dir_fn(), dict(self._fallback), durable=True)
+                self._unsynced = False
             self._poll_switches()
             time.sleep(self.POLL_SECONDS)
+
+    def _accumulate(self, counts, now):
+        """Fold each knob's per-poll count change into pending detents, capping a
+        single-poll jump past MAX_DETENTS_PER_POLL as a glitch (a counter reset
+        between two 30Hz samples, not a turn) — resync past it, apply nothing. A real
+        human spin is only a few detents per poll, so it accumulates in full across
+        the settle window. Carry-aware: a sub-detent move (counts_per_detent > 1)
+        leaves the baseline so the remainder carries to the next detent."""
+        for k in self.knobs:
+            prev, cur = self._last_counts[k.address], counts[k.address]
+            if cur == prev:
+                continue
+            self._moved_at = now                  # still turning — push the settle out
+            d = np_knobs.detents(prev, cur, k.counts_per_detent, k.reverse)
+            if abs(d) > np_knobs.MAX_DETENTS_PER_POLL:
+                self._last_counts[k.address] = cur   # glitch: resync, apply nothing
+                continue
+            if d:
+                self._pending[k.axis] += d
+                # Raw count delta per turn → counts-per-click, for calibrating
+                # <axis>_counts_per_detent (sensitivity). If a single click shows
+                # Δ2, set that axis' counts_per_detent = 2 so one click is one step.
+                print(f"knobs: {k.axis} count {prev}->{cur} (Δ{cur - prev}) "
+                      f"= {d:+d} step(s) @ cpd={k.counts_per_detent}")
+            self._last_counts[k.address] = np_knobs.consumed_count(
+                prev, d, k.counts_per_detent, k.reverse)
 
     def _poll_switches(self):
         """Edge-detect each push switch; on a fresh press write a nav event the
@@ -1020,23 +1057,28 @@ class KnobReader(threading.Thread):
                 print(f"knobs: press {k.axis}")
             self._down[k.address] = down
 
-    def _flush(self, counts):
-        """Apply the detents accumulated since the last write and persist once."""
+    def _flush(self, durable=True):
+        """Apply the accumulated detents, folding them onto the FRESH file state so a
+        touch-UI write between polls isn't clobbered with stale knob values (the
+        daemon does the same on its side), and persist. Returns True if it wrote.
+        `durable=False` skips the fsync for the live per-poll path."""
+        if not any(self._pending.values()):
+            return False
         d = self._dir_fn()
-        # Reload first so a touch-UI write between polls isn't clobbered with stale
-        # knob values — the daemon's touch handler does the same on its side.
         state = np_control.load(d, self._fallback)
         before = dict(state)
-        for k in self.knobs:
-            state, baseline = np_knobs.apply_rotation(
-                state, k, self._baseline[k.address], counts[k.address])
-            self._baseline[k.address] = baseline  # adopt new baseline even on a glitch
-        if state != before:
-            np_control.save(d, state)
-            self._fallback = state
-            self.event.set()                      # wake the render loop to apply now
-            print(f"knobs: mode={state['mode']} ({np_control.mode_name(state['mode'])}) "
-                  f"gain={state['gain']} brightness={state['brightness']}")
+        for axis, det in self._pending.items():
+            for action in np_knobs.rotation_actions(axis, det):
+                state = np_control.apply_action(state, action)
+        self._pending = {axis: 0 for axis in self._pending}
+        if state == before:
+            return False
+        np_control.save(d, state, durable=durable)
+        self._fallback = state
+        self.event.set()                          # wake the render loop to apply now
+        print(f"knobs: mode={state['mode']} ({np_control.mode_name(state['mode'])}) "
+              f"gain={state['gain']} brightness={state['brightness']}")
+        return True
 
     def close(self):
         self._stop = True
@@ -1266,8 +1308,9 @@ def _wb_lut(wb):
 
 def _knob_layout(g):
     """The physical-knob layout from [visualizer], defaulting to
-    np_knobs.DEFAULT_LAYOUT (the chained 0x36/0x37/0x38 encoders = mode/brightness/
-    gain). Each knob's `<axis>_reverse` flips a backwards-mounted encoder so
+    np_knobs.DEFAULT_LAYOUT (the chained 0x36/0x37/0x38 encoders; the axis each
+    address drives is labelled there). Each knob's `<axis>_reverse` flips a
+    backwards-mounted encoder so
     clockwise still means 'up', and `<axis>_counts_per_detent` handles a unit that
     reports more than one count per click — both bench-tunable in config without a
     code change (the seesaw lib often reports clockwise as *decreasing*, so expect

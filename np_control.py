@@ -176,18 +176,26 @@ def load(dirpath, fallback):
     return parse(raw, fallback)
 
 
-def save(dirpath, state):
+def save(dirpath, state, durable=True):
     """Atomically write `state` (normalized) to CONTROL_FILE in `dirpath`. True on
     success, False (logged) on no dir or any IO error — best-effort like
-    np_store.save_recent, so a read-only/absent layer can't crash the daemon."""
+    np_store.save_recent, so a read-only/absent layer can't crash the daemon.
+
+    `durable=False` skips the fsync: the write is still atomic (os.replace), it just
+    isn't forced to the platter before returning. The live-knob path uses this so a
+    fast spin can rewrite the file every poll without blocking the reader thread on
+    ~30 SD syncs/sec; the caller hardens the final settled value with a durable
+    write. A power cut mid-spin can then lose only the in-progress value, which the
+    next read/boot re-derives anyway — an acceptable trade for the responsiveness."""
     if not dirpath:
         return False
     try:
         tmp = os.path.join(dirpath, CONTROL_FILE + ".tmp")
         with open(tmp, "w") as f:
             json.dump(clamp_state(state), f)
-            f.flush()
-            os.fsync(f.fileno())   # hard-power-cut safety; see np_store.save_recent
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())   # hard-power-cut safety; see np_store.save_recent
         os.replace(tmp, os.path.join(dirpath, CONTROL_FILE))
         return True
     except (OSError, ValueError) as e:
