@@ -136,6 +136,64 @@ def test_event_set_only_on_a_real_change():
         assert r.event.is_set()
 
 
+class PressBackend(FakeBackend):
+    """FakeBackend plus a programmable push-switch level per address."""
+
+    def __init__(self, counts, downs=None):
+        super().__init__(counts)
+        self.downs = dict(downs or {})
+
+    def pressed(self, knob):
+        return bool(self.downs.get(knob.address, False))
+
+
+def test_press_edge_writes_a_nav_event_for_that_axis():
+    backend = PressBackend({MODE: 0, BRIGHT: 0, GAIN: 0})
+    with tempfile.TemporaryDirectory() as d:
+        r = _reader(d, backend)
+        r._seed()                                    # buttons up at boot
+        assert np_control.load_nav(d) is None        # nothing yet
+        backend.downs[GAIN] = True                   # press the gain knob
+        r._poll_switches()
+        assert np_control.load_nav(d) == {"axis": "gain", "seq": 1}
+
+
+def test_held_button_does_not_refire_then_a_second_press_does():
+    backend = PressBackend({MODE: 0, BRIGHT: 0, GAIN: 0})
+    with tempfile.TemporaryDirectory() as d:
+        r = _reader(d, backend)
+        r._seed()
+        backend.downs[MODE] = True
+        r._poll_switches()                           # press -> seq 1
+        r._poll_switches()                           # still held -> no new event
+        assert np_control.load_nav(d) == {"axis": "mode", "seq": 1}
+        backend.downs[MODE] = False
+        r._poll_switches()                           # release (silent)
+        backend.downs[MODE] = True
+        r._poll_switches()                           # fresh press -> seq 2
+        assert np_control.load_nav(d) == {"axis": "mode", "seq": 2}
+
+
+def test_press_at_boot_is_not_a_phantom_event():
+    # A button already held when the reader seeds must NOT read as a fresh press.
+    backend = PressBackend({MODE: 0, BRIGHT: 0, GAIN: 0}, downs={BRIGHT: True})
+    with tempfile.TemporaryDirectory() as d:
+        r = _reader(d, backend)
+        r._seed()
+        r._poll_switches()                           # still held since boot
+        assert np_control.load_nav(d) is None
+
+
+def test_switch_read_errors_are_swallowed():
+    # A backend with no pressed() (or one that throws) must not break polling.
+    backend = FakeBackend({MODE: 0, BRIGHT: 0, GAIN: 0})   # no pressed() at all
+    with tempfile.TemporaryDirectory() as d:
+        r = _reader(d, backend)
+        r._seed()
+        r._poll_switches()                           # no-op, no crash
+        assert np_control.load_nav(d) is None
+
+
 def test_knob_layout_reverse_from_config():
     # _knob_layout reads <axis>_reverse / <axis>_counts_per_detent from the config
     # getter, defaulting to DEFAULT_LAYOUT otherwise.

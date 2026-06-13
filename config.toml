@@ -190,3 +190,11 @@ knobs = true               # wired + verified 2026-06-12 (i2cdetect 0x36/0x37/0x
 # brightness_reverse = false
 # gain_reverse = false
 knob_settle_seconds = 0.2  # quiet time before a spin is written. default 0.2
+# Turning a knob also flashes a toast on DISPLAY 1 (the now-playing screen) showing
+# the LED panel's mode/brightness/gain — feedback for a knob that otherwise only
+# moves Display 2. The toast lingers this many seconds past the last turn, then the
+# next ~1Hz repaint clears it — or PRESS the knob you're adjusting to dismiss it
+# immediately (a press of any other knob is ignored, reserved for future). 0
+# disables the toast (the daemon won't watch the control file). Applies to any
+# external writer of viz_control.json (i.e. the knobs).
+knob_toast_seconds = 20    # Display-1 knob-feedback toast lifetime, seconds. default 20

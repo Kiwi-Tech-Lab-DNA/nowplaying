@@ -55,6 +55,23 @@ DEFAULT_COUNTS_PER_DETENT = 1
 # baseline to the new count.
 MAX_DETENTS_PER_POLL = 8
 
+# Push switch: the #5880 routes its encoder's push to seesaw GPIO 24 (Adafruit's
+# own guide). The IO half reads it as INPUT_PULLUP — low while pressed — and feeds
+# the raw level to is_press_edge so a HELD button fires a single event, not one per
+# poll. v1 binds a press to exactly one thing: dismiss Display 1's knob-feedback
+# toast for the axis currently being adjusted (the daemon matches the pressed knob's
+# axis to the live toast). A press from any other knob is intentionally a no-op,
+# reserved for a future binding (per-knob action / blackout).
+PUSH_PIN = 24
+
+
+def is_press_edge(prev_down, now_down):
+    """True only on the poll where a push switch goes from up to down (a fresh
+    press). Level→edge so holding the button fires once, not every poll. Pure, so
+    the IO reader's debounce stays host-testable."""
+    return bool(now_down) and not bool(prev_down)
+
+
 # Brightness split: the matrix's hardware PWM dim (0..100) preserves color depth,
 # where scaling 8-bit pixels in software crushes it — so dim with hardware first
 # and only fall to software below the floor where the panel's PWM stops dimming

@@ -220,3 +220,22 @@ def test_default_layout_is_three_distinct_axes_and_addresses():
     assert len({kb.address for kb in layout}) == 3       # chainable, no clashes
     for kb in layout:
         assert kb.axis in k.AXES
+
+
+# --- push switch: level -> single press edge ----------------------------------
+
+def test_is_press_edge_fires_only_on_down_transition():
+    assert k.is_press_edge(False, True) is True          # up -> down = a press
+
+def test_is_press_edge_held_button_does_not_refire():
+    assert k.is_press_edge(True, True) is False           # still held: no new event
+
+def test_is_press_edge_release_and_idle_are_silent():
+    assert k.is_press_edge(True, False) is False          # down -> up = release
+    assert k.is_press_edge(False, False) is False         # idle
+
+def test_is_press_edge_single_press_over_a_poll_stream():
+    # a held-then-released press yields exactly one edge across the poll stream
+    stream = [False, False, True, True, True, False, False]
+    edges = sum(k.is_press_edge(p, n) for p, n in zip(stream, stream[1:]))
+    assert edges == 1

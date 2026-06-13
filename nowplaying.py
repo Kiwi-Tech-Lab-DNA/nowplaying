@@ -129,6 +129,18 @@ viz_control = None
 _viz_dir = None
 _viz_open = threading.Event()
 
+# Knob-feedback toast. The physical knobs are read by the SEPARATE visualizer
+# process (np_matrix.KnobReader), which has no way to reach Display 1 except the
+# control file it already writes. `_viz_watch` notices those writes and raises a
+# transient toast — {state, until} — that `paint()` overlays for TOAST_SECONDS.
+# 0 disables the feature (the watcher never starts).
+TOAST_SECONDS = np_config.get_float("visualizer", "knob_toast_seconds", default=20.0)
+VIZ_WATCH_SECONDS = 0.25  # how often the watcher polls the control + nav files
+# {state, until, axis}: the control state to overlay, when it expires, and which
+# axis the last knob turn moved — a *press* of that same knob dismisses the toast
+# early (a press of any other knob is ignored, reserved for future).
+_toast = {"state": None, "until": 0.0, "axis": None}
+
 
 def _viz_defaults():
     """The control state to fall back to when no control file is saved yet: the
@@ -333,6 +345,83 @@ def touch_listener():
             time.sleep(2)
 
 
+def _mtime(path):
+    """The file's mtime, or None when it doesn't exist yet (no control file on a
+    fresh box) — the watcher's change signal."""
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def _active_toast():
+    """The viz-control state to overlay as a knob-feedback toast right now, or None
+    once it has lingered TOAST_SECONDS past the last knob turn (so the next ~1Hz
+    repaint clears it)."""
+    if _toast["state"] is not None and time.monotonic() < _toast["until"]:
+        return _toast["state"]
+    return None
+
+
+def _changed_axis(prev, new):
+    """Which control axis a write moved — the knob the user is adjusting — by
+    diffing the prior and new state. mode/gain/brightness ARE the axis names, so a
+    changed field is the axis. None when nothing changed (a no-op write)."""
+    for axis in ("mode", "gain", "brightness"):
+        if (prev or {}).get(axis) != (new or {}).get(axis):
+            return axis
+    return None
+
+
+def _viz_watch():
+    """Bridge the physical knobs (read by the SEPARATE visualizer process) to
+    Display 1. Two back-channel files in the shared state dir:
+
+    - viz_control.json — the daemon is the only OTHER writer, and only from the
+      controls modal (_viz_open); a change while that modal is closed is a knob
+      TURN. Raise the toast (and track which axis moved) and refresh the daemon's
+      in-memory `viz_control` so opening the controls page later isn't stale.
+    - viz_nav.json — a knob PRESS the viz process writes (KnobReader). A press of
+      the knob currently being adjusted dismisses the toast early; any other knob's
+      press is ignored (reserved).
+
+    Mirrors touch_listener: a tiny poll thread that wakes the main loop via `taps`."""
+    global viz_control
+    d = _viz_dir or np_store.state_dir()
+    path = os.path.join(d, np_control.CONTROL_FILE)
+    nav_path = os.path.join(d, np_control.NAV_FILE)
+    last = _mtime(path)
+    nav_last = _mtime(nav_path)
+    prev = dict(viz_control or {})
+    while True:
+        time.sleep(VIZ_WATCH_SECONDS)
+        # ---- a knob turn (control file changed) → toast ----
+        mt = _mtime(path)
+        if mt != last:
+            last = mt
+            new = np_control.load(d, viz_control)
+            if _viz_open.is_set():
+                prev = dict(new)          # our own modal writes — track, don't toast
+            else:
+                viz_control = new
+                axis = _changed_axis(prev, new)
+                prev = dict(new)
+                _toast["state"] = new
+                if axis:
+                    _toast["axis"] = axis
+                _toast["until"] = time.monotonic() + TOAST_SECONDS
+                taps.put("toast")         # wake the loop to paint the toast promptly
+        # ---- a knob press (nav file changed) → maybe dismiss ----
+        nm = _mtime(nav_path)
+        if nm != nav_last:
+            nav_last = nm
+            nav = np_control.load_nav(d)
+            if nav and _active_toast() is not None \
+                    and nav.get("axis") == _toast.get("axis"):
+                _toast["until"] = 0.0     # press of the adjusted knob → dismiss now
+                taps.put("toast")         # repaint to clear it
+
+
 def load_art(url):
     if not url:
         return None
@@ -345,15 +434,15 @@ def load_art(url):
         return None
 
 
-def render(info, art, status=None, position=None, duration=None, net=None):
+def render(info, art, status=None, position=None, duration=None, net=None, toast=None):
     if info:
         np_display.show(info.get("title") or "Unknown", info.get("artist") or "",
                         album=info.get("album"), year=info.get("year"),
                         art=art, status=status, position=position, duration=duration,
-                        net=net)
+                        net=net, toast=toast)
     else:
         np_display.show("Listening…", "tap RE-CHECK to identify",
-                        art=None, status=status, net=net)
+                        art=None, status=status, net=net, toast=toast)
 
 
 def _detail_screen(entry):
@@ -547,10 +636,11 @@ def now_playing_loop():
         footprint."""
         nonlocal page
         has_track = info is not None
+        toast = _active_toast()
         if np_view.screen(view, idle, has_track) == np_view.VIEW_NOW:
             render(info, art, status=status,
                    position=pos if playing else None,
-                   duration=dur if playing else None, net=net)
+                   duration=dur if playing else None, net=net, toast=toast)
         else:
             now = ((info, art, pos if playing else None, dur if playing else None)
                    if np_view.shows_now_strip(view, idle, has_track) else None)
@@ -560,7 +650,7 @@ def now_playing_loop():
             arts = [a for _, a in np_pager.page_slice(entries, page)]
             np_display.show_idle(arts, level=np_idle.idle_level(time.monotonic()),
                                  net=net, status=status, now=now,
-                                 page=page, pages=pages)
+                                 page=page, pages=pages, toast=toast)
 
     def handle_tap(region):
         """Service one touch region/gesture against the current view; returns
@@ -572,6 +662,8 @@ def now_playing_loop():
         so a stale post-modal capture can be dropped."""
         nonlocal view, detail_shown, page
         has_track = info is not None
+        if region == "toast":                       # a knob turn raised a toast →
+            return "view"                           # just repaint (paint reads _active_toast)
         if region == "viz":                         # chip → Display 2 controls (modal)
             detail_shown = True                     # parked the loop → drop the capture
             _viz_controls_screen()                  # this listen began alongside
@@ -875,6 +967,8 @@ def main():
     _viz_dir = np_store.state_dir()           # where the LED-control file lives
     viz_control = np_control.load(_viz_dir, _viz_defaults())   # persisted, else config
     threading.Thread(target=touch_listener, daemon=True).start()
+    if TOAST_SECONDS > 0:                      # watch for physical-knob writes →
+        threading.Thread(target=_viz_watch, daemon=True).start()   # Display 1 toast
     recent[:] = np_store.load_recent()        # repopulate the mosaic from last run
     print(f"now-playing daemon up ({len(recent)} recent covers restored); "
           f"viz controls: {viz_control}")

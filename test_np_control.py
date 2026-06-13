@@ -168,3 +168,34 @@ def test_save_none_dir_is_false():
 
 def test_save_bad_dir_is_false():
     assert c.save("/no/such/dir/anywhere", FB) is False
+
+
+# --- nav signal (knob press back-channel) ------------------------------------
+
+def test_save_nav_then_load_round_trips():
+    with tempfile.TemporaryDirectory() as d:
+        assert c.save_nav(d, "gain", 3) is True
+        assert c.load_nav(d) == {"axis": "gain", "seq": 3}
+        # wrote the documented filename, distinct from the control file
+        with open(os.path.join(d, c.NAV_FILE)) as f:
+            assert json.load(f) == {"axis": "gain", "seq": 3}
+
+def test_save_nav_does_not_touch_control_file():
+    with tempfile.TemporaryDirectory() as d:
+        c.save(d, {"mode": 7, "gain": 1.5, "brightness": 0.3})
+        c.save_nav(d, "mode", 1)
+        assert c.load(d, FB) == {"mode": 7, "gain": 1.5, "brightness": 0.3}
+
+def test_load_nav_missing_or_bad_returns_none():
+    with tempfile.TemporaryDirectory() as d:
+        assert c.load_nav(d) is None                      # no file yet
+        with open(os.path.join(d, c.NAV_FILE), "w") as f:
+            f.write("{not json")
+        assert c.load_nav(d) is None                      # corrupt
+        with open(os.path.join(d, c.NAV_FILE), "w") as f:
+            json.dump([1, 2], f)
+        assert c.load_nav(d) is None                      # non-dict payload
+
+def test_nav_none_dir_is_safe():
+    assert c.save_nav(None, "mode", 1) is False
+    assert c.load_nav(None) is None

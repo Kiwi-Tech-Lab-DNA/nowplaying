@@ -69,6 +69,13 @@ BRIGHT_MIN, BRIGHT_MAX, BRIGHT_STEP = 0.1, 1.0, 0.1
 # The control file the daemon writes and the visualizer reads, in the state dir.
 CONTROL_FILE = "viz_control.json"
 
+# A SEPARATE, transient nav-signal file written by the visualizer's KnobReader (a
+# knob *press*) and polled by the daemon. Deliberately not CONTROL_FILE: a momentary
+# press must never perturb the persistent mode/gain/brightness state. The reverse
+# direction of the control channel — the only way a press read by the root viz
+# process reaches the daemon that owns Display 1.
+NAV_FILE = "viz_nav.json"
+
 # The six touch actions the Display 1 controls page can request.
 ACTIONS = ("mode_next", "mode_prev", "gain_up", "gain_down", "bright_up", "bright_down")
 
@@ -186,3 +193,36 @@ def save(dirpath, state):
     except (OSError, ValueError) as e:
         print("viz control save failed:", e)
         return False
+
+
+def save_nav(dirpath, axis, seq):
+    """Atomically write a nav event — a knob `axis` ('mode'|'gain'|'brightness')
+    press with a monotonic `seq` — to NAV_FILE in `dirpath`. True on success, False
+    (logged) on no dir / IO error. Best-effort like save(); never raises."""
+    if not dirpath:
+        return False
+    try:
+        tmp = os.path.join(dirpath, NAV_FILE + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump({"axis": str(axis), "seq": int(seq)}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, os.path.join(dirpath, NAV_FILE))
+        return True
+    except (OSError, ValueError) as e:
+        print("viz nav save failed:", e)
+        return False
+
+
+def load_nav(dirpath):
+    """The latest nav event as {'axis', 'seq'}, or None on a missing dir/file, bad
+    JSON, or a non-dict payload. Never raises — a nav glitch must not crash the
+    daemon's watcher."""
+    if not dirpath:
+        return None
+    try:
+        with open(os.path.join(dirpath, NAV_FILE)) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None

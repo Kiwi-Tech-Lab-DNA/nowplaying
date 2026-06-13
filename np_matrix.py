@@ -794,12 +794,25 @@ class _SeesawBackend:
         from adafruit_seesaw import rotaryio, seesaw
         i2c = busio.I2C(board.SCL, board.SDA)
         self._enc = {}
+        self._ss = {}
         for k in knobs:
             ss = seesaw.Seesaw(i2c, addr=k.address)
+            # The encoder's push switch shares the seesaw — enable its pull-up so
+            # digital_read reports True idle / False pressed. Best-effort: a board
+            # without the switch wired must still drive the rotary half.
+            try:
+                ss.pin_mode(np_knobs.PUSH_PIN, ss.INPUT_PULLUP)
+            except Exception as e:
+                print(f"knobs: push init failed for {hex(k.address)}: {e}")
+            self._ss[k.address] = ss
             self._enc[k.address] = rotaryio.IncrementalEncoder(ss)
 
     def position(self, knob):
         return int(self._enc[knob.address].position)
+
+    def pressed(self, knob):
+        """True while the knob's push switch is held (INPUT_PULLUP → low = down)."""
+        return not bool(self._ss[knob.address].digital_read(np_knobs.PUSH_PIN))
 
     def close(self):
         pass
@@ -815,7 +828,7 @@ class _FakeKnobBackend:
     detent; KnobReader samples `position()` exactly as it would the seesaw.
 
     Keys (lower = counter-clockwise/down, UPPER = clockwise/up):
-      m/M mode   g/G gain   b/B brightness   q quit
+      m/M mode   g/G gain   b/B brightness   1/2/3 press mode/brightness/gain   q quit
     """
 
     KEYS = {
@@ -823,11 +836,14 @@ class _FakeKnobBackend:
         "g": ("gain", -1),       "G": ("gain", +1),
         "b": ("brightness", -1), "B": ("brightness", +1),
     }
+    # Push-switch stand-ins: a one-shot press of the named axis' knob.
+    PRESS_KEYS = {"1": "mode", "2": "brightness", "3": "gain"}
 
     def __init__(self, knobs):
         self._addr = {k.axis: k.address for k in knobs}
         self._cpd = {k.axis: max(1, int(k.counts_per_detent)) for k in knobs}
         self._counts = {k.address: 0 for k in knobs}
+        self._press_pending = set()             # addresses with a one-shot press queued
         self._lock = threading.Lock()
         self._stop = False
         self._restore = None
@@ -853,6 +869,13 @@ class _FakeKnobBackend:
             if ch == "q":
                 self.quit = True
                 break
+            press = self.PRESS_KEYS.get(ch)
+            if press:
+                addr = self._addr.get(press)
+                if addr is not None:
+                    with self._lock:
+                        self._press_pending.add(addr)
+                continue
             move = self.KEYS.get(ch)
             if not move:
                 continue
@@ -866,6 +889,15 @@ class _FakeKnobBackend:
     def position(self, knob):
         with self._lock:
             return self._counts[knob.address]
+
+    def pressed(self, knob):
+        """One-shot: True on the first read after a 1/2/3 press key, then False —
+        so KnobReader sees a single down→up edge, mimicking a real button tap."""
+        with self._lock:
+            if knob.address in self._press_pending:
+                self._press_pending.discard(knob.address)
+                return True
+            return False
 
     def close(self):
         self._stop = True
@@ -929,6 +961,20 @@ class KnobReader(threading.Thread):
         self._baseline = {}                      # count adopted at the last write
         self._last_counts = {}                   # previous poll's counts (motion detect)
         self._moved_at = 0.0
+        self._down = {}                          # previous poll's push-switch level
+        self._press_seq = 0                      # monotonic nav-event counter
+
+    def _read_pressed(self, knob):
+        """The knob's push-switch level (True = held), False if the backend has no
+        switch read or it errors — a flaky button must never kill the thread."""
+        fn = getattr(self.backend, "pressed", None)
+        if fn is None:
+            return False
+        try:
+            return bool(fn(knob))
+        except Exception as e:
+            print(f"knobs: switch read failed for {hex(knob.address)}: {e}")
+            return False
 
     def _seed(self):
         """Baseline every knob from one real read (see class docstring)."""
@@ -940,6 +986,7 @@ class KnobReader(threading.Thread):
                 c = 0
             self._baseline[k.address] = c
             self._last_counts[k.address] = c
+            self._down[k.address] = self._read_pressed(k)   # no phantom press at boot
 
     def run(self):
         self._seed()
@@ -957,7 +1004,21 @@ class KnobReader(threading.Thread):
             pending = any(counts[a] != self._baseline[a] for a in self._baseline)
             if pending and (now - self._moved_at) >= self.settle:
                 self._flush(counts)
+            self._poll_switches()
             time.sleep(self.POLL_SECONDS)
+
+    def _poll_switches(self):
+        """Edge-detect each push switch; on a fresh press write a nav event the
+        daemon polls (it dismisses Display 1's toast for the axis being adjusted).
+        Coalesced to the press edge so a held button signals once. The press has no
+        effect on Display 2 — it's purely the viz→daemon back-channel."""
+        for k in self.knobs:
+            down = self._read_pressed(k)
+            if np_knobs.is_press_edge(self._down.get(k.address, False), down):
+                self._press_seq += 1
+                np_control.save_nav(self._dir_fn(), k.axis, self._press_seq)
+                print(f"knobs: press {k.axis}")
+            self._down[k.address] = down
 
     def _flush(self, counts):
         """Apply the detents accumulated since the last write and persist once."""

@@ -48,6 +48,15 @@ VIZ_BRIGHT_DOWN = (40, 346, 128, 438)
 VIZ_BRIGHT_UP   = (352, 346, 440, 438)
 VIZ_GAIN_DOWN   = (40, 516, 128, 608)
 VIZ_GAIN_UP     = (352, 516, 440, 608)
+# Knob-feedback toast (CANVAS coords). A transient banner raised on the live card
+# when a *physical knob* moves Display 2's mode/brightness/gain — the panel is its
+# own display, so the now-playing screen is the only place that feedback can show.
+# Deliberately kept ABOVE both animated bands (_PULSE_BAND 566, _PROGRESS_BAND 672)
+# so it bakes into the cached canvas and the ~1Hz band-patch tick never clobbers it
+# — and a knob turn costs no per-tick full recompose that would disturb Display 2's
+# HUB75 refresh through the shared L2 (see docs/flicker-single-pi-investigation.md).
+TOAST_MARGIN = 24
+TOAST_TOP, TOAST_BOTTOM = 84, 248
 HEADER_H = 68                                    # header tab-bar height; a tap in
                                                  # this top strip selects the NOW
                                                  # PLAYING (left) or RECENTLY
@@ -191,6 +200,42 @@ def _ctl_bar(d, cy, frac, label):
                             radius=6, fill=(150, 170, 205))
     _center(d, cy + 16, label, font("DejaVuSans.ttf", 20), (170, 170, 170))
 
+def _toast_bar(d, cy, frac, cap, value):
+    """One labelled level row inside the knob toast: a fixed-width `cap` on the
+    left, a horizontal bar filled to `frac` (0..1) in the middle, and the `value`
+    readout on the right — the compact twin of _ctl_bar for the overlay."""
+    lx = TOAST_MARGIN + 22
+    bx0 = lx + 92
+    bx1 = CANVAS_W - TOAST_MARGIN - 78
+    d.text((lx, cy - 11), cap, font=font("DejaVuSans-Bold.ttf", 15), fill=(120, 130, 150))
+    frac = max(0.0, min(1.0, frac))
+    d.rounded_rectangle((bx0, cy - 5, bx1, cy + 5), radius=5, fill=(55, 55, 60))
+    if frac > 0:
+        d.rounded_rectangle((bx0, cy - 5, bx0 + (bx1 - bx0) * frac, cy + 5),
+                            radius=5, fill=(150, 170, 205))
+    d.text((bx1 + 12, cy - 12), value, font=font("DejaVuSans.ttf", 19), fill=(200, 200, 200))
+
+def _draw_toast(d, state):
+    """Overlay the Display-2 controls (mode / brightness / gain) as an opaque top
+    banner. `state` is an np_control dict; drawn last so it sits over the card. The
+    geometry is pinned between TOAST_TOP/BOTTOM, clear of the animated bands (see
+    those constants), so it survives the per-tick band patch untouched."""
+    mode = int(state.get("mode", np_viz.MODE_DEFAULT))
+    gain = float(state.get("gain", 1.0))
+    bright = float(state.get("brightness", 1.0))
+    x0, x1 = TOAST_MARGIN, CANVAS_W - TOAST_MARGIN
+    d.rounded_rectangle((x0, TOAST_TOP, x1, TOAST_BOTTOM), radius=18,
+                        fill=(20, 20, 24), outline=(95, 95, 102), width=2)
+    d.text((x0 + 22, TOAST_TOP + 14), "DISPLAY 2",
+           font=font("DejaVuSans-Bold.ttf", 16), fill=(120, 130, 150))
+    nf = font("DejaVuSans-Bold.ttf", 30)
+    name = _ellipsize(d, f"{mode} · {np_control.mode_name(mode)}", nf, x1 - x0 - 44)
+    d.text((x0 + 22, TOAST_TOP + 38), name, font=nf, fill=(255, 255, 255))
+    span = np_control.GAIN_MAX - np_control.GAIN_MIN
+    _toast_bar(d, TOAST_TOP + 112, bright, "BRIGHT", f"{round(bright * 100)}%")
+    _toast_bar(d, TOAST_TOP + 146,
+               (gain - np_control.GAIN_MIN) / span if span else 0.0, "MIC", f"{gain:g}×")
+
 def draw_progress(d, position, duration):
     """A thin track-progress bar with elapsed / total times, on one row:
         m:ss [=========------] m:ss
@@ -217,7 +262,7 @@ def draw_progress(d, position, duration):
                                 radius=3, fill=(150,170,205))
 
 def compose(title, artist, album=None, year=None, art=None, status=None,
-            position=None, duration=None, net=None):
+            position=None, duration=None, net=None, toast=None):
     img = Image.new("RGB", (CANVAS_W, CANVAS_H), (0,0,0))
     d = ImageDraw.Draw(img)
     m = 40
@@ -246,6 +291,8 @@ def compose(title, artist, album=None, year=None, art=None, status=None,
     _button(d, status)
     _net_corner(img, net)
     _viz_chip(img, d)
+    if toast is not None:
+        _draw_toast(d, toast)
     return img
 
 def _qr_image(data, box_px):
@@ -432,7 +479,8 @@ def _now_strip(img, d, info, art, position=None, duration=None, m=40):
             d.rounded_rectangle((bx0, by-3, bx0 + (bx1-bx0)*frac, by+3),
                                 radius=3, fill=(150,170,205))
 
-def compose_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages=1):
+def compose_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages=1,
+                 toast=None):
     """The RECENTLY PLAYED card: a mosaic of recent covers over the same header +
     uplink glyph as the now-playing card. `arts` is the newest-first PIL covers for
     the *current page* (None entries dropped); when empty a placeholder explains the
@@ -464,6 +512,8 @@ def compose_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages
     _button(d, status)
     _net_corner(img, net)
     _viz_chip(img, d)
+    if toast is not None:
+        _draw_toast(d, toast)
     return img
 
 # --- Display 2 (LED visualizer) controls page ---
@@ -731,13 +781,21 @@ def _patched(cache, key, full_compose, band, redraw):
     return img, False
 
 
+def _toast_key(toast):
+    """The cache-key fingerprint of a toast: its visible values (so a changed
+    knob value forces a full recompose) or None when no toast is up."""
+    if not toast:
+        return None
+    return (toast.get("mode"), toast.get("gain"), toast.get("brightness"))
+
 def show(title, artist, album=None, year=None, art=None, status=None,
-         position=None, duration=None, net=None):
-    key = ("now", title, artist, album, year, id(art), status, net, duration)
+         position=None, duration=None, net=None, toast=None):
+    key = ("now", title, artist, album, year, id(art), status, net, duration,
+           _toast_key(toast))
     img, hit = _patched(
         _show_cache, key,
         lambda: compose(title, artist, album, year, art, status, position,
-                        duration, net),
+                        duration, net, toast=toast),
         _PROGRESS_BAND, lambda d: draw_progress(d, position, duration))
     to_fb(img, band=_PROGRESS_BAND if hit else None)
 
@@ -750,18 +808,21 @@ def show_connecting(ssid=None):
 def show_connected(ssid=None):
     to_fb(compose_connected(ssid))
 
-def show_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages=1):
+def show_idle(arts, level=0.0, net=None, status=None, now=None, page=0, pages=1,
+              toast=None):
     if now is not None:
         # now-strip variant: its mini progress bar sits inside the strip's own
         # footprint, not a clean band — and this screen only shows when the user
         # flips to RECENT mid-song, so the full recompose stays acceptable.
-        to_fb(compose_idle(arts, level, net, status, now=now, page=page, pages=pages))
+        to_fb(compose_idle(arts, level, net, status, now=now, page=page,
+                           pages=pages, toast=toast))
         return
-    key = ("idle", tuple(id(a) for a in (arts or [])), net, status, page, pages)
+    key = ("idle", tuple(id(a) for a in (arts or [])), net, status, page, pages,
+           _toast_key(toast))
     img, hit = _patched(
         _idle_cache, key,
         lambda: compose_idle(arts, level, net, status, now=None, page=page,
-                             pages=pages),
+                             pages=pages, toast=toast),
         _PULSE_BAND, lambda d: _pulse(d, level))
     to_fb(img, band=_PULSE_BAND if hit else None)
 
@@ -836,6 +897,13 @@ if __name__ == "__main__":
     net = (os.environ.get("NP_NET", "wifi") or "").strip().lower() or None
     if net in ("off", "none"):
         net = None
+    # NP_TOAST=<mode> overlays the knob-feedback toast (Display 2 mode + levels) on
+    # the now-playing card or idle mosaic, to eyeball the banner off-Pi. gain and
+    # brightness are fixed dummies (same as NP_VIZCTL).
+    toast = None
+    if os.environ.get("NP_TOAST"):
+        toast = np_control.clamp_state(
+            {"mode": int(os.environ["NP_TOAST"]), "gain": 1.5, "brightness": 0.7})
     if np_setup.force_setup(os.environ):
         img = compose_setup(os.environ.get("NP_AP_SSID", "Now Playing 042"),
                             status="WAITING FOR WIFI")
@@ -867,10 +935,10 @@ if __name__ == "__main__":
         if os.environ.get("NP_NOW"):
             now = ({"title": title, "artist": artist}, placeholder_art(f"{artist} {title}", 300),
                    83, 225)
-            img = compose_idle(arts, net=net, now=now, page=page, pages=pages)
+            img = compose_idle(arts, net=net, now=now, page=page, pages=pages, toast=toast)
             what = f"recently-played + now strip ({len(all_arts)} covers, page {page+1}/{pages})"
         else:
-            img = compose_idle(arts, level=0.85, net=net, page=page, pages=pages)
+            img = compose_idle(arts, level=0.85, net=net, page=page, pages=pages, toast=toast)
             what = f"idle mosaic ({len(all_arts)} covers, page {page+1}/{pages})"
     elif os.environ.get("NP_DETAIL"):
         # NP_DETAIL previews the album-detail drill-down. NP_DETAIL=none|0 forces
@@ -905,7 +973,7 @@ if __name__ == "__main__":
         what = f"viz controls (mode {state['mode']})"
     else:
         img = compose(title, artist, album="Random Access Memories", year="2013",
-                      position=83, duration=225, net=net)
+                      position=83, duration=225, net=net, toast=toast)
         what = f"{title!r} - {artist!r}"
     if out:
         img.save(out)
