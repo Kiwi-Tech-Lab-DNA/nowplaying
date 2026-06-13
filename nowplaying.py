@@ -136,10 +136,17 @@ _viz_open = threading.Event()
 # 0 disables the feature (the watcher never starts).
 TOAST_SECONDS = np_config.get_float("visualizer", "knob_toast_seconds", default=20.0)
 VIZ_WATCH_SECONDS = 0.25  # how often the watcher polls the control + nav files
-# {state, until, axis}: the control state to overlay, when it expires, and which
-# axis the last knob turn moved — a *press* of that same knob dismisses the toast
-# early (a press of any other knob is ignored, reserved for future).
-_toast = {"state": None, "until": 0.0, "axis": None}
+# {state, until, axis, source}: the control state to overlay, when it expires, the
+# axis the toast is about, and what raised it — "turn" (a knob turn, the dismissable
+# case) or "toggle" (our own clock toggle, see _viz_watch). A *press* of the matching
+# knob dismisses only a "turn" toast; a press during a "toggle" toast toggles again.
+_toast = {"state": None, "until": 0.0, "axis": None, "source": None}
+
+# The viz mode to return to when a mode-knob press toggles the clock OFF again — the
+# mode that was showing when a press first switched Display 2 to the clock. Kept fresh
+# as the last NON-clock mode the panel was in (seeded at boot, updated on every knob
+# turn) so toggling back lands on a real visualization however the clock was reached.
+_clock_return_mode = None
 
 
 def _viz_defaults():
@@ -381,12 +388,16 @@ def _viz_watch():
       controls modal (_viz_open); a change while that modal is closed is a knob
       TURN. Raise the toast (and track which axis moved) and refresh the daemon's
       in-memory `viz_control` so opening the controls page later isn't stale.
-    - viz_nav.json — a knob PRESS the viz process writes (KnobReader). A press of
-      the knob currently being adjusted dismisses the toast early; any other knob's
-      press is ignored (reserved).
+    - viz_nav.json — a knob PRESS the viz process writes (KnobReader). The mode
+      knob's press is overloaded: while a *mode* TURN toast is up (the user is
+      actively turning mode) a press dismisses it early; otherwise a mode press
+      TOGGLES the Clock face — on→remember the current mode and show the clock,
+      off→restore that remembered mode (an easy "show me the time" and back, without
+      spinning through the modes). A gain/brightness press only dismisses its own
+      turn toast; any other press is ignored (reserved).
 
     Mirrors touch_listener: a tiny poll thread that wakes the main loop via `taps`."""
-    global viz_control
+    global viz_control, _clock_return_mode
     d = _viz_dir or np_store.state_dir()
     path = os.path.join(d, np_control.CONTROL_FILE)
     nav_path = os.path.join(d, np_control.NAV_FILE)
@@ -406,20 +417,49 @@ def _viz_watch():
                 viz_control = new
                 axis = _changed_axis(prev, new)
                 prev = dict(new)
+                if new.get("mode") != np_control.CLOCK_MODE:   # remember the last
+                    _clock_return_mode = new["mode"]           # real viz mode to
+                                                               # toggle back to
                 _toast["state"] = new
                 if axis:
                     _toast["axis"] = axis
+                _toast["source"] = "turn"     # a press of this knob dismisses it
                 _toast["until"] = time.monotonic() + TOAST_SECONDS
                 taps.put("toast")         # wake the loop to paint the toast promptly
-        # ---- a knob press (nav file changed) → maybe dismiss ----
+        # ---- a knob press (nav file changed) → dismiss, or jump to the clock ----
         nm = _mtime(nav_path)
         if nm != nav_last:
             nav_last = nm
             nav = np_control.load_nav(d)
-            if nav and _active_toast() is not None \
-                    and nav.get("axis") == _toast.get("axis"):
-                _toast["until"] = 0.0     # press of the adjusted knob → dismiss now
+            axis = nav.get("axis") if nav else None
+            if axis and _active_toast() is not None and axis == _toast.get("axis") \
+                    and _toast.get("source") == "turn":
+                _toast["until"] = 0.0     # press of the just-TURNED knob → dismiss now
                 taps.put("toast")         # repaint to clear it
+            elif axis == "mode":
+                # Mode press that isn't dismissing a turn toast → TOGGLE the clock.
+                # On a viz mode: remember it and switch Display 2 to the clock. On
+                # the clock: switch back to the remembered mode (the last real viz
+                # mode, or MODE_DEFAULT if we have none). We write viz_control (the
+                # viz process polls it) and raise our own "toggle" toast, then resync
+                # last/prev so the turn-watcher above doesn't re-toast our own write.
+                cur = np_control.clamp_state(viz_control)
+                if cur["mode"] == np_control.CLOCK_MODE:
+                    target = _clock_return_mode or np_control.DEFAULTS["mode"]
+                    if target == np_control.CLOCK_MODE:       # guard a clock default
+                        target = np_control.DEFAULTS["mode"]
+                else:
+                    _clock_return_mode = cur["mode"]
+                    target = np_control.CLOCK_MODE
+                viz_control = dict(cur, mode=target)
+                np_control.save(d, viz_control)
+                last = _mtime(path)
+                prev = dict(viz_control)
+                _toast["state"] = viz_control
+                _toast["axis"] = "mode"
+                _toast["source"] = "toggle"   # a following press toggles, not dismiss
+                _toast["until"] = time.monotonic() + TOAST_SECONDS
+                taps.put("toast")
 
 
 def load_art(url):
@@ -962,10 +1002,12 @@ def now_playing_loop():
 
 
 def main():
-    global viz_control, _viz_dir
+    global viz_control, _viz_dir, _clock_return_mode
     recognizer.set_capture_gain()             # USB mic powers up muted; un-mute it
     _viz_dir = np_store.state_dir()           # where the LED-control file lives
     viz_control = np_control.load(_viz_dir, _viz_defaults())   # persisted, else config
+    if viz_control.get("mode") != np_control.CLOCK_MODE:       # seed the clock-toggle
+        _clock_return_mode = viz_control["mode"]               # return target
     threading.Thread(target=touch_listener, daemon=True).start()
     if TOAST_SECONDS > 0:                      # watch for physical-knob writes →
         threading.Thread(target=_viz_watch, daemon=True).start()   # Display 1 toast

@@ -86,26 +86,13 @@ fps = 30.0            # render/redraw cap. default 30
 # and busier, but a heavier per-frame numpy pass on the Pi 3 (capture is decoupled,
 # so a slow frame just drops — it never overruns the mic). Clamped >= 0.
 stars = 50            # Warp starfield size. default 28
-# --- idle clock (shown when the room is silent, or when "Clock" mode is picked) --
-# A quiet room has no music, so the spectrum just twitches on the mic's noise
-# floor. Instead, after clock_hold_seconds of sustained silence the panel shows a
-# clock; it snaps back to the visualizer the instant sound returns. The clock
-# brightness follows the visualizer's `brightness` above. To show the clock ALL the
-# time, select "Clock" (mode 0) from Display 1's controls, or set `mode = 0` above.
-clock = true              # show a clock when silent (false = always spectrum). default true
+# --- clock face (shown only when "Clock" mode is selected) ----------------------
+# The clock is a selectable mode, NOT an auto-on-silence face: a quiet room just
+# keeps the visualizer running. Show the clock by selecting "Clock" (mode 0) from
+# Display 1's controls, setting `mode = 0` above, or PRESSING the mode knob. Its
+# brightness follows the visualizer's `brightness`; these two keys only format it.
 clock_24h = false         # true = 24h zero-padded (09:05); false = 12h, no leading zero (9:05). default false
 clock_blink = true        # blink the colon once per second. default true
-# RMS (0..32767 full-scale) at/below which a mic window counts as silence — the
-# same scale as [detection.silence] rms. Sits just above a stopped room's level
-# so a quiet musical passage isn't mistaken for silence; raise it if the clock
-# never appears, lower it if it appears while music is (quietly) playing.
-# Measured on this box: a quiet room peaks ~500-600 on the visualizer's short
-# (~46ms) RMS windows (vs the daemon's calmer 0.7s probes), and the gate resets on
-# ANY window over the floor — so this sits just above that room-noise ceiling, but
-# far below music. Re-measure with debug=true (the `rmsmax` field) if the mic/room
-# changes; lower it if the clock is slow to appear, raise it if it shows over music.
-clock_rms = 700           # default 300 (np_silence.SILENCE_RMS)
-clock_hold_seconds = 15   # sustained quiet before the clock takes over. default 15
 # --- lyrics mode (mode 36 — always the slot past the last viz mode) ---------------
 # "Lyrics" flashes the song's words one at a time, synced to the music (it needs
 # synced lyrics, fetched NetEase-then-LRCLIB by the main Pi and pushed over the LAN

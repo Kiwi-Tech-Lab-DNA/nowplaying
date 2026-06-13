@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Pure clock renderer for Display 2 — the LED-matrix idle clock.
+"""Pure clock renderer for Display 2 — the LED-matrix clock face.
 
-When the room goes quiet the spectrum visualizer has nothing to show but its own
-mic noise-floor jitter, so np_matrix swaps in a clock (see its SpectrumReader /
-SilenceGate gating). This module is the stdlib-only render half of that clock —
-a tiny bitmap font, the 12h/24h text formatting, and a centered, auto-scaled
-draw to a flat RGB framebuffer — so it's unit-testable on any machine, the same
-pure-vs-IO split as np_viz vs np_matrix (np_matrix owns the wall clock + panel).
+A selectable Display-2 face (np_control.CLOCK_MODE): np_matrix draws it instead
+of the spectrum whenever the user picks "Clock" — mode 0 in the cycle, the
+controls page, or a press of the mode knob (it is NOT auto-shown on silence; a
+quiet room keeps the visualizer running). This module is the stdlib-only render
+half of that clock — a tiny bitmap font, the 12h/24h text formatting, and a
+centered, auto-scaled draw to a flat RGB framebuffer — so it's unit-testable on
+any machine, the same pure-vs-IO split as np_viz vs np_matrix (np_matrix owns the
+wall clock + panel).
 
 render() returns the SAME framebuffer contract as np_viz.render: a bytearray of
 length w*h*3, row-major from the TOP-LEFT, so it drops straight into a PIL Image

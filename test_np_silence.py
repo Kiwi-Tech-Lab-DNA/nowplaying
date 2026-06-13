@@ -68,44 +68,6 @@ def test_needed_samples_floor_of_two():
     assert ns.needed_samples(sample_seconds=0, hold_seconds=9) == 2
 
 
-def test_gate_needs_consecutive_quiets_to_go_silent():
-    g = ns.SilenceGate(floor=300, needed=3)
-    assert not g.update(10.0)      # 1 quiet
-    assert not g.update(10.0)      # 2 quiet
-    assert g.update(10.0)          # 3rd consecutive quiet -> silent
-    assert g.silent
-
-
-def test_gate_one_loud_window_resets_the_count():
-    g = ns.SilenceGate(floor=300, needed=3)
-    g.update(10.0)
-    g.update(10.0)
-    assert not g.update(5000.0)    # loud -> count resets, not silent
-    assert not g.update(10.0)      # counting starts over: 1
-    assert not g.update(10.0)      # 2
-    assert g.update(10.0)          # 3 -> silent again
-
-
-def test_gate_un_silences_instantly_on_first_loud():
-    g = ns.SilenceGate(floor=300, needed=2)
-    g.update(10.0)
-    assert g.update(10.0)          # silent
-    assert not g.update(5000.0)    # one loud window flips it back immediately
-    assert not g.silent
-
-
-def test_gate_floor_is_inclusive():
-    # A level exactly at the floor counts as quiet (matches is_silence).
-    g = ns.SilenceGate(floor=300, needed=1)
-    assert g.update(300.0)
-    assert not g.update(300.1)
-
-
-def test_gate_needed_clamped_to_at_least_one():
-    g = ns.SilenceGate(floor=300, needed=0)
-    assert g.update(10.0)          # needed coerced to 1 -> silent on first quiet
-
-
 if __name__ == "__main__":
     import sys
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

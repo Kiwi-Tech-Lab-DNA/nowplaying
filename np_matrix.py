@@ -34,7 +34,6 @@ import np_config
 import np_control
 import np_knobs
 import np_lyrics
-import np_silence
 import np_viz
 
 FFT_SIZE = 2048          # matches viz.js; 44.1k/2048 -> ~21Hz bins, 1024 of them
@@ -75,10 +74,6 @@ class Spectrum:
              "-r", str(SAMPLE_RATE), "-c", "1", "-q"],
             stdout=subprocess.PIPE)
         self._bytes_per_frame = FFT_SIZE * 2     # 16-bit mono
-        # RMS (0..32767 S16 full-scale) of the most recent window, for the
-        # silence gate that swaps the panel to a clock when the room goes quiet.
-        # Same scale as np_silence.rms_s16le so the same config floor applies.
-        self.last_rms = 0.0
 
     def read(self):
         """Next spectrum as a python list of 0..1 magnitudes (bass->treble),
@@ -88,7 +83,6 @@ class Spectrum:
         if len(raw) < self._bytes_per_frame:
             return None
         samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-        self.last_rms = float(np.sqrt(np.mean(samples * samples))) * 32768.0
         mag = np.abs(np.fft.rfft(samples * self.window)) / FFT_SIZE
         if self.tilt_gain is not None:           # lift mids/highs onto the panel
             mag = mag * self.tilt_gain
@@ -123,22 +117,16 @@ class SpectrumReader(threading.Thread):
     audio cadence means bar fall-off stays correct regardless of render FPS.
     """
 
-    def __init__(self, spec, min_bin=1, max_bin=None, debug=False, gate=None):
+    def __init__(self, spec, min_bin=1, max_bin=None, debug=False):
         super().__init__(daemon=True)
         self.spec = spec
         self.min_bin, self.max_bin = min_bin, max_bin
         self.debug = debug
-        # Optional silence gate (np_silence.SilenceGate): fed one RMS per window,
-        # it debounces sustained quiet so the render loop can show a clock. None
-        # leaves `silent` permanently False (clock feature off).
-        self.gate = gate
         self._lock = threading.Lock()
         self._levels = [0.0] * np_viz.AUDIO_SZ
-        self._silent = False
         self._ended = False
         self._stop = False
         self._next_dbg = 0.0
-        self._rms_max = 0.0      # peak RMS since the last debug print (clock calib)
 
     def run(self):
         levels = [0.0] * np_viz.AUDIO_SZ
@@ -153,12 +141,9 @@ class SpectrumReader(threading.Thread):
                     return
                 levels = np_viz.log_gravity(freq, prev=levels,
                                             min_bin=self.min_bin, max_bin=self.max_bin)
-                silent = self.gate.update(self.spec.last_rms) if self.gate else False
                 with self._lock:
                     self._levels = levels
-                    self._silent = silent
                 if self.debug:
-                    self._rms_max = max(self._rms_max, self.spec.last_rms)
                     self._log_bands(levels)
         finally:
             with self._lock:
@@ -166,30 +151,21 @@ class SpectrumReader(threading.Thread):
 
     def _log_bands(self, levels):
         """Throttled calibration print (NP_VIZ_DEBUG / [visualizer] debug), watched
-        in `journalctl -u nowplaying-viz`:
-        - `rms`/`rmsmax` are the current and last-second-peak mic RMS the idle-clock
-          gate sees. In a QUIET room, set [visualizer] clock_rms just above `rmsmax`
-          (the gate resets on any single window over the floor, so it's the peak —
-          not the average — that must clear it); `silent=True` means the clock is up.
-        - `low`/`mid`/`high` are the spectrum bands: while music plays, if `high`
-          stays near 0 the upper panel is dead — lower max_hz or raise tilt."""
+        in `journalctl -u nowplaying-viz`: `low`/`mid`/`high` are the spectrum
+        bands — while music plays, if `high` stays near 0 the upper panel is dead,
+        so lower max_hz or raise tilt."""
         now = time.monotonic()
         if now < self._next_dbg:
             return
         self._next_dbg = now + 1.0
         lo, mid, hi = np_viz.band_levels(levels)
-        floor = self.gate.floor if self.gate else None
-        silent = self.gate.silent if self.gate else False
-        print(f"viz: rms={self.spec.last_rms:6.0f} rmsmax={self._rms_max:6.0f} "
-              f"floor={floor} silent={silent} | low={lo:.2f} mid={mid:.2f} "
+        print(f"viz: low={lo:.2f} mid={mid:.2f} "
               f"high={hi:.2f} peak={max(levels):.2f}")
-        self._rms_max = 0.0
 
     def snapshot(self):
-        """(latest levels, stream_ended bool, room_silent bool) for the render
-        loop — `room_silent` is the debounced gate state (False if no gate)."""
+        """(latest levels, stream_ended bool) for the render loop."""
         with self._lock:
-            return self._levels, self._ended, self._silent
+            return self._levels, self._ended
 
     def close(self):
         self._stop = True
@@ -1088,7 +1064,7 @@ class KnobReader(threading.Thread):
             pass
 
 
-# --- idle clock: what the panel shows when the room is silent ---------------
+# --- clock face: what the panel shows when "Clock" mode is selected ---------
 
 class ClockFace:
     """Renders Display 2's idle clock and caches the frame, re-rendering only when
@@ -1346,13 +1322,11 @@ def _cfg():
         max_db=float(g("max_db", default=-30.0)),
         smoothing=float(g("smoothing", default=0.6)),
         debug=bool(os.environ.get("NP_VIZ_DEBUG") or g("debug", default=False)),
-        # Idle clock: when the room is quiet the spectrum only shows mic noise, so
-        # swap in a clock after `clock_hold_seconds` of sustained sub-floor RMS.
-        clock=bool(g("clock", default=True)),
+        # Clock face (np_control.CLOCK_MODE): shown only when the user selects the
+        # "Clock" mode — mode 0 in the cycle, or a press of the mode knob. These
+        # just format it; the visualizer keeps running in a silent room.
         clock_24h=bool(g("clock_24h", default=False)),
         clock_blink=bool(g("clock_blink", default=True)),
-        clock_rms=float(g("clock_rms", default=np_silence.SILENCE_RMS)),
-        clock_hold=float(g("clock_hold_seconds", default=15.0)),
         # Lyrics mode (np_control.LYRICS_MODE): which spectrum mode to show when
         # the now-playing track has NO synced lyrics. Must be a real viz mode
         # (1..N) — a clock/lyrics value falls back to the viz default.
@@ -1468,25 +1442,15 @@ def _run_panel():
     min_bin = max(1, hz_to_bin(cfg["min_hz"]))
     spec = Spectrum(mic, smoothing=cfg["smoothing"],
                     min_db=cfg["min_db"], max_db=cfg["max_db"], tilt=cfg["tilt"])
-    # Silence gate for the idle clock: one RMS per FFT window (~46 ms), going
-    # quiet only after clock_hold_seconds of sustained sub-floor level and back
-    # to the spectrum the instant sound returns. Disabled (no gate) when the
-    # clock is turned off, so `silent` stays False and the spectrum always shows.
-    # Clock face for Display 2. It shows when the user selects the "Clock" mode
-    # (np_control.CLOCK_MODE) from Display 1's controls page, OR — while a spectrum
-    # mode is active — once the room holds quiet (the silence gate below). Always
-    # built (a cheap cached bitmap) since the clock mode is always selectable; the
-    # gate is built only when clock-on-silence is enabled ([visualizer] clock).
+    # Clock face for Display 2. It shows ONLY when the user selects the "Clock"
+    # mode (np_control.CLOCK_MODE) — mode 0 in the cycle, the controls page, or a
+    # press of the mode knob. The visualizer is never auto-swapped for a clock on
+    # silence; a quiet room just keeps the spectrum running. Always built (a cheap
+    # cached bitmap) since the clock mode is always selectable.
     clockface = ClockFace(cfg["cols"], cfg["rows"],
                           fmt24=cfg["clock_24h"], blink=cfg["clock_blink"])
-    gate = None
-    if cfg["clock"]:
-        window_s = FFT_SIZE / SAMPLE_RATE
-        needed = np_silence.needed_samples(sample_seconds=window_s,
-                                           hold_seconds=cfg["clock_hold"])
-        gate = np_silence.SilenceGate(floor=cfg["clock_rms"], needed=needed)
     reader = SpectrumReader(spec, min_bin=min_bin, max_bin=max_bin,
-                            debug=cfg["debug"], gate=gate)
+                            debug=cfg["debug"])
     reader.start()
     # Seed mode/gain/brightness from the daemon's live control file (persisted across
     # reboot), falling back to config.toml's [visualizer] defaults. NP_VIZ_MODE still
@@ -1549,18 +1513,13 @@ def _run_panel():
             renderer, cover = controls.maybe_apply(t0, renderer, cover, force=force)
             if cover:
                 cover.maybe_update(t0)
-            levels, ended, silent = reader.snapshot()
+            levels, ended = reader.snapshot()
             if ended:                              # mic stream gone
                 break
             selected = controls.applied["mode"]    # selected mode (renderer.mode may
                                                    # be the lyrics fallback spectrum)
-            # The silence gate outranks every face, lyrics included: a room that
-            # has held quiet for clock_hold_seconds has no music for words to sync
-            # to (stale lyrics would keep extrapolating; the no-lyrics fallback
-            # would just twitch on the noise floor). A quiet passage inside a song
-            # can't trip this — the gate needs ~15s of sustained sub-floor level.
-            if selected == np_control.CLOCK_MODE or silent:     # clock face:
-                img = clockface.image(time.localtime(), renderer.brightness)  # selected, or silence-gated
+            if selected == np_control.CLOCK_MODE:               # clock face (selected)
+                img = clockface.image(time.localtime(), renderer.brightness)
             elif selected == np_control.LYRICS_MODE:        # one-word lyrics face…
                 img = lyricsface.frame(t0, levels, t0 - start, renderer.brightness)
                 if img is None:                             # …no lyrics → spectrum
