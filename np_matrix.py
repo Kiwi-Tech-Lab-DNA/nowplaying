@@ -32,6 +32,7 @@ import time
 import np_clock
 import np_config
 import np_control
+import np_knobs
 import np_lyrics
 import np_silence
 import np_viz
@@ -748,8 +749,11 @@ class VizControls:
         (shown when the track has no synced lyrics); every other mode is itself."""
         return self.lyrics_fallback if mode == np_control.LYRICS_MODE else mode
 
-    def maybe_apply(self, now, renderer, cover):
-        if now < self._next_poll:
+    def maybe_apply(self, now, renderer, cover, force=False):
+        # `force` (a physical-knob write just landed) bypasses the poll throttle so
+        # a turned knob applies on the very next frame instead of waiting out
+        # POLL_SECONDS — the snappy-feel path the KnobReader's Event drives.
+        if not force and now < self._next_poll:
             return renderer, cover
         self._next_poll = now + self.POLL_SECONDS
         new = np_control.load(_control_state_dir(), self.applied)
@@ -773,6 +777,212 @@ class VizControls:
             print(f"viz controls: gain={new['gain']} brightness={new['brightness']}")
         self.applied = new
         return renderer, cover
+
+
+# --- physical knobs: encoders -> the viz control file -----------------------
+
+class _SeesawBackend:
+    """Live Adafruit I2C QT rotary encoders (seesaw, #5880) on the panel Pi's free
+    I2C bus — one rotaryio.IncrementalEncoder per knob address. Blinka + seesaw are
+    lazy-imported here so the host/test path (and a box with knobs disabled) never
+    needs them. `position()` returns the seesaw's *absolute* accumulated count, the
+    one number KnobReader samples."""
+
+    def __init__(self, knobs):
+        import board
+        import busio
+        from adafruit_seesaw import rotaryio, seesaw
+        i2c = busio.I2C(board.SCL, board.SDA)
+        self._enc = {}
+        for k in knobs:
+            ss = seesaw.Seesaw(i2c, addr=k.address)
+            self._enc[k.address] = rotaryio.IncrementalEncoder(ss)
+
+    def position(self, knob):
+        return int(self._enc[knob.address].position)
+
+    def close(self):
+        pass
+
+
+class _FakeKnobBackend:
+    """Keyboard stand-in for the seesaw chain (NP_KNOBS_FAKE / `np_matrix.py
+    knobs`). Each keypress nudges a virtual per-knob count, so the whole
+    KnobReader -> np_knobs -> np_control path is exercisable with no I2C hardware —
+    on the host before the encoders land, or on the Pi to drive the real panel from
+    the keyboard. A daemon thread reads single chars in cbreak mode (foreground
+    only — the systemd unit has no TTY), bumping the matching knob's count by one
+    detent; KnobReader samples `position()` exactly as it would the seesaw.
+
+    Keys (lower = counter-clockwise/down, UPPER = clockwise/up):
+      m/M mode   g/G gain   b/B brightness   q quit
+    """
+
+    KEYS = {
+        "m": ("mode", -1),       "M": ("mode", +1),
+        "g": ("gain", -1),       "G": ("gain", +1),
+        "b": ("brightness", -1), "B": ("brightness", +1),
+    }
+
+    def __init__(self, knobs):
+        self._addr = {k.axis: k.address for k in knobs}
+        self._cpd = {k.axis: max(1, int(k.counts_per_detent)) for k in knobs}
+        self._counts = {k.address: 0 for k in knobs}
+        self._lock = threading.Lock()
+        self._stop = False
+        self._restore = None
+        self.quit = False                       # 'q' pressed — headless harness exits
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        import select
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        try:
+            self._restore = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        except (termios.error, ValueError):
+            print("knobs fake: no TTY — keyboard disabled (run in a foreground shell)")
+            return
+        print("knobs fake: m/M mode   g/G gain   b/B brightness   q quit")
+        while not self._stop:
+            if not select.select([fd], [], [], 0.1)[0]:
+                continue
+            ch = sys.stdin.read(1)
+            if ch == "q":
+                self.quit = True
+                break
+            move = self.KEYS.get(ch)
+            if not move:
+                continue
+            axis, direction = move
+            addr = self._addr.get(axis)
+            if addr is None:
+                continue
+            with self._lock:
+                self._counts[addr] += direction * self._cpd[axis]
+
+    def position(self, knob):
+        with self._lock:
+            return self._counts[knob.address]
+
+    def close(self):
+        self._stop = True
+        if self._restore is not None:
+            import termios
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._restore)
+            except (termios.error, ValueError):
+                pass
+
+
+def _make_knob_backend(knobs):
+    """The seesaw reader, or the keyboard fake when NP_KNOBS_FAKE is set."""
+    if os.environ.get("NP_KNOBS_FAKE"):
+        return _FakeKnobBackend(knobs)
+    return _SeesawBackend(knobs)
+
+
+class KnobReader(threading.Thread):
+    """Polls the chained rotary encoders and folds each turn into viz_control.json —
+    the physical twin of Display 1's touch controls.
+
+    Each seesaw decodes its own quadrature and reports an absolute count; this
+    thread samples all knobs ~30 Hz (an I2C read is tiny and, like SpectrumReader,
+    decoupled from render so a slow frame never delays a knob and a knob read never
+    gates a frame), runs np_knobs to turn count deltas into np_control actions, and
+    writes the SAME control file VizControls.maybe_apply already polls. So a knob is
+    just another writer of the one funnel — it inherits all of np_control's
+    clamp/wrap/persist and VizControls' rebuild logic, exactly like the touch UI.
+
+    Two robustness legs from the build doc:
+    - **Seed each baseline from a FIRST real read**, not 0: the seesaw keeps its
+      accumulated count across a viz-service restart, so a 0 baseline would read as
+      a huge bogus turn. (np_knobs.apply_rotation *also* caps any delta past
+      MAX_DETENTS_PER_POLL as a glitch and resyncs — belt and suspenders.)
+    - **Reload-then-persist** on each write: re-read the file immediately before
+      applying, so a touch-UI write that landed between polls isn't clobbered with
+      stale knob values.
+
+    Writes are coalesced: a fast spin updates the in-memory target every detent but
+    only writes the file once the knob settles (`settle` quiet), because every
+    *mode* write triggers a full VizRenderer rebuild in maybe_apply — a spin across
+    all modes would otherwise mean dozens of SD writes + rebuilds in a second. On a
+    real write it sets `event` so the render loop applies immediately (snappy feel)
+    rather than waiting out maybe_apply's poll.
+    """
+
+    POLL_SECONDS = 0.03                          # ~30 Hz sample of the seesaw counters
+    SETTLE_SECONDS = 0.2                         # coalesce a spin into one file write
+
+    def __init__(self, knobs, state_dir_fn, fallback, backend,
+                 event=None, settle=SETTLE_SECONDS):
+        super().__init__(daemon=True)
+        self.knobs = list(knobs)
+        self._dir_fn = state_dir_fn              # callable -> current control dir
+        self._fallback = dict(fallback)          # load() fallback before the file exists
+        self.backend = backend
+        self.event = event or threading.Event()  # set on a write; render loop watches it
+        self.settle = settle
+        self._stop = False
+        self._baseline = {}                      # count adopted at the last write
+        self._last_counts = {}                   # previous poll's counts (motion detect)
+        self._moved_at = 0.0
+
+    def _seed(self):
+        """Baseline every knob from one real read (see class docstring)."""
+        for k in self.knobs:
+            try:
+                c = int(self.backend.position(k))
+            except Exception as e:                # a wedged knob mustn't kill the thread
+                print(f"knobs: seed read failed for {hex(k.address)}: {e}")
+                c = 0
+            self._baseline[k.address] = c
+            self._last_counts[k.address] = c
+
+    def run(self):
+        self._seed()
+        while not self._stop:
+            now = time.monotonic()
+            try:
+                counts = {k.address: int(self.backend.position(k)) for k in self.knobs}
+            except Exception as e:                # transient I2C hiccup: back off, retry
+                print("knobs: read failed:", e)
+                time.sleep(0.5)
+                continue
+            if counts != self._last_counts:       # still turning — push the settle out
+                self._moved_at = now
+                self._last_counts = counts
+            pending = any(counts[a] != self._baseline[a] for a in self._baseline)
+            if pending and (now - self._moved_at) >= self.settle:
+                self._flush(counts)
+            time.sleep(self.POLL_SECONDS)
+
+    def _flush(self, counts):
+        """Apply the detents accumulated since the last write and persist once."""
+        d = self._dir_fn()
+        # Reload first so a touch-UI write between polls isn't clobbered with stale
+        # knob values — the daemon's touch handler does the same on its side.
+        state = np_control.load(d, self._fallback)
+        before = dict(state)
+        for k in self.knobs:
+            state, baseline = np_knobs.apply_rotation(
+                state, k, self._baseline[k.address], counts[k.address])
+            self._baseline[k.address] = baseline  # adopt new baseline even on a glitch
+        if state != before:
+            np_control.save(d, state)
+            self._fallback = state
+            self.event.set()                      # wake the render loop to apply now
+            print(f"knobs: mode={state['mode']} ({np_control.mode_name(state['mode'])}) "
+                  f"gain={state['gain']} brightness={state['brightness']}")
+
+    def close(self):
+        self._stop = True
+        try:
+            self.backend.close()
+        except Exception:
+            pass
 
 
 # --- idle clock: what the panel shows when the room is silent ---------------
@@ -973,6 +1183,44 @@ def _lyrics_fallback(m):
     return m if m in np_viz.MODE_NAMES else np_viz.MODE_DEFAULT
 
 
+def _parse_wb(s):
+    """Parse a 'r,g,b' white-balance string into a clamped (r,g,b) tuple of 0..255
+    per-channel gains; falls back to identity (255,255,255) on a malformed value."""
+    try:
+        r, g, b = (max(0, min(255, int(c))) for c in str(s).split(","))
+        return (r, g, b)
+    except (ValueError, TypeError):
+        return (255, 255, 255)
+
+
+def _wb_lut(wb):
+    """A 768-entry per-band Image.point() LUT applying channel gains wb=(r,g,b),
+    or None when wb is identity (255,255,255) so the funnel skips the call."""
+    if wb == (255, 255, 255):
+        return None
+    return [min(255, i * wb[0] // 255) for i in range(256)] + \
+           [min(255, i * wb[1] // 255) for i in range(256)] + \
+           [min(255, i * wb[2] // 255) for i in range(256)]
+
+
+def _knob_layout(g):
+    """The physical-knob layout from [visualizer], defaulting to
+    np_knobs.DEFAULT_LAYOUT (the chained 0x36/0x37/0x38 encoders = mode/brightness/
+    gain). Each knob's `<axis>_reverse` flips a backwards-mounted encoder so
+    clockwise still means 'up', and `<axis>_counts_per_detent` handles a unit that
+    reports more than one count per click — both bench-tunable in config without a
+    code change (the seesaw lib often reports clockwise as *decreasing*, so expect
+    to set a reverse or two on first wiring)."""
+    layout = []
+    for k in np_knobs.DEFAULT_LAYOUT:
+        layout.append(np_knobs.Knob(
+            k.address, k.axis,
+            reverse=bool(g(f"{k.axis}_reverse", default=k.reverse)),
+            counts_per_detent=int(g(f"{k.axis}_counts_per_detent",
+                                    default=k.counts_per_detent))))
+    return tuple(layout)
+
+
 def _cfg():
     """Visualizer settings from config.toml [visualizer], with np_viz defaults."""
     g = lambda *p, **k: np_config.get("visualizer", *p, **k)
@@ -1019,8 +1267,21 @@ def _cfg():
         slowdown=int(g("slowdown_gpio", default=2)),
         pwm_bits=int(g("pwm_bits", default=11)),
         hw_brightness=int(g("hw_brightness", default=70)),
+        # Per-channel white-balance correction for the panel's white point seen
+        # through the diffuser stack. The Chemcast black-LED acrylic absorbs green
+        # more than red/blue, casting the panel's white toward magenta/purple;
+        # these 0..255 gains (255 = untouched) are applied to every frame at the
+        # SetImage funnel, so white reads neutral and all colors shift with it.
+        # "255,255,255" = off. Measured behind the black acrylic: "215,255,218".
+        white_balance=_parse_wb(g("white_balance", default="255,255,255")),
         limit_refresh=int(g("limit_refresh_hz", default=0)),
         drop_privileges=bool(g("drop_privileges", default=False)),
+        # Physical knobs (Display 2): three I2C QT encoders driving mode/brightness/
+        # gain. Off by default — a box without the encoders wired must not try to
+        # open the seesaw bus. NP_KNOBS_FAKE forces them on with the keyboard fake.
+        knobs=bool(g("knobs", default=False)),
+        knob_layout=_knob_layout(g),
+        knob_settle=float(g("knob_settle_seconds", default=KnobReader.SETTLE_SECONDS)),
     )
 
 
@@ -1148,7 +1409,26 @@ def _run_panel():
     # Display 2's lyrics face: one word at a time, synced to the song (a separate
     # Pi's daemon writes the sync file; the LAN sync mirrors it here).
     lyricsface = LyricsFace(cfg["cols"], cfg["rows"], show_pos=cfg["lyrics_debug"])
+    # Physical knobs: a background thread that turns the encoders into writes of the
+    # same viz_control.json VizControls polls (so a knob == a touch tap). Started
+    # only when enabled (or NP_KNOBS_FAKE forces the keyboard fake) — a box without
+    # encoders wired must not poke the I2C bus. NP_VIZ_MODE pins the mode for a
+    # debug run, so skip the knobs then (mode-switching is intentionally disabled).
+    knob_reader = None
+    if (cfg["knobs"] or os.environ.get("NP_KNOBS_FAKE")) and forced_mode is None:
+        try:
+            backend = _make_knob_backend(cfg["knob_layout"])
+            knob_reader = KnobReader(cfg["knob_layout"], _control_state_dir, state,
+                                     backend, settle=cfg["knob_settle"])
+            knob_reader.start()
+            kind = "FAKE keyboard" if os.environ.get("NP_KNOBS_FAKE") else "I2C seesaw"
+            print(f"knobs: {len(cfg['knob_layout'])} encoder(s) on {kind}")
+        except Exception as e:                     # bad bus / missing deps: degrade,
+            print("knobs: disabled (init failed):", e)   # the panel still runs
     frame_dt = 1.0 / max(cfg["fps"], 1.0)
+    # Per-channel white-balance LUT correcting the panel's magenta cast through the
+    # black acrylic (None = identity, skip). Applied to every face at SetImage.
+    wb_lut = _wb_lut(cfg["white_balance"])
     start = time.monotonic()                   # t=0 for the time-driven shape modes
     print(f"visualizer up: mode {state['mode']} ({np_control.mode_name(state['mode'])}), "
           f"gain={state['gain']} brightness={state['brightness']}, "
@@ -1156,7 +1436,13 @@ def _run_panel():
     try:
         while True:
             t0 = time.monotonic()
-            renderer, cover = controls.maybe_apply(t0, renderer, cover)
+            # A knob write since last frame forces an immediate apply (skip the
+            # 0.4s poll) so a turned knob reacts on the next frame.
+            force = False
+            if knob_reader is not None and knob_reader.event.is_set():
+                knob_reader.event.clear()
+                force = True
+            renderer, cover = controls.maybe_apply(t0, renderer, cover, force=force)
             if cover:
                 cover.maybe_update(t0)
             levels, ended, silent = reader.snapshot()
@@ -1179,14 +1465,59 @@ def _run_panel():
             else:
                 img = Image.frombytes("RGB", (cfg["cols"], cfg["rows"]),
                                       renderer.render(levels, t0 - start))
+            if wb_lut is not None:             # neutralize the acrylic's magenta cast
+                img = img.point(wb_lut)
             canvas.SetImage(img)
             canvas = matrix.SwapOnVSync(canvas)
             time.sleep(max(0.0, frame_dt - (time.monotonic() - t0)))
     finally:
         reader.close()
+        if knob_reader is not None:
+            knob_reader.close()
+
+
+def _run_knobs_headless():
+    """Bench harness: drive the knobs from the keyboard and watch viz_control.json
+    change — the whole KnobReader -> np_knobs -> np_control path with no LED matrix
+    and no I2C hardware. Forces the keyboard fake, so it runs on the host or on the
+    Pi before the encoders are wired. `python3 np_matrix.py knobs`.
+
+    The real panel then reacts live: run this in one shell while the visualizer
+    polls the same control file in another (or set NP_KNOBS_FAKE=1 on the panel
+    itself to drive the actual LEDs from the keyboard)."""
+    os.environ.setdefault("NP_KNOBS_FAKE", "1")
+    cfg = _cfg()
+    layout = cfg["knob_layout"]
+    # Need a real state dir to write the control file. Off-Pi there may be none yet;
+    # create the XDG dir the daemon would use and point the reader at it.
+    d = _control_state_dir()
+    if not d:
+        d = os.environ.setdefault("NP_STATE_DIR",
+                                  os.path.expanduser("~/.local/share/nowplaying"))
+        os.makedirs(d, exist_ok=True)
+    fallback = np_control.clamp_state({"mode": cfg["mode"], "gain": cfg["gain"],
+                                       "brightness": cfg["brightness"]})
+    state = np_control.load(_control_state_dir(), fallback)
+    backend = _make_knob_backend(layout)
+    reader = KnobReader(layout, _control_state_dir, state, backend,
+                        settle=cfg["knob_settle"])
+    print(f"knobs harness: writing {np_control.CONTROL_FILE} in {d}")
+    print(f"start: mode={state['mode']} ({np_control.mode_name(state['mode'])}) "
+          f"gain={state['gain']} brightness={state['brightness']}")
+    reader.start()
+    try:
+        while reader.is_alive() and not getattr(backend, "quit", False):
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        reader.close()
+        print("\nknobs harness: stopped")
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "knobs":
+        return _run_knobs_headless()
     png = os.environ.get("NP_PNG")
     if png:
         _png_preview(png)

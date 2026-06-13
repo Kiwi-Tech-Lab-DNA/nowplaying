@@ -4,15 +4,31 @@ Three rotary encoders to control the Display-2 visualizer's **mode**, **brightne
 and **mic sensitivity** with physical knobs — no touch, no redeploy. This doc is the
 pick-up point: what's done, what the hardware is, and the exact remaining work.
 
-## Status (2026-06-09)
+## Status (2026-06-12)
 
 - ✅ **Pure logic done + tested.** `np_knobs.py` + `test_np_knobs.py` (green on the host
   via the stdlib runner). It turns an encoder's absolute count into `np_control` actions
   and owns the brightness hardware/software split. Nothing here needs hardware.
-- ⏳ **IO half not started** — the `KnobReader` thread, runtime hw-brightness, the
-  provisioning/deps, and the sync-ownership flip. All detailed below.
-- 📦 **Parts ordered** (Adafruit cart): 3× #5880 I2C QT rotary encoders, 2× #4399 50mm
-  STEMMA QT cables, 1× #4397 QT→female-socket jumper. Knobs: Doug has his own.
+- ✅ **Hardware wired + verified (2026-06-12).** 3 encoders chained, address jumpers
+  soldered (A0→0x37, A1→0x38), powered from the RGB Matrix Bonnet's broken-out **5V**
+  pad (no 3V3 on this bonnet's front row; seesaw takes 3–5V), SDA/SCL/GND to the bonnet.
+  `i2cdetect -y 1` on `nowplaying` shows **0x36 0x37 0x38**.
+- ✅ **Reader + fake harness done (2026-06-12).** `np_matrix.KnobReader` (the polling
+  thread), `_SeesawBackend` / `_FakeKnobBackend` (swappable), the `NP_KNOBS_FAKE`
+  keyboard harness + `python3 np_matrix.py knobs` headless entry, config keys (`knobs`,
+  `<axis>_reverse`, `<axis>_counts_per_detent`, `knob_settle_seconds`), and
+  `test_np_matrix_knobs.py` (seed/glitch/reload-then-persist/coalesce, green on host).
+  **Verified on real hardware 2026-06-12**: deployed with `knobs=true`, all three
+  encoders drive their axis (CW=up, no reverse), the journal shows each `knobs:`
+  write applied on the next frame (`viz controls:`), panel reacts live. Deps were
+  hand-installed on the Pi (`adafruit-blinka adafruit-circuitpython-seesaw` into
+  system python3) — **still need to fold into `provision.sh` (item 4)** so a
+  re-provision keeps them.
+- ⏳ **Still IO-pending:** runtime hw-brightness combine (item 2 — the brightness knob
+  currently drives *software* dim only), provisioning deps + I2C-enable (item 4), and
+  the sync-ownership flip (item 5; moot on the single-Pi product). Details below.
+- 📦 **Parts:** 3× #5880 I2C QT rotary encoders, 2× #4399 50mm STEMMA QT cables, 1×
+  #4397 QT→female-socket jumper. (All arrived + installed.)
 
 ## Decisions already locked (don't re-litigate)
 

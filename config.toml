@@ -160,7 +160,13 @@ slowdown_gpio = 2     # raise to 3-4 if the panel glitches on a Pi 3. default 2
 # otherwise crater it below flicker-fusion -> horizontal banding). 8 keeps ample
 # color for the visualizer; raise toward 11 only if you see color banding.
 pwm_bits = 8          # color depth. default 11
-hw_brightness = 70    # panel hardware brightness 0..100 (run brighter behind the diffuser). default 70
+hw_brightness = 100   # panel hardware brightness 0..100 (run brighter behind the diffuser). default 70
+# Per-channel white-balance, "r,g,b" gains 0..255 (255 = untouched), applied to
+# every frame. The Chemcast black-LED acrylic absorbs green more than red/blue, so
+# the panel's white casts magenta/purple through it; knocking red+blue down to ~85%
+# neutralizes it (and shifts all colors with it). Measured on this box behind the
+# black acrylic. "255,255,255" disables the correction (e.g. a bare panel).
+white_balance = "215,255,218"   # default "255,255,255" (off)
 # Pin the panel refresh rate (Hz) so it doesn't fluctuate under our variable Python
 # load and show as flickering horizontal bands. 0 = unlimited. The hzeller demo
 # holds ~190Hz at these settings, so e.g. 120 is a safe, flicker-free constant.
@@ -169,3 +175,18 @@ limit_refresh_hz = 0  # default 0 (unlimited)
 # the visualizer's post-init mic capture (daemon isn't in the audio group). Keep
 # privileges off so the dedicated appliance process retains mic + file access.
 drop_privileges = false   # default false
+# Physical knobs (Display 2): three Adafruit I2C QT rotary encoders (seesaw, #5880)
+# chained on the panel's free I2C bus, driving the visualizer's mode / brightness /
+# gain — the same three settings as Display 1's touch UI, but as real knobs. Off by
+# default: a box without the encoders wired must not poke the I2C bus. Addresses are
+# fixed by np_knobs.DEFAULT_LAYOUT (0x36 mode, 0x37 brightness, 0x38 gain). If a knob
+# turns the wrong way on first wiring (the seesaw often reports clockwise as
+# decreasing), flip just that axis with <axis>_reverse — no code change. A unit that
+# double-steps per click gets <axis>_counts_per_detent. knob_settle coalesces a fast
+# spin into one write (every mode write rebuilds the renderer). Test with no hardware:
+# `NP_KNOBS_FAKE=1 python3 np_matrix.py knobs` (keyboard: m/M g/G b/B).
+knobs = true               # wired + verified 2026-06-12 (i2cdetect 0x36/0x37/0x38, all axes CW=up, no reverse)
+# mode_reverse = false     # flip if the mode knob steps backwards
+# brightness_reverse = false
+# gain_reverse = false
+knob_settle_seconds = 0.2  # quiet time before a spin is written. default 0.2
