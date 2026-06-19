@@ -43,6 +43,10 @@ DEFAULT_LOOKS = [
     {"label": "Ocean", "preset": "ocean", "effect_id": "diamond2d"},
     {"label": "Neon Pulse", "preset": "neon-pulse", "effect_id": "diamond2d"},
     {"label": "Sunset", "preset": "sunset", "effect_id": "diamond2d"},
+    # synced one-word lyrics (custom lyrics2d effect reads the daemon's lyrics.json;
+    # empty config auto-detects the nowplaying state dir). Falls back to black when
+    # the track has no synced lyrics.
+    {"label": "Lyrics", "effect": "lyrics2d", "config": {}},
     {"label": "Graphic EQ", "effect": "equalizer2d",
      "config": {"bands": 32, "peak_marks": True, "gradient": "Rainbow"}},
     # a built-in preset (exercises "category")
