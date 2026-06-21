@@ -19,10 +19,11 @@ Test off-hardware against a running LedFx (drives the panel via the DDP bridge):
     python3 ledfx_knobs.py --simulate "bright:-2,mode:+3" # several axes at once
 
 Run on the Pi (real encoders):
-    python3 ledfx_knobs.py --ledfx http://127.0.0.1:8888 --virtual hub75-bridge
+    python3 ledfx_knobs.py --ledfx http://127.0.0.1:8888 --virtual hub75-esp32
 """
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -30,7 +31,12 @@ import urllib.request
 
 # Pure, tested detent core from the appliance. Only the stdlib-safe helpers —
 # NOT apply_rotation (that folds through np_control's np_viz mode model).
-from np_knobs import DEFAULT_LAYOUT, Knob, consumed_count, detents
+from np_knobs import (DEFAULT_LAYOUT, MAX_DETENTS_PER_POLL, Knob,
+                      consumed_count, detents)
+# Just the toast-file IO (stdlib-safe, no viz coupling): on each knob turn we drop
+# a feedback payload in the shared state dir so the now-playing daemon overlays a
+# mode/brightness/gain toast on the 5" LCD. See np_control.save_ledfx_toast.
+from np_control import LEDFX_TOAST_FILE, save_ledfx_toast
 
 # A "look" is one entry the mode knob cycles to. Three shapes:
 #   {"label", "preset": <id>, "effect_id": <type>}                 -> a saved (user) preset
@@ -70,10 +76,28 @@ def _clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+def _state_dir(override=None):
+    """The nowplaying shared state dir where Display 1 (nowplaying.py) looks for
+    the knob-toast file. Mirrors np_store.state_dir's order without importing it
+    (np_store pulls in PIL): an explicit override / NP_STATE_DIR env wins, else the
+    appliance's XDG dir. Returns the first one we can create, or None (toasts off —
+    knob control still works)."""
+    for d in (override, os.environ.get("NP_STATE_DIR"),
+              os.path.expanduser("~/.local/share/nowplaying")):
+        if not d:
+            continue
+        try:
+            os.makedirs(d, exist_ok=True)
+            return d
+        except OSError:
+            continue
+    return None
+
+
 class LedFxControl:
     """Holds the live control state and pushes changes to LedFx over REST."""
 
-    def __init__(self, base, virtual, looks, gain_field="speed"):
+    def __init__(self, base, virtual, looks, gain_field="speed", toast_dir=None):
         self.base = base.rstrip("/")
         self.virtual = virtual
         self.looks = looks
@@ -81,6 +105,10 @@ class LedFxControl:
         self.look_idx = 0
         self.brightness = BRIGHT_MAX
         self.gain = 1.0
+        # where to drop the LCD knob-toast (None → feature off); seq lets the
+        # watcher tell consecutive writes apart even at sub-mtime granularity.
+        self.toast_dir = toast_dir
+        self._toast_seq = 0
 
     # --- HTTP -------------------------------------------------------------
     def _api(self, method, path, body=None):
@@ -149,6 +177,23 @@ class LedFxControl:
         })
         return bool(r and r.get("status") == "success")
 
+    def _emit_toast(self, axis):
+        """Best-effort: write the live knob state to the shared toast file so the
+        now-playing daemon pops a mode/brightness/gain overlay on its LCD. Never
+        raises — the readout is optional; knob control must not depend on it."""
+        if not self.toast_dir:
+            return
+        self._toast_seq += 1
+        save_ledfx_toast(self.toast_dir, {
+            "seq": self._toast_seq,
+            "axis": axis,
+            "label": self.looks[self.look_idx].get("label", "?"),
+            "brightness": round(self.brightness, 3),
+            "gain": round(self.gain, 3),
+            "gain_min": GAIN_MIN,
+            "gain_max": GAIN_MAX,
+        })
+
     def step(self, axis, d):
         """Apply `d` signed detents to one axis."""
         if not d:
@@ -166,6 +211,9 @@ class LedFxControl:
             print(f"[ledfx_knobs] gain ({self.gain_field}) -> {self.gain:.2f}",
                   flush=True)
             self.push_gain()
+        else:
+            return
+        self._emit_toast(axis)
 
 
 # --- seesaw IO backend (lazy import, like np_matrix.KnobReader) ------------
@@ -209,6 +257,14 @@ def run_loop(control, layout, backend):
         for knob in layout:
             old, new = last.get(knob.address, 0), pos.get(knob.address, 0)
             d = detents(old, new, knob.counts_per_detent, knob.reverse)
+            if abs(d) > MAX_DETENTS_PER_POLL:
+                # Glitch read, not a real turn: the chained I2C seesaws
+                # occasionally return INT32_MIN (-2147483648) over the bus, which
+                # detents() turns into a huge bogus step that oscillates the panel
+                # (look/brightness flip-flop). Resync the baseline and apply
+                # nothing — mirrors np_knobs.apply_rotation's max_detents guard.
+                last[knob.address] = new
+                continue
             if d:
                 control.step(knob.axis, d)
                 last[knob.address] = consumed_count(
@@ -231,16 +287,26 @@ def simulate(control, layout, spec):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ledfx", default="http://127.0.0.1:8888")
-    p.add_argument("--virtual", default="hub75-bridge")
+    p.add_argument("--virtual", default="hub75-esp32")
     p.add_argument("--gain-field", default="speed",
                    help="effect config field the gain knob nudges")
+    p.add_argument("--state-dir", default=None,
+                   help="nowplaying state dir for the LCD knob-toast file "
+                        "(default: $NP_STATE_DIR or ~/.local/share/nowplaying)")
     p.add_argument("--simulate", metavar="SPEC",
                    help="apply 'mode:+1,bright:-2' once and exit (no hardware)")
     args = p.parse_args()
 
     layout = DEFAULT_LAYOUT
+    toast_dir = _state_dir(args.state_dir)
+    if toast_dir:
+        print(f"[ledfx_knobs] LCD knob-toasts -> {os.path.join(toast_dir, LEDFX_TOAST_FILE)}",
+              flush=True)
+    else:
+        print("[ledfx_knobs] no writable state dir; LCD knob-toasts disabled",
+              flush=True)
     control = LedFxControl(args.ledfx, args.virtual, DEFAULT_LOOKS,
-                           gain_field=args.gain_field)
+                           gain_field=args.gain_field, toast_dir=toast_dir)
 
     if args.simulate:
         simulate(control, layout, args.simulate)

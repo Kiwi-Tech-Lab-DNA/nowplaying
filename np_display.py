@@ -217,10 +217,12 @@ def _toast_bar(d, cy, frac, cap, value):
 
 def _draw_toast(d, state):
     """Overlay the Display-2 controls (mode / brightness / gain) as an opaque top
-    banner. `state` is an np_control dict; drawn last so it sits over the card. The
-    geometry is pinned between TOAST_TOP/BOTTOM, clear of the animated bands (see
-    those constants), so it survives the per-tick band patch untouched."""
-    mode = int(state.get("mode", np_viz.MODE_DEFAULT))
+    banner. `state` is a knob-feedback dict in one of two shapes: a legacy
+    np_control viz state ({mode,gain,brightness}, mode an np_viz int) or a LedFx
+    knob payload (a text `label` for the current look + its own gain range, written
+    by ledfx_knobs.py). Drawn last so it sits over the card; geometry is pinned
+    between TOAST_TOP/BOTTOM, clear of the animated bands, so it survives the
+    per-tick band patch untouched."""
     gain = float(state.get("gain", 1.0))
     bright = float(state.get("brightness", 1.0))
     x0, x1 = TOAST_MARGIN, CANVAS_W - TOAST_MARGIN
@@ -228,13 +230,22 @@ def _draw_toast(d, state):
                         fill=(20, 20, 24), outline=(95, 95, 102), width=2)
     d.text((x0 + 22, TOAST_TOP + 14), "DISPLAY 2",
            font=font("DejaVuSans-Bold.ttf", 16), fill=(120, 130, 150))
+    if "label" in state:                       # LedFx look — no np_viz mode int
+        title = str(state.get("label") or "")
+        gmin, gmax = float(state.get("gain_min", 0.0)), float(state.get("gain_max", 5.0))
+        gcap, gval = "GAIN", f"{gain:g}"
+    else:                                       # legacy np_control viz state
+        mode = int(state.get("mode", np_viz.MODE_DEFAULT))
+        title = f"{mode} · {np_control.mode_name(mode)}"
+        gmin, gmax = np_control.GAIN_MIN, np_control.GAIN_MAX
+        gcap, gval = "MIC", f"{gain:g}×"
     nf = font("DejaVuSans-Bold.ttf", 30)
-    name = _ellipsize(d, f"{mode} · {np_control.mode_name(mode)}", nf, x1 - x0 - 44)
+    name = _ellipsize(d, title, nf, x1 - x0 - 44)
     d.text((x0 + 22, TOAST_TOP + 38), name, font=nf, fill=(255, 255, 255))
-    span = np_control.GAIN_MAX - np_control.GAIN_MIN
+    span = gmax - gmin
     _toast_bar(d, TOAST_TOP + 112, bright, "BRIGHT", f"{round(bright * 100)}%")
     _toast_bar(d, TOAST_TOP + 146,
-               (gain - np_control.GAIN_MIN) / span if span else 0.0, "MIC", f"{gain:g}×")
+               (gain - gmin) / span if span else 0.0, gcap, gval)
 
 def draw_progress(d, position, duration):
     """A thin track-progress bar with elapsed / total times, on one row:
@@ -786,7 +797,8 @@ def _toast_key(toast):
     knob value forces a full recompose) or None when no toast is up."""
     if not toast:
         return None
-    return (toast.get("mode"), toast.get("gain"), toast.get("brightness"))
+    return (toast.get("mode"), toast.get("label"),
+            toast.get("gain"), toast.get("brightness"))
 
 def show(title, artist, album=None, year=None, art=None, status=None,
          position=None, duration=None, net=None, toast=None):

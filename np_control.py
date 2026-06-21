@@ -234,3 +234,48 @@ def load_nav(dirpath):
     except (OSError, ValueError):
         return None
     return raw if isinstance(raw, dict) else None
+
+
+# --- LedFx knob toast --------------------------------------------------------
+# On the standalone appliance the HUB75 panel is driven by LedFx (not np_matrix),
+# so the knobs are read by ledfx_knobs.py instead of the viz process. It can't use
+# the mode-int model above — its "modes" are LedFx effect/preset *looks* with text
+# labels — so it writes a richer, self-describing toast payload here that Display 1
+# overlays exactly like a viz-control turn (`_draw_toast` handles both shapes). A
+# separate file from CONTROL_FILE: this is a transient feedback signal, never the
+# persistent mode/gain/brightness state. Payload keys: label/brightness/gain (+
+# gain_min/gain_max for the bar range, axis, and a monotonic seq).
+LEDFX_TOAST_FILE = "ledfx_toast.json"
+
+
+def save_ledfx_toast(dirpath, payload):
+    """Atomically write a LedFx knob-toast `payload` dict to LEDFX_TOAST_FILE in
+    `dirpath`. True on success, False (logged) on no dir / IO error. Best-effort
+    and NOT fsync'd: a fast knob spin rewrites it many times per second (like
+    save(durable=False)), and a lost in-flight value just isn't shown. Never
+    raises — the knob loop must not depend on the toast landing."""
+    if not dirpath:
+        return False
+    try:
+        tmp = os.path.join(dirpath, LEDFX_TOAST_FILE + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump(dict(payload), f)
+        os.replace(tmp, os.path.join(dirpath, LEDFX_TOAST_FILE))
+        return True
+    except (OSError, ValueError, TypeError) as e:
+        print("ledfx toast save failed:", e)
+        return False
+
+
+def load_ledfx_toast(dirpath):
+    """The latest LedFx knob-toast payload as a dict, or None on a missing
+    dir/file, bad JSON, or a non-dict payload. Never raises — a toast glitch must
+    not crash the daemon's watcher."""
+    if not dirpath:
+        return None
+    try:
+        with open(os.path.join(dirpath, LEDFX_TOAST_FILE)) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None

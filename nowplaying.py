@@ -401,8 +401,10 @@ def _viz_watch():
     d = _viz_dir or np_store.state_dir()
     path = os.path.join(d, np_control.CONTROL_FILE)
     nav_path = os.path.join(d, np_control.NAV_FILE)
+    ledfx_path = os.path.join(d, np_control.LEDFX_TOAST_FILE)
     last = _mtime(path)
     nav_last = _mtime(nav_path)
+    ledfx_last = _mtime(ledfx_path)
     prev = dict(viz_control or {})
     while True:
         time.sleep(VIZ_WATCH_SECONDS)
@@ -460,6 +462,22 @@ def _viz_watch():
                 _toast["source"] = "toggle"   # a following press toggles, not dismiss
                 _toast["until"] = time.monotonic() + TOAST_SECONDS
                 taps.put("toast")
+        # ---- a LedFx knob turn (ledfx_knobs.py wrote its toast file) → toast ----
+        # The HUB75 panel runs LedFx now, so its knobs are read by ledfx_knobs.py,
+        # not the viz process; it drops a self-describing payload (look label +
+        # brightness/gain) here on each turn. We just overlay it — there's no nav
+        # back-channel (no press dismissal), so it auto-expires after TOAST_SECONDS.
+        et = _mtime(ledfx_path)
+        if et != ledfx_last:
+            ledfx_last = et
+            if not _viz_open.is_set():        # the touch controls page owns the toast
+                payload = np_control.load_ledfx_toast(d)
+                if payload:
+                    _toast["state"] = payload
+                    _toast["axis"] = payload.get("axis")
+                    _toast["source"] = "turn"
+                    _toast["until"] = time.monotonic() + TOAST_SECONDS
+                    taps.put("toast")
 
 
 def load_art(url):
