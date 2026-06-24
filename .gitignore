@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 venv/
 *.wav
+
+# Obsidian vault config for the docs/ folder — editor cruft, not project source.
+docs/.obsidian/
