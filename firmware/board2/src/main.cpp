@@ -1,10 +1,18 @@
-// Board 2 (touch display) — b2-01 "hello panel" bring-up.
+// Board 2 (touch display) — b2-01 "hello panel" + b2-02 "hello cloud".
 //
 // Proves the ESP32-8048S050C foundation every later slice builds on:
 //   - Arduino_GFX drives the on-board ST7262 800x480 16-bit RGB panel.
 //   - LVGL 9 renders the UI on a pinned UI/LVGL task (owns all drawing).
 //   - GT911 capacitive touch feeds an LVGL pointer indev.
 //   - the framebuffer + draw buffer live in PSRAM (8 MB octal variant).
+//
+// b2-02 adds the CONTRACT TRACER BULLET (no new UI): a separate FreeRTOS net task
+// (core 0) joins WiFi, probes GET /health, then polls the authed GET /nowplaying
+// every POLL_MS with the SHARED appliance bearer token, parses it (ArduinoJson)
+// into a NowPlaying snapshot, stamps the local millis() at receipt, and hands the
+// snapshot to the UI task (core 1) via a 1-deep queue. The UI task — the only one
+// allowed to touch LVGL — drains the queue and reflects state on the status label.
+// Acceptance is serial-driven; see docs/issues/board2/b2-02-net-task-authed-poll.md.
 //
 // What you should see: a dark screen with a title, a "TAP ME" button, a status
 // line, and four corner color swatches  TL=RED  TR=GREEN  BL=BLUE  BR=WHITE.
@@ -26,6 +34,13 @@
 #include <Arduino_GFX_Library.h>
 #include <lvgl.h>
 #include <TAMC_GT911.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include "now_playing.h"
+#include "secrets.h"   // WIFI_SSID/PASSWORD, BASE_URL, DEVICE_TOKEN (gitignored)
+
+#define POLL_MS 4000   // GET /nowplaying cadence (contract: 3-5 s; under the 90 s window)
 
 // ---------------------------------------------------------------------------
 // ESP32-8048S050C verified pin map (panel is on-board; fixed Sunton pinout).
@@ -133,7 +148,7 @@ static void build_ui() {
   lv_obj_t *title = lv_label_create(scr);
   lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
   lv_obj_set_style_text_color(title, lv_color_hex(0xE6E6E6), 0);
-  lv_label_set_text(title, "Board 2 — hello panel");
+  lv_label_set_text(title, "Board 2 — hello cloud");
   lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 40);
 
   lv_obj_t *btn = lv_button_create(scr);
@@ -146,7 +161,7 @@ static void build_ui() {
 
   status_label = lv_label_create(scr);
   lv_obj_set_style_text_color(status_label, lv_color_hex(0x9AD1FF), 0);
-  lv_label_set_text(status_label, "waiting for touch...");
+  lv_label_set_text(status_label, "connecting to cloud...");
   lv_obj_align(status_label, LV_ALIGN_CENTER, 0, 80);
 
   // Channel/orientation test: TL=RED TR=GREEN BL=BLUE BR=WHITE.
@@ -157,10 +172,153 @@ static void build_ui() {
 }
 
 // ---------------------------------------------------------------------------
-// Pinned UI/LVGL task — owns all drawing (b2-01 task-model foundation).
+// b2-02 net task — WiFi + authed /nowplaying poll (the contract tracer bullet).
+// Runs on core 0 (UI/LVGL owns core 1). Hands snapshots to the UI task through a
+// 1-deep queue; it NEVER touches LVGL itself.
 // ---------------------------------------------------------------------------
+static QueueHandle_t np_queue = nullptr;  // 1 x NowPlaying, overwrite-latest
+
+static void cpystr(char *dst, const char *src, size_t n) {
+  if (!src) src = "";
+  strncpy(dst, src, n - 1);
+  dst[n - 1] = '\0';
+}
+
+// Read a JSON id that the API may encode as either a number or a string.
+static void read_id(JsonVariantConst v, char *dst, size_t n) {
+  if (v.is<const char *>())   cpystr(dst, v.as<const char *>(), n);
+  else if (v.is<long long>()) snprintf(dst, n, "%lld", v.as<long long>());
+  else                        dst[0] = '\0';
+}
+
+static void parse_nowplaying(JsonDocument &doc, NowPlaying &np) {
+  memset(&np, 0, sizeof(np));
+  cpystr(np.state, doc["state"] | "idle", sizeof(np.state));
+
+  read_id(doc["track_id"], np.track_id, sizeof(np.track_id));
+  cpystr(np.title,     doc["title"]     | "", sizeof(np.title));
+  cpystr(np.artist,    doc["artist"]    | "", sizeof(np.artist));
+  cpystr(np.album,     doc["album"]     | "", sizeof(np.album));
+  cpystr(np.cover_url, doc["cover_url"] | "", sizeof(np.cover_url));
+
+  np.has_duration = !doc["duration_s"].isNull();
+  np.duration_s   = doc["duration_s"] | 0.0f;
+  np.has_position = !doc["position_s"].isNull();
+  np.position_s   = doc["position_s"] | 0.0f;
+
+  np.lyrics_available = doc["lyrics_available"] | false;
+
+  np.recent_count = 0;
+  for (JsonObjectConst t : doc["recent"].as<JsonArrayConst>()) {
+    if (np.recent_count >= 8) break;
+    NpRecentTile &rt = np.recent[np.recent_count++];
+    read_id(t["id"], rt.id, sizeof(rt.id));
+    cpystr(rt.cover_url, t["cover_url"] | "", sizeof(rt.cover_url));
+  }
+}
+
+// One HTTP GET -> body. Plain HTTP on the LAN dev cloud today; for the Traefik
+// HTTPS deploy, swap the implicit WiFiClient for a WiFiClientSecure here
+// (http.begin(secureClient, url) + CA) — the only line that needs to change.
+static int http_get(const String &url, bool auth, String &out) {
+  HTTPClient http;
+  if (!http.begin(url)) { out = "begin() failed"; return -1000; }
+  if (auth) http.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
+  http.setTimeout(8000);
+  int code = http.GET();
+  out = (code > 0) ? http.getString() : http.errorToString(code);
+  http.end();
+  return code;
+}
+
+static bool cloud_health() {
+  String body;
+  int code = http_get(String(BASE_URL) + "/health", false, body);
+  Serial.printf("[net] GET /health -> %d  %s\n", code, body.c_str());
+  if (code != 200) return false;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return false;
+  return strcmp(doc["status"] | "", "ok") == 0;
+}
+
+static bool wifi_connect() {
+  if (WiFi.status() == WL_CONNECTED) return true;
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.printf("[net] WiFi -> %s", WIFI_SSID);
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+    vTaskDelay(pdMS_TO_TICKS(400));
+    Serial.print(".");
+  }
+  Serial.println();
+  if (WiFi.status() != WL_CONNECTED) { Serial.println("[net] WiFi FAILED"); return false; }
+  Serial.printf("[net] WiFi up, ip %s\n", WiFi.localIP().toString().c_str());
+  return true;
+}
+
+static void poll_once() {
+  String body;
+  int code = http_get(String(BASE_URL) + "/nowplaying", true, body);
+  if (code != 200) {
+    // Backoff is stubbed in b2-02 (full treatment in b2-08): log + retry next tick.
+    Serial.printf("[net] GET /nowplaying -> %d (retry next tick)  %s\n", code, body.c_str());
+    return;
+  }
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) { Serial.printf("[net] /nowplaying JSON parse error: %s\n", err.c_str()); return; }
+
+  NowPlaying np;
+  parse_nowplaying(doc, np);
+  np.received_ms = millis();   // local receipt clock — b2-05 interpolates from this
+
+  if (np_is_playing(np)) {
+    Serial.printf("[net] state:\"%s\" title:\"%s\" artist:\"%s\" pos:%.1f/%.1fs lyrics:%d recent:%u\n",
+                  np.state, np.title, np.artist,
+                  np.has_position ? np.position_s : -1.0f,
+                  np.has_duration ? np.duration_s : -1.0f,
+                  np.lyrics_available, np.recent_count);
+  } else {
+    Serial.printf("[net] state:\"%s\" recent:%u\n", np.state, np.recent_count);
+  }
+
+  // Latest-wins handoff to the UI task: a 1-deep queue we overwrite, so the UI
+  // always renders the freshest snapshot and the net task never blocks.
+  if (np_queue) xQueueOverwrite(np_queue, &np);
+}
+
+static void net_task(void *arg) {
+  while (!wifi_connect()) vTaskDelay(pdMS_TO_TICKS(3000));
+  bool ok = cloud_health();
+  Serial.printf("[net] cloud health %s\n", ok ? "OK" : "NOT ok (polling anyway)");
+  for (;;) {
+    if (!wifi_connect()) { vTaskDelay(pdMS_TO_TICKS(3000)); continue; }
+    poll_once();
+    vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pinned UI/LVGL task — owns all drawing (b2-01 task-model foundation).
+// b2-02: also drains np_queue and reflects the latest cloud state on the label
+// (safe here — this is the only task that calls LVGL).
+// ---------------------------------------------------------------------------
+static void ui_consume_np() {
+  static NowPlaying np;  // static: ~2 KB off the task stack
+  if (np_queue && xQueueReceive(np_queue, &np, 0) == pdTRUE) {
+    if (np_is_playing(np))
+      lv_label_set_text_fmt(status_label, "%s\n%s", np.title, np.artist);
+    else
+      lv_label_set_text_fmt(status_label, "[%s]", np.state);
+    Serial.printf("[ui] applied snapshot: state=%s title=\"%s\" (recv@%ums)\n",
+                  np.state, np.title, (unsigned)np.received_ms);
+  }
+}
+
 static void ui_task(void *arg) {
   for (;;) {
+    ui_consume_np();
     lv_timer_handler();
     vTaskDelay(pdMS_TO_TICKS(5));
   }
@@ -219,9 +377,14 @@ void setup() {
 
   build_ui();
 
+  // Latest-snapshot queue from the net task (core 0) to the UI task (core 1).
+  np_queue = xQueueCreate(1, sizeof(NowPlaying));
+
   // Hand drawing to the pinned UI task (core 1); loop() stays idle.
   xTaskCreatePinnedToCore(ui_task, "lvgl", 12288, NULL, 2, NULL, 1);
-  Serial.println("[b2-01] setup done — UI task running");
+  // Net task on core 0 — WiFi/HTTP/JSON poll (b2-02).
+  xTaskCreatePinnedToCore(net_task, "net", 8192, NULL, 1, NULL, 0);
+  Serial.println("[b2-02] setup done — UI task + net task running");
 }
 
 void loop() {
