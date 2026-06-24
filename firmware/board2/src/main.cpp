@@ -67,6 +67,10 @@
 #define COVER_SRC_MAX    4096          // reject a source larger than this (px) -> placeholder
 #define JPEG_FETCH_MAX   (512 * 1024)  // cap on the compressed JPEG we'll buffer
 
+// b2-05 progress-bar value resolution ≈ the bar's on-screen pixel width, so the indicator
+// only redraws when it visibly advances (keeps RGB-panel flicker minimal — see build_ui).
+#define PROG_BAR_STEPS   432
+
 // Net task -> UI task cover handoff. `buf` is a PSRAM RGB565 image the RECEIVER owns
 // (frees the prior one on swap); ok=false means "show the placeholder" (fetch/decode
 // failed or cover_url was empty).
@@ -150,6 +154,22 @@ static lv_obj_t      *cover_img = nullptr, *cover_ph = nullptr;
 static lv_image_dsc_t cover_dsc;
 static uint16_t      *cur_cover_buf = nullptr;
 static QueueHandle_t  cover_queue = nullptr;   // CoverMsg, net task -> UI task
+
+// b2-05 progress bar: an lv_bar with elapsed (left) / total (right) time labels on the
+// playing card. The bar advances every UI tick by interpolating LOCALLY between polls,
+// then re-snaps to the server on each poll — we never integrate our own play-clock.
+static lv_obj_t *prog_bar = nullptr, *lbl_elapsed = nullptr, *lbl_total = nullptr;
+
+// UI-side mirror of the latest poll, used to interpolate the bar between snapshots.
+// position_s is server-relative and recomputed every poll (no anchor), so we store it
+// with the local millis() at receipt and add only the elapsed-since-receipt term; a
+// fresh poll overwrites both wholesale (re-snap), never accumulating across polls.
+static bool     prog_playing    = false;   // current card is a playing track?
+static bool     prog_has_dur    = false;   // duration known? false -> indeterminate (no fraction)
+static float    prog_server_pos = 0.0f;    // position_s from the last poll
+static float    prog_duration   = 0.0f;    // duration_s from the last poll (valid iff prog_has_dur)
+static uint32_t prog_recv_ms    = 0;       // millis() at that poll's receipt (the local anchor)
+static char     prog_track_id[24] = {0};   // detect a track change -> snap, don't tween from old pos
 
 static int16_t last_x = -1, last_y = -1;
 
@@ -258,6 +278,63 @@ static void build_ui() {
   lbl_album  = card_label(card_playing, LV_FONT_DEFAULT,        0x6B7480, 6);
   lbl_lyrics = card_label(card_playing, LV_FONT_DEFAULT,        0x3DA35D, 20);
 
+  // --- progress bar + elapsed/total time (b2-05) -----------------------------
+  // A transparent column: a thin lv_bar on top, then a full-width row with the
+  // elapsed time pinned left and the total pinned right (target visual design).
+  lv_obj_t *prog_box = lv_obj_create(card_playing);
+  lv_obj_set_width(prog_box, LV_PCT(100));
+  lv_obj_set_height(prog_box, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(prog_box, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(prog_box, 0, 0);
+  lv_obj_set_style_pad_all(prog_box, 0, 0);
+  lv_obj_set_style_pad_top(prog_box, 22, 0);
+  lv_obj_clear_flag(prog_box, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow(prog_box, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(prog_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  prog_bar = lv_bar_create(prog_box);
+  lv_obj_set_width(prog_bar, LV_PCT(100));
+  lv_obj_set_height(prog_bar, 6);
+  // Range == the bar's pixel width (~432 px on the 480-wide card). Matching the value
+  // resolution to pixels means lv_bar_set_value only changes — and only flushes — when the
+  // indicator actually moves a pixel (~1.3x/s for a 5-min track), instead of ~4x/s with a
+  // 0..1000 range. On this RGB panel every framebuffer write flickers the whole screen
+  // (LCD DMA vs PSRAM contention), so fewer no-op-looking redraws == far less flicker.
+  lv_bar_set_range(prog_bar, 0, PROG_BAR_STEPS);
+  lv_bar_set_value(prog_bar, 0, LV_ANIM_OFF);
+  lv_obj_set_style_radius(prog_bar, 3, 0);
+  lv_obj_set_style_radius(prog_bar, 3, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(prog_bar, lv_color_hex(0x1A2026), 0);                    // track
+  lv_obj_set_style_bg_color(prog_bar, lv_color_hex(0x9AD1FF), LV_PART_INDICATOR);    // fill (accent)
+
+  lv_obj_t *time_row = lv_obj_create(prog_box);
+  lv_obj_set_width(time_row, LV_PCT(100));
+  lv_obj_set_height(time_row, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(time_row, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(time_row, 0, 0);
+  lv_obj_set_style_pad_all(time_row, 0, 0);
+  lv_obj_set_style_pad_top(time_row, 6, 0);
+  lv_obj_clear_flag(time_row, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow(time_row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(time_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  // Fixed-width, edge-aligned time labels. The width is FIXED (not content-sized) on
+  // purpose: the elapsed text changes width every second (proportional-font digits), and
+  // a content-sized label would re-run the flex layout each tick — that reflow propagates
+  // up to the center-aligned card column and visibly jitters the cover/title. A fixed
+  // width pins the geometry so a text change only repaints the label itself.
+  lbl_elapsed = lv_label_create(time_row);
+  lv_obj_set_width(lbl_elapsed, 84);
+  lv_obj_set_style_text_align(lbl_elapsed, LV_TEXT_ALIGN_LEFT, 0);
+  lv_obj_set_style_text_color(lbl_elapsed, lv_color_hex(0x9AD1FF), 0);
+  lv_label_set_text(lbl_elapsed, "0:00");
+
+  lbl_total = lv_label_create(time_row);
+  lv_obj_set_width(lbl_total, 84);
+  lv_obj_set_style_text_align(lbl_total, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_set_style_text_color(lbl_total, lv_color_hex(0x6B7480), 0);
+  lv_label_set_text(lbl_total, "--:--");
+
   // --- idle placeholder (mosaic of recent[] arrives in b2-06) ---
   card_idle = make_card(0x0B0E11);
   lv_obj_t *idle_lbl = lv_label_create(card_idle);
@@ -284,20 +361,118 @@ static void show_card(lv_obj_t *which) {
   }
 }
 
+// "S:SS" / "M:SS" elapsed-time formatting (no hours — tracks are minutes long).
+static void fmt_mmss(char *out, size_t n, float secs) {
+  if (secs < 0) secs = 0;
+  int s = (int)(secs + 0.5f);
+  snprintf(out, n, "%d:%02d", s / 60, s % 60);
+}
+
+// Per-tick bar update (UI task). Interpolates the displayed position LOCALLY from the
+// last poll's anchor — serverPos + (now - recvMillis) — clamps to [0, duration], and
+// re-renders the bar + time labels. `force` bypasses the redraw throttle (used right
+// after a poll so a track change / re-snap shows immediately). With unknown duration we
+// can't form a fraction, so we hide the bar (never a misleading empty/full track) and
+// just advance the elapsed text. Cheap and idempotent; safe to call every loop.
+// Set a label's text only if it actually changed — avoids re-laying-out / repainting the
+// label 4x/second when the displayed second (or the static total) hasn't moved.
+static void label_set_if_changed(lv_obj_t *lbl, char *cache, size_t n, const char *txt) {
+  if (strncmp(cache, txt, n) == 0) return;
+  strncpy(cache, txt, n - 1);
+  cache[n - 1] = '\0';
+  lv_label_set_text(lbl, txt);
+}
+
+static void progress_render(bool force) {
+  if (!prog_playing || !prog_bar) return;
+
+  static uint32_t last_draw_ms = 0, last_log_ms = 0;
+  uint32_t now = millis();
+  // 1 Hz free-running cadence: the elapsed time is second-resolution and the bar only
+  // advances ~1.4 px/s, so updating faster just multiplies whole-screen flicker on this
+  // RGB panel (every framebuffer write glitches the scanout) for no visible benefit. Polls
+  // still re-snap immediately via the `force` path, so track changes stay instant.
+  if (!force && now - last_draw_ms < 1000) return;
+  last_draw_ms = now;
+
+  // Cache the last applied widget state so we only touch LVGL when something changes.
+  static char last_elapsed[8] = {0}, last_total[8] = {0};
+  static int  last_val = -1;
+  static int  last_hidden = -1;   // -1 unknown, 0 shown, 1 hidden
+
+  float elapsed = (int32_t)(now - prog_recv_ms) / 1000.0f;   // local term since last poll
+  float pos = prog_server_pos + elapsed;
+  if (pos < 0) pos = 0;
+
+  char a[8];
+  if (prog_has_dur && prog_duration > 0.0f) {
+    if (pos > prog_duration) pos = prog_duration;            // clamp [0, duration]
+    int val = (int)((pos / prog_duration) * PROG_BAR_STEPS + 0.5f);
+    if (val != last_val) {
+      lv_bar_set_value(prog_bar, val, LV_ANIM_OFF);          // ANIM_OFF: never tween (track change snaps)
+      last_val = val;
+    }
+    if (last_hidden != 0) { lv_obj_remove_flag(prog_bar, LV_OBJ_FLAG_HIDDEN); last_hidden = 0; }
+    char b[8];
+    fmt_mmss(a, sizeof(a), pos);
+    fmt_mmss(b, sizeof(b), prog_duration);
+    label_set_if_changed(lbl_elapsed, last_elapsed, sizeof(last_elapsed), a);
+    label_set_if_changed(lbl_total,   last_total,   sizeof(last_total),   b);
+  } else {                                                   // unknown duration -> indeterminate
+    if (last_hidden != 1) { lv_obj_add_flag(prog_bar, LV_OBJ_FLAG_HIDDEN); last_hidden = 1; last_val = -1; }
+    fmt_mmss(a, sizeof(a), pos);
+    label_set_if_changed(lbl_elapsed, last_elapsed, sizeof(last_elapsed), a);
+    label_set_if_changed(lbl_total,   last_total,   sizeof(last_total),   "--:--");
+  }
+
+  if (force || now - last_log_ms > 2000) {                   // serial evidence of advance + re-snap
+    last_log_ms = now;
+    Serial.printf("[bar] interp=%.1fs (server=%.1f +%.1f) dur=%.1f\n",
+                  pos, prog_server_pos, elapsed, prog_has_dur ? prog_duration : -1.0f);
+  }
+}
+
+// Re-anchor the interpolation from a fresh poll (UI task). Overwrites serverPos/recvMillis
+// wholesale — the only free-running term is local elapsed-since-this-poll, reset every
+// poll. A track_id change snaps cleanly (ANIM_OFF + the new anchor; no tween from old pos).
+static void progress_on_snapshot(const NowPlaying &np) {
+  if (!np_is_playing(np)) { prog_playing = false; return; }
+
+  bool track_changed = strncmp(prog_track_id, np.track_id, sizeof(prog_track_id)) != 0;
+  if (track_changed) {
+    strncpy(prog_track_id, np.track_id, sizeof(prog_track_id) - 1);
+    prog_track_id[sizeof(prog_track_id) - 1] = '\0';
+  }
+  prog_playing    = true;
+  prog_has_dur    = np.has_duration;
+  prog_duration   = np.duration_s;
+  prog_server_pos = np.has_position ? np.position_s : 0.0f;
+  prog_recv_ms    = np.received_ms;
+  progress_render(true);   // immediate re-snap (and immediate jump on a track change)
+}
+
 // Render a snapshot onto the card. Defensive: any track field may be empty even
 // while "playing" (metadata-worker lag) — show what's present, never crash.
 static void render_now_playing(const NowPlaying &np) {
   if (strcmp(np.state, "playing") == 0) {
-    lv_label_set_text(lbl_title,  np.title);
-    lv_label_set_text(lbl_artist, np.artist);
-    lv_label_set_text(lbl_album,  np.album);
-    lv_label_set_text(lbl_lyrics, np.lyrics_available ? LV_SYMBOL_AUDIO "  lyrics on Board 1" : "");
+    // Only re-set a label when its text changed. render runs every poll (~4 s) but the
+    // track text is usually identical between polls; re-setting it would invalidate and
+    // re-flush the whole text block each time — a large redraw that flickers this RGB
+    // panel (every framebuffer write does). Guarding keeps the screen static between
+    // genuine track changes. Caches are sized to the label buffers.
+    static char c_title[128] = {0}, c_artist[128] = {0}, c_album[128] = {0}, c_lyrics[40] = {0};
+    label_set_if_changed(lbl_title,  c_title,  sizeof(c_title),  np.title);
+    label_set_if_changed(lbl_artist, c_artist, sizeof(c_artist), np.artist);
+    label_set_if_changed(lbl_album,  c_album,  sizeof(c_album),  np.album);
+    label_set_if_changed(lbl_lyrics, c_lyrics, sizeof(c_lyrics),
+                         np.lyrics_available ? LV_SYMBOL_AUDIO "  lyrics on Board 1" : "");
     show_card(card_playing);
   } else if (strcmp(np.state, "setup") == 0) {
     show_card(card_setup);
   } else {  // "idle" or anything unrecognized -> safe idle placeholder
     show_card(card_idle);
   }
+  progress_on_snapshot(np);   // re-anchor (or stop) the bar interpolation
 }
 
 // ---------------------------------------------------------------------------
@@ -541,7 +716,14 @@ static bool wifi_connect() {
   }
   Serial.println();
   if (WiFi.status() != WL_CONNECTED) { Serial.println("[net] WiFi FAILED"); return false; }
-  Serial.printf("[net] WiFi up, ip %s\n", WiFi.localIP().toString().c_str());
+  // Disable modem-sleep AFTER association (calling it before WiFi.begin() doesn't stick —
+  // the driver resets power-save on connect). On by default, modem-sleep lets the radio
+  // nap between our 4 s polls; the board then misses inbound ARP/ICMP, the host's ARP
+  // entry for us goes stale, and its TCP SYN-ACK never arrives — surfacing as intermittent
+  // "connection refused" on GET /nowplaying. A wall-powered polling display has no reason
+  // to sleep, so pin the radio awake for a stable return path.
+  WiFi.setSleep(false);
+  Serial.printf("[net] WiFi up, ip %s (modem-sleep off)\n", WiFi.localIP().toString().c_str());
   return true;
 }
 
@@ -643,6 +825,7 @@ static void ui_task(void *arg) {
   for (;;) {
     ui_consume_np();
     ui_consume_cover();
+    progress_render(false);   // advance the bar between polls (self-throttled to ~4 Hz)
     lv_timer_handler();
     vTaskDelay(pdMS_TO_TICKS(5));
   }
