@@ -18,6 +18,17 @@
 // server-derived `state` (cover art = b2-04, progress bar = b2-05, mosaic = b2-06).
 // Draw buffers are double-buffered in PSRAM. See b2-03-nowplaying-card-text.md.
 //
+// b2-04 adds COVER ART. When `cover_url` changes, the net task (core 0) fetches the
+// Cloudinary JPEG (forcing f_jpg + Accept: image/jpeg so f_auto can't hand us WebP),
+// decodes it into a PSRAM RGB565 buffer (JPEGDEC), and hands {buf,w,h} to the UI task
+// (core 1) over a second queue. The UI task binds it to an LVGL image on the playing
+// card and frees the previously-displayed cover — exactly one decoded cover alive at a
+// time. Fetch/decode/null-cover_url all fall back to a placeholder; the b2-03 text card
+// keeps working regardless. The decoded buffer lives in LVGL's logical 480x800 space —
+// lv_flush_cb still does the physical portrait rotation, so we never rotate the cover
+// ourselves. See b2-04-cover-art-jpeg.md. JPEGDEC is heap-allocated (its working buffers
+// are too big for the net-task stack).
+//
 // What you should see: a dark screen with a title, a "TAP ME" button, a status
 // line, and four corner color swatches  TL=RED  TR=GREEN  BL=BLUE  BR=WHITE.
 // Tapping the button updates the status line and logs touch coords to serial.
@@ -40,11 +51,30 @@
 #include <TAMC_GT911.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
+#include <JPEGDEC.h>
 #include "now_playing.h"
 #include "secrets.h"   // WIFI_SSID/PASSWORD, BASE_URL, DEVICE_TOKEN (gitignored)
 
 #define POLL_MS 4000   // GET /nowplaying cadence (contract: 3-5 s; under the 90 s window)
+
+// b2-04 cover-art bounds. The Cloudinary CARD transform serves ~600x600; we decode at
+// a JPEGDEC scale (1/2, 1/4, ...) that brings the longest side at/under COVER_DISP_MAX
+// so the art fits the 480-wide portrait card (600 -> 300). COVER_SRC_MAX just rejects
+// an absurd source before we trust its header.
+#define COVER_DISP_MAX   400           // target longest displayed side (px)
+#define COVER_SRC_MAX    4096          // reject a source larger than this (px) -> placeholder
+#define JPEG_FETCH_MAX   (512 * 1024)  // cap on the compressed JPEG we'll buffer
+
+// Net task -> UI task cover handoff. `buf` is a PSRAM RGB565 image the RECEIVER owns
+// (frees the prior one on swap); ok=false means "show the placeholder" (fetch/decode
+// failed or cover_url was empty).
+struct CoverMsg {
+  uint16_t *buf;     // w*h RGB565, native byte order; nullptr when !ok
+  uint16_t  w, h;
+  bool      ok;
+};
 
 // ---------------------------------------------------------------------------
 // ESP32-8048S050C verified pin map (panel is on-board; fixed Sunton pinout).
@@ -111,6 +141,15 @@ static lv_obj_t *card_playing = nullptr;
 static lv_obj_t *card_idle    = nullptr;
 static lv_obj_t *card_setup   = nullptr;
 static lv_obj_t *lbl_title = nullptr, *lbl_artist = nullptr, *lbl_album = nullptr, *lbl_lyrics = nullptr;
+
+// b2-04 cover slot on the playing card: the decoded album art (cover_img) OR a
+// placeholder square (cover_ph) — exactly one visible. cover_dsc is static because
+// LVGL keeps the pointer we hand it (lv_image_set_src does not copy the descriptor);
+// cur_cover_buf is the PSRAM buffer currently bound, freed on the next swap.
+static lv_obj_t      *cover_img = nullptr, *cover_ph = nullptr;
+static lv_image_dsc_t cover_dsc;
+static uint16_t      *cur_cover_buf = nullptr;
+static QueueHandle_t  cover_queue = nullptr;   // CoverMsg, net task -> UI task
 
 static int16_t last_x = -1, last_y = -1;
 
@@ -191,10 +230,29 @@ static lv_obj_t *card_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
 static void build_ui() {
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
-  // --- playing: title / artist / album / lyrics, vertically centered ---
+  // --- playing: cover art on top, then title / artist / album / lyrics, centered ---
   card_playing = make_card(0x0B0E11);
   lv_obj_set_flex_flow(card_playing, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_flex_align(card_playing, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  // Cover slot (b2-04). Created first so it sits at the top of the column. The image
+  // starts hidden (no art yet); the placeholder square shows until a cover decodes —
+  // so the card is never blank, even mid-fetch or on a failed cover.
+  cover_img = lv_image_create(card_playing);
+  lv_obj_add_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
+
+  cover_ph = lv_obj_create(card_playing);
+  lv_obj_set_size(cover_ph, 300, 300);
+  lv_obj_set_style_bg_color(cover_ph, lv_color_hex(0x1A2026), 0);
+  lv_obj_set_style_border_width(cover_ph, 0, 0);
+  lv_obj_set_style_radius(cover_ph, 12, 0);
+  lv_obj_clear_flag(cover_ph, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *ph_icon = lv_label_create(cover_ph);
+  lv_obj_set_style_text_font(ph_icon, &lv_font_montserrat_40, 0);
+  lv_obj_set_style_text_color(ph_icon, lv_color_hex(0x3A434D), 0);
+  lv_label_set_text(ph_icon, LV_SYMBOL_AUDIO);
+  lv_obj_center(ph_icon);
+
   lbl_title  = card_label(card_playing, &lv_font_montserrat_40, 0xF2F2F2, 0);
   lbl_artist = card_label(card_playing, &lv_font_montserrat_28, 0x9AD1FF, 14);
   lbl_album  = card_label(card_playing, LV_FONT_DEFAULT,        0x6B7480, 6);
@@ -302,6 +360,165 @@ static int http_get(const String &url, bool auth, String &out) {
   return code;
 }
 
+// --- b2-04 cover pipeline (runs entirely on the net task) ---------------------
+
+// JPEGDEC delivers the decoded image in MCU blocks; we copy each block into the
+// full-frame PSRAM buffer carried in pDraw->pUser. RGB565 little-endian == LVGL's
+// native byte order on this (LE) MCU, so no per-pixel swap.
+struct CoverDecode { uint16_t *buf; int w, h; };
+
+static int cover_draw_cb(JPEGDRAW *pDraw) {
+  CoverDecode *cd = (CoverDecode *)pDraw->pUser;
+  for (int row = 0; row < pDraw->iHeight; row++) {
+    int dy = pDraw->y + row;
+    if (dy < 0 || dy >= cd->h) continue;
+    int n = pDraw->iWidth;
+    if (pDraw->x + n > cd->w) n = cd->w - pDraw->x;   // clamp ragged right edge
+    if (n <= 0) continue;
+    memcpy(cd->buf + (size_t)dy * cd->w + pDraw->x,
+           pDraw->pPixels + row * pDraw->iWidth, (size_t)n * 2);
+  }
+  return 1;  // keep decoding
+}
+
+// Decode a JPEG (in RAM) to a freshly-allocated PSRAM RGB565 buffer, downscaled so the
+// longest side is <= COVER_DISP_MAX. JPEGDEC is heap-allocated: its working buffers
+// (~20 KB+) would blow the net-task stack. With a scale option, JPEGDEC reports draw
+// blocks in the *reduced* output space, so the buffer is sized to the scaled dims.
+static bool decode_cover(uint8_t *jpg, size_t len, uint16_t **out, uint16_t *ow, uint16_t *oh) {
+  JPEGDEC *jpeg = new JPEGDEC();
+  if (!jpeg) return false;
+  if (!jpeg->openRAM(jpg, (int)len, cover_draw_cb)) { delete jpeg; return false; }
+  jpeg->setPixelType(RGB565_LITTLE_ENDIAN);   // if hues look wrong, try RGB565_BIG_ENDIAN
+  int w = jpeg->getWidth(), h = jpeg->getHeight();
+  if (w <= 0 || h <= 0 || w > COVER_SRC_MAX || h > COVER_SRC_MAX) {
+    Serial.printf("[cover] bad/oversize dims %dx%d -> placeholder\n", w, h);
+    jpeg->close(); delete jpeg; return false;
+  }
+  // Pick the coarsest 1/2^shift scale (shift 0..3) that fits COVER_DISP_MAX.
+  int shift = 0, longest = (w > h) ? w : h;
+  static const int opts[] = { 0, JPEG_SCALE_HALF, JPEG_SCALE_QUARTER, JPEG_SCALE_EIGHTH };
+  while (shift < 3 && (longest >> shift) > COVER_DISP_MAX) shift++;
+  int sw = w >> shift, sh = h >> shift;
+  if (sw < 1) sw = 1;
+  if (sh < 1) sh = 1;
+
+  uint16_t *buf = (uint16_t *)heap_caps_calloc((size_t)sw * sh, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!buf) { jpeg->close(); delete jpeg; return false; }
+  CoverDecode cd = { buf, sw, sh };
+  jpeg->setUserPointer(&cd);
+  int rc = jpeg->decode(0, 0, opts[shift]);
+  jpeg->close();
+  delete jpeg;
+  if (rc != 1) { heap_caps_free(buf); return false; }
+  *out = buf; *ow = (uint16_t)sw; *oh = (uint16_t)sh;
+  return true;
+}
+
+// Fetch a binary body into a PSRAM buffer (the *out the caller frees). The cover URL
+// is a third-party CDN (Cloudinary / Apple), almost always HTTPS — so use TLS for
+// https (setInsecure: cover art is non-sensitive and we don't pin CDN CAs). NOTE: we
+// do NOT send our device bearer token here — it's a public CDN, not our cloud.
+static int http_get_jpeg(const String &url, uint8_t **out, size_t *out_len) {
+  *out = nullptr; *out_len = 0;
+  HTTPClient http;
+  WiFiClientSecure *sclient = nullptr;
+  bool ok;
+  if (url.startsWith("https:")) {
+    sclient = new WiFiClientSecure();
+    if (!sclient) return -1001;
+    sclient->setInsecure();
+    ok = http.begin(*sclient, url);
+  } else {
+    ok = http.begin(url);
+  }
+  if (!ok) { delete sclient; return -1000; }
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);  // CDNs love a 301/302
+  http.addHeader("Accept", "image/jpeg");
+  http.setTimeout(10000);
+  int code = http.GET();
+  if (code != 200) { http.end(); delete sclient; return code; }
+  int len = http.getSize();                 // Content-Length, or -1 if chunked
+  if (len > JPEG_FETCH_MAX) { http.end(); delete sclient; return -2000; }
+  size_t cap = (len > 0) ? (size_t)len : 65536;
+  uint8_t *buf = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!buf) { http.end(); delete sclient; return -3000; }
+  WiFiClient *stream = http.getStreamPtr();
+  size_t got = 0;
+  uint32_t t0 = millis();
+  while (http.connected() && (len < 0 || got < (size_t)len)) {
+    size_t avail = stream->available();
+    if (avail) {
+      if (got + avail > cap) {              // grow for the chunked (len<0) case
+        if (cap >= JPEG_FETCH_MAX) break;
+        size_t ncap = cap * 2; if (ncap > JPEG_FETCH_MAX) ncap = JPEG_FETCH_MAX;
+        uint8_t *nb = (uint8_t *)heap_caps_realloc(buf, ncap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!nb) break;
+        buf = nb; cap = ncap;
+        if (got + avail > cap) avail = cap - got;
+      }
+      got += stream->readBytes(buf + got, avail);
+      t0 = millis();
+    } else {
+      if (millis() - t0 > 10000) break;     // stall guard
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+  }
+  http.end();
+  delete sclient;
+  if (len > 0 && got < (size_t)len) { heap_caps_free(buf); return -4000; }
+  *out = buf; *out_len = got;
+  return 200;
+}
+
+// Hand a cover (or a placeholder signal) to the UI task. On a full queue we drop the
+// buffer rather than leak it — covers change at most ~once per track, so this is rare.
+static void send_cover_msg(uint16_t *buf, uint16_t w, uint16_t h, bool ok) {
+  CoverMsg m = { buf, w, h, ok };
+  if (!cover_queue || xQueueSend(cover_queue, &m, pdMS_TO_TICKS(50)) != pdTRUE) {
+    if (buf) heap_caps_free(buf);
+  }
+}
+
+// cover_url we last *attempted* (success or fail) — so we neither refetch an unchanged
+// URL nor re-hammer a broken one every poll. Empty (idle) leaves the last cover bound.
+static char cover_last[256] = {0};
+
+static void handle_cover(const NowPlaying &np) {
+  if (!np_is_playing(np) || np.cover_url[0] == '\0') return;     // idle: keep current cover
+  if (strncmp(np.cover_url, cover_last, sizeof(cover_last)) == 0) return;  // unchanged
+  cpystr(cover_last, np.cover_url, sizeof(cover_last));
+
+  // Force JPEG: f_auto can return WebP/AVIF (which JPEGDEC can't read); the Accept
+  // header reinforces it. f_auto -> f_jpg is the same Cloudinary transform, JPEG-pinned.
+  String url(np.cover_url);
+  url.replace("f_auto", "f_jpg");
+
+  uint8_t *jpg = nullptr; size_t jlen = 0;
+  int code = http_get_jpeg(url, &jpg, &jlen);
+  if (code != 200 || !jpg) {
+    Serial.printf("[cover] fetch failed (%d) -> placeholder\n", code);
+    if (jpg) heap_caps_free(jpg);
+    send_cover_msg(nullptr, 0, 0, false);
+    return;
+  }
+  bool is_jpeg = jlen > 2 && jpg[0] == 0xFF && jpg[1] == 0xD8;  // SOI marker
+  uint16_t *px = nullptr, w = 0, h = 0;
+  bool ok = is_jpeg && decode_cover(jpg, jlen, &px, &w, &h);
+  if (!is_jpeg)
+    Serial.printf("[cover] not JPEG (first bytes %02X %02X, %u B) -> placeholder\n",
+                  jpg[0], jpg[1], (unsigned)jlen);
+  heap_caps_free(jpg);
+
+  if (ok) {
+    Serial.printf("[cover] decoded %ux%u from %u B (free PSRAM %u)\n",
+                  w, h, (unsigned)jlen, (unsigned)ESP.getFreePsram());
+    send_cover_msg(px, w, h, true);
+  } else {
+    send_cover_msg(nullptr, 0, 0, false);
+  }
+}
+
 static bool cloud_health() {
   String body;
   int code = http_get(String(BASE_URL) + "/health", false, body);
@@ -357,6 +574,10 @@ static void poll_once() {
   // Latest-wins handoff to the UI task: a 1-deep queue we overwrite, so the UI
   // always renders the freshest snapshot and the net task never blocks.
   if (np_queue) xQueueOverwrite(np_queue, &np);
+
+  // Then fetch/decode the cover if cover_url changed (slow + blocking — fine here,
+  // off the UI task). Text is already on its way to the UI; the cover follows.
+  handle_cover(np);
 }
 
 static void net_task(void *arg) {
@@ -384,9 +605,44 @@ static void ui_consume_np() {
   }
 }
 
+// Bind a decoded cover (or fall back to the placeholder), freeing the previously
+// displayed buffer so only one cover is ever alive. LVGL-only, so it lives on the UI
+// task. We unbind the image BEFORE freeing the old buffer it pointed at.
+static void ui_apply_cover(const CoverMsg &m) {
+  lv_image_set_src(cover_img, NULL);
+  if (cur_cover_buf) { heap_caps_free(cur_cover_buf); cur_cover_buf = nullptr; }
+
+  if (m.ok && m.buf) {
+    memset(&cover_dsc, 0, sizeof(cover_dsc));
+    cover_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+    cover_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
+    cover_dsc.header.w      = m.w;
+    cover_dsc.header.h      = m.h;
+    cover_dsc.header.stride = (uint32_t)m.w * 2;
+    cover_dsc.data          = (const uint8_t *)m.buf;
+    cover_dsc.data_size     = (size_t)m.w * m.h * 2;
+    lv_image_set_src(cover_img, &cover_dsc);
+    lv_obj_remove_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(cover_ph, LV_OBJ_FLAG_HIDDEN);
+    cur_cover_buf = m.buf;
+    Serial.printf("[ui] cover bound %ux%u (free PSRAM %u)\n",
+                  m.w, m.h, (unsigned)ESP.getFreePsram());
+  } else {
+    lv_obj_add_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(cover_ph, LV_OBJ_FLAG_HIDDEN);
+    Serial.println("[ui] cover -> placeholder");
+  }
+}
+
+static void ui_consume_cover() {
+  CoverMsg m;
+  while (cover_queue && xQueueReceive(cover_queue, &m, 0) == pdTRUE) ui_apply_cover(m);
+}
+
 static void ui_task(void *arg) {
   for (;;) {
     ui_consume_np();
+    ui_consume_cover();
     lv_timer_handler();
     vTaskDelay(pdMS_TO_TICKS(5));
   }
@@ -463,12 +719,17 @@ void setup() {
 
   // Latest-snapshot queue from the net task (core 0) to the UI task (core 1).
   np_queue = xQueueCreate(1, sizeof(NowPlaying));
+  // Cover handoff queue (b2-04): small depth — covers change ~once per track. Holds
+  // owning buffer pointers, so the UI task must drain it (which frees them).
+  cover_queue = xQueueCreate(2, sizeof(CoverMsg));
 
   // Hand drawing to the pinned UI task (core 1); loop() stays idle.
   xTaskCreatePinnedToCore(ui_task, "lvgl", 12288, NULL, 2, NULL, 1);
-  // Net task on core 0 — WiFi/HTTP/JSON poll (b2-02).
-  xTaskCreatePinnedToCore(net_task, "net", 8192, NULL, 1, NULL, 0);
-  Serial.println("[b2-03] setup done — UI task (card) + net task running");
+  // Net task on core 0 — WiFi/HTTP/JSON poll (b2-02) + cover fetch/decode (b2-04).
+  // Stack bumped to 16 KB: the binary fetch + (heap-allocated) JPEGDEC + HTTPClient
+  // need more headroom than the b2-02 text-only poll did.
+  xTaskCreatePinnedToCore(net_task, "net", 16384, NULL, 1, NULL, 0);
+  Serial.println("[b2-04] setup done — UI task (card+cover) + net task running");
 }
 
 void loop() {
