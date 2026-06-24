@@ -223,16 +223,54 @@ FreeRTOS tasks where a thing must not block render). Credentials and the
 
 ### 4.2 Board 1 — visualizer + room ear
 
-- **Libraries:** ESP32-HUB75-MatrixPanel-DMA (the 64×32 panel), I2S mic capture,
-  Adafruit Seesaw (the 3 I2C encoder knobs), an FFT (e.g. arduinoFFT/kissfft) for
-  the spectrum.
+> **Decision (2026-06-23, revised): firmware base = WLED-MM; match the LedFx look
+> by porting LedFx's *audio DSP pipeline*, not its effects.** See
+> `docs/adr/0001-onchip-ledfx-dsp-port.md` for the full record. Board 1 runs a
+> **custom WLED-MM (`mdev`) build** — it already provides the HUB75 DMA driver,
+> the I2S-mic AudioReactive FFT, web/JSON config, OTA, a **DDP realtime receiver**,
+> an **Adalight/TPM2 serial receiver** (`wled_serial.cpp`), and **GIF rendering**
+> (`image_loader.cpp` + the "Image" effect `mode_image`) for free. The §9.2 HUB75
+> pinout is baked via a `-D SECTION9_2_PINOUT` block in `bus_manager.cpp`; the mic
+> is runtime-config (`digitalmic.type=1`, `AudioReactive.sync.mode=0`).
+>
+> **Why the reframe:** stock WLED audio effects (GEQ) look bad (bass-heavy,
+> treble-dead, flickery), but **the fault is the audio DSP, not the effects.** LedFx's
+> draw code is trivial; all its quality lives in its shared pipeline. So the look
+> comes from **rewriting WLED-MM's `postProcessFFTResults()`** (vendored
+> `wled-audioreactive/audio_reactive.h`) to add LedFx's three missing pieces:
+> per-band **adaptive AGC** (rolling-peak divide — the "bass drowns treble" fix),
+> a hard **`db_spl` silence gate**, and proper **ExpFilter smoothing**. Fix the
+> data (`fftResult[]`) once and *every* spectrum effect inherits the LedFx look —
+> no per-effect porting. The earlier "port LedFx 2D effects into `FX.cpp`" attempt
+> (`mode_2DEqualizerLF`, fx 230) is **abandoned/throwaway**. This keeps Board 1
+> **on-chip** (the Pi-less goal — cloud is only for recognition).
+>
+> **GIF effects are a separate, near-free workstream:** Gifplayer = the stock
+> "Image" effect; Keybeat2d = a small new beat-synced GIF effect (steps frames on
+> `samplePeak`). Neither needs the DSP port.
+>
+> **Fallback (if on-chip fails):** revert to the Pi + HDMI appliance. Cloud-hosted
+> LedFx and Pi→ESP32 LedFx-over-wifi streaming are both rejected (the latter:
+> wifi-channel contention / fps problems on the old ESP32-Classic rig).
+>
+> **Dev A/B oracle:** prefer a **wired Adalight rig** — host LedFx (`adalight.py`
+> serial out) → USB (the S3's native USB jack, not the CH343 bridge) → WLED
+> serial-in → the same panel. Deterministic, no wifi contention; replaces the
+> flaky wifi-DDP rig. (DDP-over-wifi still works for quick checks.) See the
+> `wled-ledfx-ab-rig` memory + `~/Code/WLED-MM` (build env `board1`) / `~/Code/LedFx`.
+
+- **Libraries:** WLED-MM (bundles ESP32-HUB75-MatrixPanel-DMA for the 64×32 panel,
+  I2S mic capture + AudioReactive FFT, the DDP receiver); Adafruit Seesaw for the
+  3 I2C encoder knobs (a custom usermod — stock WLED rotary is direct-GPIO, not
+  I2C seesaw).
 - **Tasks/loop:**
-  - *Render task* — the viz modes (port of `np_viz`'s render math — the spectrum
-    modes, shapes, ambiance field family, clock face, lyrics face). The numpy
-    twin disappears; on Board 1 it's all C++ fixed/float per-LED, sized for a
-    64×32 panel, so the per-LED reference math from `np_viz._field_color` etc. is
-    the spec to port. Lyrics mode renders words from the `lyrics` string the
-    cloud returns (fetched by Board 2? — see §6 note on who carries lyrics).
+  - *Render task* — WLED's effect engine running the **native ported modes**
+    (the spectrum modes, shapes, ambiance field family, clock face, lyrics face).
+    The numpy twin disappears; on Board 1 it's all C++ per-LED in `FX.cpp`, sized
+    for the 64×32 panel — the per-LED reference math from `np_viz._field_color` /
+    the LedFx 2D effects is the spec to port. Lyrics mode renders words from the
+    `lyrics` string the cloud returns (fetched by Board 2? — see §6 note on who
+    carries lyrics).
   - *Mic/FFT task* — continuously drains the I2S mic into a ring; feeds the
     render task's "latest levels" slot (same decoupling as today's
     `SpectrumReader`), **and** maintains an ~8–12 s PCM window for ingest.
@@ -522,7 +560,7 @@ flowchart LR
 | IO17 (TX) | → | RX = GPIO 18 |
 | IO18 (RX) | ← | TX = GPIO 17 |
 | GND | — | GND |
-
+s
 TX↔RX crossed, common ground, no 5 V on this link (each board powered from §9.1).
 Use the included `UART1` JST pigtail — **not** the `GND/RXD/TXD/5V` P1 connector
 (that's UART0 / the flashing console). ESP-NOW is the solder-free wireless
