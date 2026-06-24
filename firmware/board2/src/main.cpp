@@ -6,13 +6,17 @@
 //   - GT911 capacitive touch feeds an LVGL pointer indev.
 //   - the framebuffer + draw buffer live in PSRAM (8 MB octal variant).
 //
-// b2-02 adds the CONTRACT TRACER BULLET (no new UI): a separate FreeRTOS net task
-// (core 0) joins WiFi, probes GET /health, then polls the authed GET /nowplaying
-// every POLL_MS with the SHARED appliance bearer token, parses it (ArduinoJson)
-// into a NowPlaying snapshot, stamps the local millis() at receipt, and hands the
-// snapshot to the UI task (core 1) via a 1-deep queue. The UI task — the only one
-// allowed to touch LVGL — drains the queue and reflects state on the status label.
-// Acceptance is serial-driven; see docs/issues/board2/b2-02-net-task-authed-poll.md.
+// b2-02 adds the CONTRACT TRACER BULLET: a separate FreeRTOS net task (core 0)
+// joins WiFi, probes GET /health, then polls the authed GET /nowplaying every
+// POLL_MS with the SHARED appliance bearer token, parses it (ArduinoJson) into a
+// NowPlaying snapshot, stamps the local millis() at receipt, and hands the snapshot
+// to the UI task (core 1) via a 1-deep queue. The UI task — the only one allowed to
+// touch LVGL — drains the queue. See docs/issues/board2/b2-02-net-task-authed-poll.md.
+//
+// b2-03 replaces the hello screen with the PORTRAIT now-playing card: title/artist/
+// album text driven by the poll queue, with playing/idle/setup panels toggled by the
+// server-derived `state` (cover art = b2-04, progress bar = b2-05, mosaic = b2-06).
+// Draw buffers are double-buffered in PSRAM. See b2-03-nowplaying-card-text.md.
 //
 // What you should see: a dark screen with a title, a "TAP ME" button, a status
 // line, and four corner color swatches  TL=RED  TR=GREEN  BL=BLUE  BR=WHITE.
@@ -91,15 +95,29 @@ static bool probe_touch_i2c() {
 }
 
 // ---------------------------------------------------------------------------
-// LVGL glue
+// LVGL glue + the b2-03 now-playing card.
 // ---------------------------------------------------------------------------
+// Portrait: the card is a phone-style now-playing screen. The panel is physically
+// 800x480 landscape, so LVGL rotation 90 gives a 480x800 logical canvas; the card
+// uses flex + LV_PCT so it also lays out fine if this is flipped back to landscape.
+#define UI_ROTATION LV_DISPLAY_ROTATION_90
+
 static lv_display_t *lv_disp = nullptr;
-static lv_obj_t *status_label = nullptr;
+
+// Card "screens" — exactly one is visible, chosen by the server-derived state.
+// 'playing' carries the track text; 'idle'/'setup' are placeholders (the idle
+// mosaic is b2-06, real onboarding is b2-10).
+static lv_obj_t *card_playing = nullptr;
+static lv_obj_t *card_idle    = nullptr;
+static lv_obj_t *card_setup   = nullptr;
+static lv_obj_t *lbl_title = nullptr, *lbl_artist = nullptr, *lbl_album = nullptr, *lbl_lyrics = nullptr;
+
 static int16_t last_x = -1, last_y = -1;
 
 static uint32_t lv_tick_cb(void) { return millis(); }
 
 static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
+  // With SW rotation, LVGL hands us already-rotated pixels in physical-panel coords.
   uint32_t w = area->x2 - area->x1 + 1;
   uint32_t h = area->y2 - area->y1 + 1;
   gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)px_map, w, h);
@@ -107,10 +125,11 @@ static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_m
 }
 
 static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
-  if (!touch_present) {
-    data->state = LV_INDEV_STATE_RELEASED;
-    return;
-  }
+  // NOTE: raw GT911 coords are in the native 800x480 panel space; the portrait
+  // rotation makes the LVGL space 480x800, so these are unmapped. b2-03 has no
+  // tappable widgets, so that's harmless here — the touch<->portrait transform is
+  // calibrated where taps actually matter (mosaic b2-06 / album tap b2-07).
+  if (!touch_present) { data->state = LV_INDEV_STATE_RELEASED; return; }
   ts.read();
   if (ts.isTouched) {
     last_x = ts.points[0].x;
@@ -123,52 +142,84 @@ static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
   }
 }
 
-static void btn_event_cb(lv_event_t *e) {
-  static uint32_t taps = 0;
-  taps++;
-  lv_label_set_text_fmt(status_label, "tapped %u  @ (%d, %d)", taps, last_x, last_y);
-  Serial.printf("[touch] tap #%u at (%d, %d)\n", taps, last_x, last_y);
+// A full-screen panel (one per card state), borderless, non-scrolling.
+static lv_obj_t *make_card(uint32_t bg) {
+  lv_obj_t *p = lv_obj_create(lv_screen_active());
+  lv_obj_set_size(p, LV_PCT(100), LV_PCT(100));
+  lv_obj_center(p);
+  lv_obj_set_style_bg_color(p, lv_color_hex(bg), 0);
+  lv_obj_set_style_border_width(p, 0, 0);
+  lv_obj_set_style_radius(p, 0, 0);
+  lv_obj_set_style_pad_all(p, 24, 0);
+  lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+  return p;
 }
 
-// A small color swatch in a screen corner — proves R/G/B channels + orientation.
-static void corner_swatch(lv_obj_t *parent, lv_align_t align, uint32_t rgb) {
-  lv_obj_t *sq = lv_obj_create(parent);
-  lv_obj_set_size(sq, 70, 70);
-  lv_obj_align(sq, align, 0, 0);
-  lv_obj_set_style_radius(sq, 0, 0);
-  lv_obj_set_style_border_width(sq, 0, 0);
-  lv_obj_set_style_bg_color(sq, lv_color_hex(rgb), 0);
-  lv_obj_clear_flag(sq, LV_OBJ_FLAG_SCROLLABLE);
+// A wrapping, centered label that fills the card width.
+static lv_obj_t *card_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color, int pad_top) {
+  lv_obj_t *l = lv_label_create(parent);
+  lv_obj_set_style_text_font(l, font, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+  lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(l, LV_PCT(100));
+  lv_obj_set_style_pad_top(l, pad_top, 0);
+  lv_label_set_text(l, "");
+  return l;
 }
 
 static void build_ui() {
-  lv_obj_t *scr = lv_screen_active();
-  lv_obj_set_style_bg_color(scr, lv_color_hex(0x101418), 0);
+  lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
-  lv_obj_t *title = lv_label_create(scr);
-  lv_obj_set_style_text_font(title, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(title, lv_color_hex(0xE6E6E6), 0);
-  lv_label_set_text(title, "Board 2 — hello cloud");
-  lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 40);
+  // --- playing: title / artist / album / lyrics, vertically centered ---
+  card_playing = make_card(0x0B0E11);
+  lv_obj_set_flex_flow(card_playing, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(card_playing, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lbl_title  = card_label(card_playing, &lv_font_montserrat_40, 0xF2F2F2, 0);
+  lbl_artist = card_label(card_playing, &lv_font_montserrat_28, 0x9AD1FF, 14);
+  lbl_album  = card_label(card_playing, LV_FONT_DEFAULT,        0x6B7480, 6);
+  lbl_lyrics = card_label(card_playing, LV_FONT_DEFAULT,        0x3DA35D, 20);
 
-  lv_obj_t *btn = lv_button_create(scr);
-  lv_obj_set_size(btn, 220, 90);
-  lv_obj_align(btn, LV_ALIGN_CENTER, 0, -10);
-  lv_obj_add_event_cb(btn, btn_event_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_t *btn_label = lv_label_create(btn);
-  lv_label_set_text(btn_label, "TAP ME");
-  lv_obj_center(btn_label);
+  // --- idle placeholder (mosaic of recent[] arrives in b2-06) ---
+  card_idle = make_card(0x0B0E11);
+  lv_obj_t *idle_lbl = lv_label_create(card_idle);
+  lv_obj_set_style_text_font(idle_lbl, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(idle_lbl, lv_color_hex(0x6B7480), 0);
+  lv_label_set_text(idle_lbl, LV_SYMBOL_AUDIO "  Nothing playing");
+  lv_obj_center(idle_lbl);
 
-  status_label = lv_label_create(scr);
-  lv_obj_set_style_text_color(status_label, lv_color_hex(0x9AD1FF), 0);
-  lv_label_set_text(status_label, "connecting to cloud...");
-  lv_obj_align(status_label, LV_ALIGN_CENTER, 0, 80);
+  // --- setup placeholder (real onboarding is b2-10) ---
+  card_setup = make_card(0x16140B);
+  lv_obj_t *setup_lbl = lv_label_create(card_setup);
+  lv_obj_set_style_text_font(setup_lbl, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(setup_lbl, lv_color_hex(0xE6C200), 0);
+  lv_label_set_text(setup_lbl, LV_SYMBOL_SETTINGS "  Setup");
+  lv_obj_center(setup_lbl);
+}
 
-  // Channel/orientation test: TL=RED TR=GREEN BL=BLUE BR=WHITE.
-  corner_swatch(scr, LV_ALIGN_TOP_LEFT, 0xFF0000);
-  corner_swatch(scr, LV_ALIGN_TOP_RIGHT, 0x00FF00);
-  corner_swatch(scr, LV_ALIGN_BOTTOM_LEFT, 0x0000FF);
-  corner_swatch(scr, LV_ALIGN_BOTTOM_RIGHT, 0xFFFFFF);
+// Show exactly one card state; hide the others.
+static void show_card(lv_obj_t *which) {
+  lv_obj_t *cards[] = { card_playing, card_idle, card_setup };
+  for (lv_obj_t *c : cards) {
+    if (c == which) lv_obj_remove_flag(c, LV_OBJ_FLAG_HIDDEN);
+    else            lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+// Render a snapshot onto the card. Defensive: any track field may be empty even
+// while "playing" (metadata-worker lag) — show what's present, never crash.
+static void render_now_playing(const NowPlaying &np) {
+  if (strcmp(np.state, "playing") == 0) {
+    lv_label_set_text(lbl_title,  np.title);
+    lv_label_set_text(lbl_artist, np.artist);
+    lv_label_set_text(lbl_album,  np.album);
+    lv_label_set_text(lbl_lyrics, np.lyrics_available ? LV_SYMBOL_AUDIO "  lyrics on Board 1" : "");
+    show_card(card_playing);
+  } else if (strcmp(np.state, "setup") == 0) {
+    show_card(card_setup);
+  } else {  // "idle" or anything unrecognized -> safe idle placeholder
+    show_card(card_idle);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -305,14 +356,11 @@ static void net_task(void *arg) {
 // (safe here — this is the only task that calls LVGL).
 // ---------------------------------------------------------------------------
 static void ui_consume_np() {
-  static NowPlaying np;  // static: ~2 KB off the task stack
+  static NowPlaying np;  // static: ~3 KB off the task stack
   if (np_queue && xQueueReceive(np_queue, &np, 0) == pdTRUE) {
-    if (np_is_playing(np))
-      lv_label_set_text_fmt(status_label, "%s\n%s", np.title, np.artist);
-    else
-      lv_label_set_text_fmt(status_label, "[%s]", np.state);
-    Serial.printf("[ui] applied snapshot: state=%s title=\"%s\" (recv@%ums)\n",
-                  np.state, np.title, (unsigned)np.received_ms);
+    render_now_playing(np);
+    Serial.printf("[ui] render state=%s title=\"%s\" artist=\"%s\" lyrics=%d (recv@%ums)\n",
+                  np.state, np.title, np.artist, np.lyrics_available, (unsigned)np.received_ms);
   }
 }
 
@@ -358,24 +406,30 @@ void setup() {
   lv_init();
   lv_tick_set_cb(lv_tick_cb);
 
-  // Draw buffer in PSRAM — ~1/8 screen (800 x 60 px x 2 bytes ≈ 94 KB).
-  const uint32_t buf_lines = 60;
+  // Double-buffered draw buffers in PSRAM — two ~1/8-screen tiles (800 x 100 px x
+  // 2 B ≈ 160 KB each). Double-buffering lets LVGL render the next tile while the
+  // last flushes, cutting the redraw tearing seen with b2-01's single buffer.
+  const uint32_t buf_lines = 100;
   const size_t buf_bytes = (size_t)TFT_W * buf_lines * 2;
   uint8_t *buf1 = (uint8_t *)heap_caps_malloc(buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!buf1) {
-    Serial.println("[b2-01] PSRAM draw-buffer alloc failed, falling back to internal RAM");
-    buf1 = (uint8_t *)heap_caps_malloc(buf_bytes, MALLOC_CAP_8BIT);
+  uint8_t *buf2 = (uint8_t *)heap_caps_malloc(buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!buf1 || !buf2) {
+    Serial.println("[b2-03] PSRAM draw-buffer alloc failed, falling back to internal RAM (single)");
+    if (!buf1) buf1 = (uint8_t *)heap_caps_malloc(buf_bytes, MALLOC_CAP_8BIT);
+    buf2 = nullptr;
   }
 
   lv_disp = lv_display_create(TFT_W, TFT_H);
   lv_display_set_flush_cb(lv_disp, lv_flush_cb);
-  lv_display_set_buffers(lv_disp, buf1, NULL, buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+  lv_display_set_buffers(lv_disp, buf1, buf2, buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+  lv_display_set_rotation(lv_disp, UI_ROTATION);   // portrait 480x800
 
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, lv_touch_read_cb);
 
   build_ui();
+  show_card(card_idle);   // idle placeholder until the first snapshot arrives
 
   // Latest-snapshot queue from the net task (core 0) to the UI task (core 1).
   np_queue = xQueueCreate(1, sizeof(NowPlaying));
@@ -384,7 +438,7 @@ void setup() {
   xTaskCreatePinnedToCore(ui_task, "lvgl", 12288, NULL, 2, NULL, 1);
   // Net task on core 0 — WiFi/HTTP/JSON poll (b2-02).
   xTaskCreatePinnedToCore(net_task, "net", 8192, NULL, 1, NULL, 0);
-  Serial.println("[b2-02] setup done — UI task + net task running");
+  Serial.println("[b2-03] setup done — UI task (card) + net task running");
 }
 
 void loop() {
