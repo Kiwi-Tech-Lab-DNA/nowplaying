@@ -114,13 +114,33 @@ static lv_obj_t *lbl_title = nullptr, *lbl_artist = nullptr, *lbl_album = nullpt
 
 static int16_t last_x = -1, last_y = -1;
 
+// Rotation scratch (portrait). With a CUSTOM flush_cb, lv_display_set_rotation only
+// swaps the *reported* resolution — LVGL does NOT rotate the pixels for us (that
+// only happens for its built-in display drivers). So we render in the logical
+// (portrait) orientation and transpose each flushed tile into rot_buf before
+// blitting it at physical-panel coords — the same approach LVGL's own fbdev/LTDC
+// SW drivers use (lv_draw_sw_rotate + lv_display_rotate_area).
+static uint8_t *rot_buf = nullptr;
+
 static uint32_t lv_tick_cb(void) { return millis(); }
 
 static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
-  // With SW rotation, LVGL hands us already-rotated pixels in physical-panel coords.
-  uint32_t w = area->x2 - area->x1 + 1;
-  uint32_t h = area->y2 - area->y1 + 1;
-  gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)px_map, w, h);
+  const lv_display_rotation_t rot = lv_display_get_rotation(disp);
+  if (rot == LV_DISPLAY_ROTATION_0 || !rot_buf) {
+    uint32_t w = lv_area_get_width(area), h = lv_area_get_height(area);
+    gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)px_map, w, h);
+    lv_display_flush_ready(disp);
+    return;
+  }
+  const lv_color_format_t cf = LV_COLOR_FORMAT_RGB565;
+  int32_t sw = lv_area_get_width(area), sh = lv_area_get_height(area);
+  uint32_t src_stride = lv_draw_buf_width_to_stride(sw, cf);
+  lv_area_t ra = *area;
+  lv_display_rotate_area(disp, &ra);                 // logical tile -> physical coords
+  uint32_t dw = lv_area_get_width(&ra), dh = lv_area_get_height(&ra);
+  uint32_t dst_stride = lv_draw_buf_width_to_stride(dw, cf);
+  lv_draw_sw_rotate(px_map, rot_buf, sw, sh, src_stride, dst_stride, rot, cf);
+  gfx->draw16bitRGBBitmap(ra.x1, ra.y1, (uint16_t *)rot_buf, dw, dh);
   lv_display_flush_ready(disp);
 }
 
@@ -419,10 +439,20 @@ void setup() {
     buf2 = nullptr;
   }
 
+  // Rotation scratch buffer (portrait): a transposed tile is the same pixel count
+  // as the source tile, so the draw-buffer size suffices (+slack for stride align).
+  if (UI_ROTATION != LV_DISPLAY_ROTATION_0) {
+    rot_buf = (uint8_t *)heap_caps_malloc(buf_bytes + 4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!rot_buf) Serial.println("[b2-03] rotation buffer alloc failed — falling back to landscape");
+  }
+
   lv_disp = lv_display_create(TFT_W, TFT_H);
   lv_display_set_flush_cb(lv_disp, lv_flush_cb);
   lv_display_set_buffers(lv_disp, buf1, buf2, buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
-  lv_display_set_rotation(lv_disp, UI_ROTATION);   // portrait 480x800
+  // Portrait (480x800). With a custom flush, LVGL only swaps the reported resolution;
+  // lv_flush_cb does the actual pixel rotation (see its comment). If rot_buf failed,
+  // skip the rotation so we degrade to a working landscape screen, not a blank one.
+  lv_display_set_rotation(lv_disp, rot_buf ? UI_ROTATION : LV_DISPLAY_ROTATION_0);
 
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
