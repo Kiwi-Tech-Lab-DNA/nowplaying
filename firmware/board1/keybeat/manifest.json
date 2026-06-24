@@ -1,0 +1,119 @@
+[
+  {
+    "name": "blade.gif",
+    "frames": 233,
+    "src_frames": 233,
+    "beat_frames": [
+      0,
+      10,
+      20,
+      30,
+      40,
+      54,
+      65,
+      75,
+      83,
+      92,
+      103,
+      110,
+      120,
+      130,
+      140,
+      150,
+      159,
+      170,
+      178,
+      188,
+      198,
+      213,
+      222,
+      225,
+      228,
+      231
+    ],
+    "ping_pong": false,
+    "gif_bytes": 473888,
+    "saved_frames": 233
+  },
+  {
+    "name": "bruces1.gif",
+    "frames": 128,
+    "src_frames": 128,
+    "beat_frames": [
+      0,
+      12,
+      20,
+      30,
+      41,
+      57,
+      72,
+      82,
+      96,
+      107,
+      119
+    ],
+    "ping_pong": true,
+    "gif_bytes": 298821,
+    "saved_frames": 127
+  },
+  {
+    "name": "bumble.gif",
+    "frames": 58,
+    "src_frames": 58,
+    "beat_frames": [
+      0,
+      9,
+      19,
+      29,
+      39,
+      49,
+      57
+    ],
+    "ping_pong": true,
+    "gif_bytes": 168618,
+    "saved_frames": 58
+  },
+  {
+    "name": "moonman.gif",
+    "frames": 14,
+    "src_frames": 14,
+    "beat_frames": [
+      0,
+      7,
+      13
+    ],
+    "ping_pong": true,
+    "gif_bytes": 33889,
+    "saved_frames": 14
+  },
+  {
+    "name": "snoopy.gif",
+    "frames": 45,
+    "src_frames": 46,
+    "beat_frames": [
+      6,
+      16,
+      26,
+      35,
+      44
+    ],
+    "ping_pong": false,
+    "gif_bytes": 96190,
+    "saved_frames": 45
+  },
+  {
+    "name": "zilla1.gif",
+    "frames": 23,
+    "src_frames": 23,
+    "beat_frames": [
+      2,
+      7,
+      10,
+      15,
+      21
+    ],
+    "ping_pong": false,
+    "gif_bytes": 44701,
+    "saved_frames": 23
+  }
+]
