@@ -238,6 +238,16 @@ static bool     touch_down = false;    // edge-detect a fresh press for one-shot
 static uint32_t last_touch_ms = 0;     // millis() of the last positive GT911 read (release debounce)
 #define TOUCH_RELEASE_HOLD_MS 120      // bridge brief GT911 read-gaps so a drag stays one press
 
+// Self-detected swipe paging (b2-06 tuning). LVGL's gesture accumulator was unreliable on
+// this GT911 — mid-drag "not touched" dropouts kept resetting it — so instead of trusting
+// the per-read velocity gate, we record the FIRST and LAST real touch point of a press and,
+// on release, decide the swipe from their net delta. That only needs two good samples, so
+// it is immune to the mid-drag dropouts that defeated the accumulator. g_swipe_request is
+// set here (UI/indev task) and consumed by ui_task after lv_timer_handler (same task).
+static int16_t  swipe_start_x = 0, swipe_start_y = 0;  // first real point of the current press
+static volatile int8_t g_swipe_request = 0;            // -1 prev page, +1 next page, 0 none
+#define SWIPE_MIN_PX 45                // net horizontal travel (raw px) to count as a page swipe
+
 // Rotation scratch (portrait). With a CUSTOM flush_cb, lv_display_set_rotation only
 // swaps the *reported* resolution — LVGL does NOT rotate the pixels for us (that
 // only happens for its built-in display drivers). So we render in the logical
@@ -303,20 +313,34 @@ static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     last_touch_ms = millis();
     // One line per fresh press. Print the logical point LVGL's ROTATION_90 will derive
     // (lx = 479 - rawy, ly = rawx) so a tap's raw + post-rotation coords are both visible.
-    if (!touch_down)
+    if (!touch_down) {
+      swipe_start_x = rawx; swipe_start_y = rawy;   // anchor for self-detected swipe
       Serial.printf("[touch] raw(%d,%d) -> logical(%d,%d)\n",
                     rawx, rawy, (TFT_H - 1) - rawy, rawx);
+    }
     touch_down = true;
   } else if (touch_down && (millis() - last_touch_ms) < TOUCH_RELEASE_HOLD_MS) {
     // The GT911, polled faster than it samples, intermittently reports "not touched" mid-
-    // drag. Reporting RELEASED there splits a swipe into several short presses, so the
-    // gesture accumulator keeps resetting and paging never fires. Bridge those gaps: hold
-    // the last pressed point as still-PRESSED for a short window, so a drag stays one
-    // continuous press and movement accumulates into a LEFT/RIGHT gesture.
+    // drag. Reporting RELEASED there splits a swipe into several short presses. Bridge those
+    // gaps: hold the last real point as still-PRESSED for a short window, so a drag stays one
+    // continuous press AND last_x/last_y keep the genuine end-of-drag point (not a dropout)
+    // for the release-time swipe decision below.
     data->point.x = last_x;
     data->point.y = last_y;
     data->state = LV_INDEV_STATE_PRESSED;
   } else {
+    // Genuine release (we held a press and the debounce window expired). Decide the swipe
+    // from the net first->last travel. The portrait HORIZONTAL screen axis is raw-y (LVGL's
+    // ROTATION_90 derives logical.x = 479 - point.y), so a left/right swipe shows up as a
+    // change in raw-y; raw-x is the vertical axis. Require horizontal-dominant travel past
+    // SWIPE_MIN_PX so taps and vertical drags don't page. raw-y up => logical.x down =>
+    // swipe LEFT => next page (+1); the dot row stays the precise alternative.
+    if (touch_down) {
+      int dh = last_y - swipe_start_y;   // horizontal-screen travel (raw-y units)
+      int dv = last_x - swipe_start_x;   // vertical-screen travel (raw-x units)
+      if (abs(dh) >= SWIPE_MIN_PX && abs(dh) > abs(dv))
+        g_swipe_request = (dh > 0) ? +1 : -1;
+    }
     data->state = LV_INDEV_STATE_RELEASED;
     touch_down = false;
   }
@@ -417,6 +441,12 @@ static void mosaic_set_page(int p) {
 // Tap a tile -> carry its Apple id to album detail (b2-07). Stubbed here by logging the
 // id, per the issue. Ignores empty slots (a page's trailing blanks have no id).
 static void tile_tap_cb(lv_event_t *e) {
+  // Suppress the tap if this release was actually a swipe. LVGL fires CLICKED on the
+  // press-START tile even when the finger dragged across it (our cells are non-scrollable,
+  // so motion doesn't cancel the click). lv_touch_read_cb sets g_swipe_request on the same
+  // release read, synchronously before LVGL dispatches this CLICKED — so a non-zero flag
+  // here means "that was a page swipe, not a tap." (ui_task clears it right after.)
+  if (g_swipe_request) return;
   int slot = (int)(intptr_t)lv_event_get_user_data(e);
   if (slot < 0 || slot >= MOSAIC_PER_PAGE) return;
   if (ui_slot_id[slot][0] == '\0') return;
@@ -435,16 +465,11 @@ static void dot_tap_cb(lv_event_t *e) {
   mosaic_set_page((int)(intptr_t)lv_event_get_user_data(e));
 }
 
-// Swipe left/right anywhere on the idle card -> previous/next page (bubbled up from the
-// tiles via LV_OBJ_FLAG_GESTURE_BUBBLE). Snap paging, not free scroll: each settle redraws
-// the grid once, which keeps the RGB-panel tearing (b2-11) to a single flick per page.
-static void mosaic_gesture_cb(lv_event_t *e) {
-  if (!card_idle || lv_obj_has_flag(card_idle, LV_OBJ_FLAG_HIDDEN)) return;
-  lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
-  Serial.printf("[mosaic] gesture dir=%d\n", (int)dir);
-  if      (dir == LV_DIR_LEFT)  mosaic_set_page((int)g_mosaic_page + 1);
-  else if (dir == LV_DIR_RIGHT) mosaic_set_page((int)g_mosaic_page - 1);
-}
+// Swipe paging is handled by self-detection in lv_touch_read_cb / ui_task (see
+// g_swipe_request) rather than LVGL's LV_EVENT_GESTURE — the accumulator was unreliable on
+// this GT911. The GESTURE_BUBBLE flags on the tiles are now harmless no-ops kept for clarity.
+// Snap paging, not free scroll: each page settle redraws the grid once, keeping the RGB-panel
+// tearing (b2-11) to a single flick per page.
 
 // Refresh the mosaic from a fresh idle snapshot: mirror it for between-poll re-paging,
 // recompute the page count, clamp the current page, then apply ids/dots. Art follows
@@ -554,7 +579,6 @@ static void build_ui() {
   card_idle = make_card(0x0B0E11);
   lv_obj_set_flex_flow(card_idle, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_flex_align(card_idle, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_add_event_cb(card_idle, mosaic_gesture_cb, LV_EVENT_GESTURE, NULL);
 
   lv_obj_t *hdr = lv_label_create(card_idle);
   lv_obj_set_style_text_font(hdr, &lv_font_montserrat_28, 0);
@@ -1228,6 +1252,16 @@ static void ui_task(void *arg) {
     ui_consume_tiles();       // bind any decoded mosaic tiles (b2-06)
     progress_render(false);   // advance the bar between polls (self-throttled to ~4 Hz)
     lv_timer_handler();
+    // Consume a self-detected swipe (set in lv_touch_read_cb on release) AFTER the indev
+    // read, so paging runs outside LVGL's input processing. Only page when the mosaic is
+    // the visible card (idle), matching the old gesture handler's guard.
+    if (g_swipe_request) {
+      int req = g_swipe_request; g_swipe_request = 0;
+      if (card_idle && !lv_obj_has_flag(card_idle, LV_OBJ_FLAG_HIDDEN)) {
+        Serial.printf("[mosaic] swipe %s\n", req > 0 ? "left->next" : "right->prev");
+        mosaic_set_page((int)g_mosaic_page + req);
+      }
+    }
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
@@ -1297,14 +1331,10 @@ void setup() {
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, lv_touch_read_cb);
-  // Make mosaic swipes (b2-06 paging) easy to trigger: the default 50 px gesture distance
-  // is a big fraction of the 480 px-wide portrait, and the default min-velocity can keep
-  // resetting the accumulator on a steady drag. Lower both so a normal finger swipe pages.
-  lv_indev_set_gesture_min_velocity(indev, 1);
-  lv_indev_set_gesture_min_distance(indev, 24);
-  // Sample touch fast (~12 ms) so a swipe is tracked in many small steps instead of a few
-  // coarse jumps; paired with the release-debounce, this keeps a drag continuous and lets
-  // the gesture accumulate. (The default ~33 ms read period under-samples fast motion.)
+  // Sample touch fast (~12 ms) so a swipe is tracked finely and the first/last real points
+  // used by the self-detected swipe (see lv_touch_read_cb) are crisp; paired with the
+  // release-debounce this keeps a drag one continuous press across GT911 dropouts.
+  // (The default ~33 ms read period under-samples fast motion.)
   lv_timer_set_period(lv_indev_get_read_timer(indev), 12);
 
   build_ui();
