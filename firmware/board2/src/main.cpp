@@ -29,6 +29,15 @@
 // ourselves. See b2-04-cover-art-jpeg.md. JPEGDEC is heap-allocated (its working buffers
 // are too big for the net-task stack).
 //
+// b2-06 turns the idle card into the RECENTLY PLAYED MOSAIC: a 3x3 cover grid (reusing the
+// b2-04 fetch/decode at a smaller tile size) + a pagination dot row. The net task loads only
+// the visible page's tiles (service_mosaic), so at most one page of buffers is resident no
+// matter how long recent[] is. Tapping a tile logs its album id (b2-07 stub) + highlights it;
+// paging is by tapping the dots. This is the first slice with TAPPABLE widgets, so it also
+// calibrates touch: LVGL auto-rotates the indev point for our rotated display, so we feed RAW
+// GT911 coords (TOUCH_FLIP_X/Y match this panel) and debounce the GT911's mid-drag dropouts.
+// See b2-06-idle-mosaic.md (incl. the swipe-gesture limitation on this touch controller).
+//
 // What you should see: a dark screen with a title, a "TAP ME" button, a status
 // line, and four corner color swatches  TL=RED  TR=GREEN  BL=BLUE  BR=WHITE.
 // Tapping the button updates the status line and logs touch coords to serial.
@@ -71,12 +80,40 @@
 // only redraws when it visibly advances (keeps RGB-panel flicker minimal — see build_ui).
 #define PROG_BAR_STEPS   432
 
+// b2-06 idle mosaic. The cloud's TILE Cloudinary transform serves ~160 px wide (w_160),
+// so decoding tiles at TILE_DISP_MAX=160 is a no-op downscale — they arrive pre-sized.
+// The mosaic shows ONE page at a time (3x3); paging re-fills the same widgets, so the
+// resident decoded set is bounded to MOSAIC_PER_PAGE buffers no matter how long recent[]
+// is — that's how PSRAM stays flat while you swipe a 90-tile history (b2-06 acceptance).
+#define TILE_DISP_MAX    160
+#define MOSAIC_COLS      3
+#define MOSAIC_ROWS      3
+#define MOSAIC_PER_PAGE  (MOSAIC_COLS * MOSAIC_ROWS)
+#define MOSAIC_MAX_PAGES ((NP_RECENT_MAX + MOSAIC_PER_PAGE - 1) / MOSAIC_PER_PAGE)
+#define TILE_PX          132           // on-screen tile side (3 across the 480-wide card)
+
+// LVGL logical (portrait) resolution. The panel is physically 800x480; UI_ROTATION=90
+// gives this rotated logical canvas — used by the touch transform below.
+#define LV_LOGICAL_W     480
+#define LV_LOGICAL_H     800
+
 // Net task -> UI task cover handoff. `buf` is a PSRAM RGB565 image the RECEIVER owns
 // (frees the prior one on swap); ok=false means "show the placeholder" (fetch/decode
 // failed or cover_url was empty).
 struct CoverMsg {
   uint16_t *buf;     // w*h RGB565, native byte order; nullptr when !ok
   uint16_t  w, h;
+  bool      ok;
+};
+
+// b2-06 net-task -> UI-task mosaic tile handoff. Like CoverMsg but carries the grid
+// `slot` (0..MOSAIC_PER_PAGE-1) the decoded art belongs to. ok=false (buf=nullptr)
+// means "clear this slot to its placeholder" (fetch/decode failed, or the slot has no
+// tile on this page). The UI owns buf and frees the prior one bound to that slot.
+struct TileMsg {
+  uint16_t *buf;     // w*h RGB565; nullptr when !ok
+  uint16_t  w, h;
+  uint8_t   slot;
   bool      ok;
 };
 
@@ -171,7 +208,35 @@ static float    prog_duration   = 0.0f;    // duration_s from the last poll (val
 static uint32_t prog_recv_ms    = 0;       // millis() at that poll's receipt (the local anchor)
 static char     prog_track_id[24] = {0};   // detect a track change -> snap, don't tween from old pos
 
+// b2-06 idle mosaic widgets + state. The grid holds exactly MOSAIC_PER_PAGE cells; a
+// page just re-fills the same cells, so at most MOSAIC_PER_PAGE decoded tile buffers are
+// alive (PSRAM-bounded regardless of recent[] length). tile_buf[] are the bound PSRAM
+// buffers (freed on swap, UI task only). The net task fetches/decodes tiles and hands
+// them over via tile_queue (a TileMsg per slot).
+static lv_obj_t      *mosaic_grid  = nullptr;            // the 3x3 tile container
+static lv_obj_t      *mosaic_empty = nullptr;            // "No recent tracks" (recent_count==0)
+static lv_obj_t      *mosaic_dots  = nullptr;            // pagination dot row
+static lv_obj_t      *dot[MOSAIC_MAX_PAGES] = {nullptr}; // the dots themselves
+static lv_obj_t      *tile_cell[MOSAIC_PER_PAGE] = {nullptr};  // clickable placeholder square
+static lv_obj_t      *tile_img[MOSAIC_PER_PAGE]  = {nullptr};  // decoded art (hidden until bound)
+static lv_image_dsc_t tile_dsc[MOSAIC_PER_PAGE];
+static uint16_t      *tile_buf[MOSAIC_PER_PAGE]  = {nullptr};
+static char           ui_slot_id[MOSAIC_PER_PAGE][24] = {{0}};  // tapped-tile id, by visible slot
+static QueueHandle_t  tile_queue = nullptr;              // TileMsg, net task -> UI task
+
+// Mosaic paging. ui_recent_count/ui_page_count are UI-derived from the latest snapshot;
+// g_mosaic_page is the visible page, written ONLY by the UI task (swipe / dot tap) and
+// read by the net task to know which slots to load. Single-byte volatile = atomic enough
+// across cores on this MCU.
+static uint8_t          ui_recent_count = 0;
+static uint8_t          ui_page_count   = 1;
+static NowPlaying       ui_np;                 // UI mirror of the last snapshot (for re-paging between polls)
+static volatile uint8_t g_mosaic_page  = 0;
+
 static int16_t last_x = -1, last_y = -1;
+static bool     touch_down = false;    // edge-detect a fresh press for one-shot touch logging
+static uint32_t last_touch_ms = 0;     // millis() of the last positive GT911 read (release debounce)
+#define TOUCH_RELEASE_HOLD_MS 120      // bridge brief GT911 read-gaps so a drag stays one press
 
 // Rotation scratch (portrait). With a CUSTOM flush_cb, lv_display_set_rotation only
 // swaps the *reported* resolution — LVGL does NOT rotate the pixels for us (that
@@ -203,21 +268,57 @@ static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_m
   lv_display_flush_ready(disp);
 }
 
+// Touch->portrait transform toggles (b2-06). LVGL's indev pipeline rotates the raw point
+// for us (ROTATION_90: logical.x = 479 - raw.y, logical.y = raw.x), so raw-x drives the
+// portrait VERTICAL axis and raw-y the HORIZONTAL. Hardware calibration (2026-06-24):
+// tapping the top-left tile lit the BOTTOM-left -> the vertical was mirrored, fixed by
+// flipping raw-x (TOUCH_FLIP_X=1). Horizontal (column) was already correct, so raw-y is
+// left unflipped. Flip the other axis here too if a future panel mounts mirrored.
+#define TOUCH_FLIP_X 1
+#define TOUCH_FLIP_Y 1
+
 static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
-  // NOTE: raw GT911 coords are in the native 800x480 panel space; the portrait
-  // rotation makes the LVGL space 480x800, so these are unmapped. b2-03 has no
-  // tappable widgets, so that's harmless here — the touch<->portrait transform is
-  // calibrated where taps actually matter (mosaic b2-06 / album tap b2-07).
+  // The GT911 reports RAW coords in the panel's native/physical 800x480 space (x:0..799
+  // along the long edge, y:0..479 along the short edge). We set ROTATION_90, and LVGL's
+  // indev pipeline ALREADY runs lv_display_rotate_point() to convert a physical point into
+  // the logical (portrait 480x800) space — so we feed RAW physical coords here and let
+  // LVGL rotate exactly ONCE. (b2-01..05 fed raw too; they just had no tappable widgets,
+  // so the auto-rotation was never exercised.) The only calibration left is matching the
+  // GT911's origin to the panel's: flip a raw axis below if a tap lands mirrored.
   if (!touch_present) { data->state = LV_INDEV_STATE_RELEASED; return; }
   ts.read();
   if (ts.isTouched) {
-    last_x = ts.points[0].x;
-    last_y = ts.points[0].y;
+    int rawx = ts.points[0].x;   // physical x 0..799 (panel long edge)
+    int rawy = ts.points[0].y;   // physical y 0..479 (panel short edge)
+#if TOUCH_FLIP_X
+    rawx = (TFT_W - 1) - rawx;
+#endif
+#if TOUCH_FLIP_Y
+    rawy = (TFT_H - 1) - rawy;
+#endif
+    data->point.x = rawx;
+    data->point.y = rawy;
+    data->state = LV_INDEV_STATE_PRESSED;
+    last_x = rawx; last_y = rawy;
+    last_touch_ms = millis();
+    // One line per fresh press. Print the logical point LVGL's ROTATION_90 will derive
+    // (lx = 479 - rawy, ly = rawx) so a tap's raw + post-rotation coords are both visible.
+    if (!touch_down)
+      Serial.printf("[touch] raw(%d,%d) -> logical(%d,%d)\n",
+                    rawx, rawy, (TFT_H - 1) - rawy, rawx);
+    touch_down = true;
+  } else if (touch_down && (millis() - last_touch_ms) < TOUCH_RELEASE_HOLD_MS) {
+    // The GT911, polled faster than it samples, intermittently reports "not touched" mid-
+    // drag. Reporting RELEASED there splits a swipe into several short presses, so the
+    // gesture accumulator keeps resetting and paging never fires. Bridge those gaps: hold
+    // the last pressed point as still-PRESSED for a short window, so a drag stays one
+    // continuous press and movement accumulates into a LEFT/RIGHT gesture.
     data->point.x = last_x;
     data->point.y = last_y;
     data->state = LV_INDEV_STATE_PRESSED;
   } else {
     data->state = LV_INDEV_STATE_RELEASED;
+    touch_down = false;
   }
 }
 
@@ -245,6 +346,116 @@ static lv_obj_t *card_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
   lv_obj_set_style_pad_top(l, pad_top, 0);
   lv_label_set_text(l, "");
   return l;
+}
+
+// ---------------------------------------------------------------------------
+// b2-06 idle mosaic — grid layout, paging, and tap (all UI task).
+// ---------------------------------------------------------------------------
+static void cpystr(char *dst, const char *src, size_t n);   // defined in the net section
+
+// Apply the current page (g_mosaic_page) to the widgets WITHOUT touching the decoded
+// art: set each slot's tappable id from recent[], update the dot row, and toggle the
+// empty-state label. Art is filled separately by the net task (ui_apply_tile). Cheap +
+// idempotent — called on a fresh idle snapshot and on every page change.
+static void mosaic_apply_page() {
+  uint8_t page = g_mosaic_page;
+  bool empty = (ui_recent_count == 0);
+  if (mosaic_empty) (empty ? lv_obj_remove_flag : lv_obj_add_flag)(mosaic_empty, LV_OBJ_FLAG_HIDDEN);
+  if (mosaic_grid)  (empty ? lv_obj_add_flag : lv_obj_remove_flag)(mosaic_grid,  LV_OBJ_FLAG_HIDDEN);
+  if (mosaic_dots)  (empty ? lv_obj_add_flag : lv_obj_remove_flag)(mosaic_dots,  LV_OBJ_FLAG_HIDDEN);
+
+  for (int slot = 0; slot < MOSAIC_PER_PAGE; slot++) {
+    int idx = page * MOSAIC_PER_PAGE + slot;
+    if (idx < ui_recent_count) {
+      cpystr(ui_slot_id[slot], ui_np.recent[idx].id, sizeof(ui_slot_id[slot]));
+      lv_obj_remove_flag(tile_cell[slot], LV_OBJ_FLAG_HIDDEN);
+    } else {
+      ui_slot_id[slot][0] = '\0';                       // no tile here on this page
+      lv_obj_add_flag(tile_cell[slot], LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+
+  // Dots: show one per page, highlight the current. Hidden when a single page.
+  for (int p = 0; p < MOSAIC_MAX_PAGES; p++) {
+    if (!dot[p]) continue;
+    if (p < ui_page_count && ui_page_count > 1) {
+      lv_obj_remove_flag(dot[p], LV_OBJ_FLAG_HIDDEN);
+      lv_obj_set_style_bg_color(dot[p], lv_color_hex(p == page ? 0x9AD1FF : 0x3A434D), 0);
+    } else {
+      lv_obj_add_flag(dot[p], LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+}
+
+// Unbind + free every decoded tile buffer back to the placeholder (UI task owns these).
+// Called on a page change (stale art must not linger on the reused cells) and when we
+// leave idle (reclaim PSRAM; the net task reloads on return). Idempotent.
+static void mosaic_clear_images() {
+  for (int slot = 0; slot < MOSAIC_PER_PAGE; slot++) {
+    if (tile_img[slot]) {
+      lv_image_set_src(tile_img[slot], NULL);
+      lv_obj_add_flag(tile_img[slot], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (tile_buf[slot]) { heap_caps_free(tile_buf[slot]); tile_buf[slot] = nullptr; }
+  }
+}
+
+// Jump to page p (clamped). Clears the old page's art so the net task re-fills the cells
+// for the new page; refreshes ids + dots immediately so a tap right after the swipe is
+// correct even before the art arrives.
+static void mosaic_set_page(int p) {
+  if (ui_page_count < 1) ui_page_count = 1;
+  if (p < 0) p = 0;
+  if (p > ui_page_count - 1) p = ui_page_count - 1;
+  if ((uint8_t)p == g_mosaic_page) return;
+  g_mosaic_page = (uint8_t)p;
+  mosaic_clear_images();
+  mosaic_apply_page();
+  Serial.printf("[mosaic] page -> %d/%d\n", (int)g_mosaic_page + 1, ui_page_count);
+}
+
+// Tap a tile -> carry its Apple id to album detail (b2-07). Stubbed here by logging the
+// id, per the issue. Ignores empty slots (a page's trailing blanks have no id).
+static void tile_tap_cb(lv_event_t *e) {
+  int slot = (int)(intptr_t)lv_event_get_user_data(e);
+  if (slot < 0 || slot >= MOSAIC_PER_PAGE) return;
+  if (ui_slot_id[slot][0] == '\0') return;
+  // Highlight the tapped tile (accent border), clearing the others — immediate visual
+  // feedback that the tap landed, and a touch-calibration aid (the lit tile should be the
+  // one under your finger). b2-07 will replace this with navigation to album detail.
+  for (int s = 0; s < MOSAIC_PER_PAGE; s++)
+    lv_obj_set_style_border_width(tile_cell[s], s == slot ? 4 : 0, 0);
+  lv_obj_set_style_border_color(tile_cell[slot], lv_color_hex(0x9AD1FF), 0);
+  Serial.printf("[mosaic] tap slot %d (page %d) -> album id %s  (b2-07 stub)\n",
+                slot, (int)g_mosaic_page + 1, ui_slot_id[slot]);
+}
+
+// Tap a pagination dot -> jump straight to that page.
+static void dot_tap_cb(lv_event_t *e) {
+  mosaic_set_page((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+// Swipe left/right anywhere on the idle card -> previous/next page (bubbled up from the
+// tiles via LV_OBJ_FLAG_GESTURE_BUBBLE). Snap paging, not free scroll: each settle redraws
+// the grid once, which keeps the RGB-panel tearing (b2-11) to a single flick per page.
+static void mosaic_gesture_cb(lv_event_t *e) {
+  if (!card_idle || lv_obj_has_flag(card_idle, LV_OBJ_FLAG_HIDDEN)) return;
+  lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+  Serial.printf("[mosaic] gesture dir=%d\n", (int)dir);
+  if      (dir == LV_DIR_LEFT)  mosaic_set_page((int)g_mosaic_page + 1);
+  else if (dir == LV_DIR_RIGHT) mosaic_set_page((int)g_mosaic_page - 1);
+}
+
+// Refresh the mosaic from a fresh idle snapshot: mirror it for between-poll re-paging,
+// recompute the page count, clamp the current page, then apply ids/dots. Art follows
+// from the net task.
+static void mosaic_on_snapshot(const NowPlaying &np) {
+  ui_np = np;                                  // retain for swipe re-paging between polls
+  ui_recent_count = np.recent_count;
+  ui_page_count = (ui_recent_count + MOSAIC_PER_PAGE - 1) / MOSAIC_PER_PAGE;
+  if (ui_page_count < 1) ui_page_count = 1;
+  if (g_mosaic_page > ui_page_count - 1) { g_mosaic_page = ui_page_count - 1; mosaic_clear_images(); }
+  mosaic_apply_page();
 }
 
 static void build_ui() {
@@ -335,13 +546,104 @@ static void build_ui() {
   lv_obj_set_style_text_color(lbl_total, lv_color_hex(0x6B7480), 0);
   lv_label_set_text(lbl_total, "--:--");
 
-  // --- idle placeholder (mosaic of recent[] arrives in b2-06) ---
+  // --- idle: the RECENTLY PLAYED mosaic (b2-06) ---
+  // A column: header, the 3x3 cover grid (or an empty-state label), and a pagination
+  // dot row. Tiles are cover-only (the contract gives recent[] as {id, cover_url}); tap
+  // -> album detail (b2-07). Paging is snap (swipe / dot tap), not free scroll, to keep
+  // the RGB-panel tearing (b2-11) to one flick per page.
   card_idle = make_card(0x0B0E11);
-  lv_obj_t *idle_lbl = lv_label_create(card_idle);
-  lv_obj_set_style_text_font(idle_lbl, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(idle_lbl, lv_color_hex(0x6B7480), 0);
-  lv_label_set_text(idle_lbl, LV_SYMBOL_AUDIO "  Nothing playing");
-  lv_obj_center(idle_lbl);
+  lv_obj_set_flex_flow(card_idle, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(card_idle, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_add_event_cb(card_idle, mosaic_gesture_cb, LV_EVENT_GESTURE, NULL);
+
+  lv_obj_t *hdr = lv_label_create(card_idle);
+  lv_obj_set_style_text_font(hdr, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(hdr, lv_color_hex(0x9AD1FF), 0);
+  lv_obj_set_style_pad_bottom(hdr, 16, 0);
+  lv_label_set_text(hdr, "RECENTLY PLAYED");
+
+  // Empty state (recent_count == 0) — hidden unless there's nothing to show.
+  mosaic_empty = lv_label_create(card_idle);
+  lv_obj_set_style_text_font(mosaic_empty, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(mosaic_empty, lv_color_hex(0x6B7480), 0);
+  lv_label_set_text(mosaic_empty, LV_SYMBOL_AUDIO "  Nothing played yet");
+  lv_obj_add_flag(mosaic_empty, LV_OBJ_FLAG_HIDDEN);
+
+  // The tile grid: flex-wrap so 3 fit per row, space-evenly across the card width.
+  mosaic_grid = lv_obj_create(card_idle);
+  lv_obj_set_width(mosaic_grid, LV_PCT(100));
+  lv_obj_set_height(mosaic_grid, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(mosaic_grid, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(mosaic_grid, 0, 0);
+  lv_obj_set_style_pad_all(mosaic_grid, 0, 0);
+  lv_obj_set_style_pad_row(mosaic_grid, 12, 0);
+  lv_obj_clear_flag(mosaic_grid, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(mosaic_grid, LV_OBJ_FLAG_GESTURE_BUBBLE);   // pass swipes up to card_idle
+  lv_obj_set_flex_flow(mosaic_grid, LV_FLEX_FLOW_ROW_WRAP);
+  lv_obj_set_flex_align(mosaic_grid, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  for (int slot = 0; slot < MOSAIC_PER_PAGE; slot++) {
+    // Each cell is a clickable rounded square (the placeholder look) that clips its art.
+    lv_obj_t *cell = lv_obj_create(mosaic_grid);
+    lv_obj_set_size(cell, TILE_PX, TILE_PX);
+    lv_obj_set_style_bg_color(cell, lv_color_hex(0x1A2026), 0);
+    lv_obj_set_style_border_width(cell, 0, 0);
+    lv_obj_set_style_radius(cell, 10, 0);
+    lv_obj_set_style_pad_all(cell, 0, 0);
+    lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(cell, LV_OBJ_FLAG_GESTURE_BUBBLE);   // let swipes reach card_idle
+    lv_obj_set_user_data(cell, (void *)(intptr_t)slot);
+    lv_obj_add_event_cb(cell, tile_tap_cb, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
+
+    lv_obj_t *g = lv_label_create(cell);                 // ♪ placeholder glyph
+    lv_obj_set_style_text_font(g, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(g, lv_color_hex(0x3A434D), 0);
+    lv_label_set_text(g, LV_SYMBOL_AUDIO);
+    lv_obj_center(g);
+    lv_obj_add_flag(g, LV_OBJ_FLAG_EVENT_BUBBLE);        // taps fall through to the cell
+    lv_obj_add_flag(g, LV_OBJ_FLAG_GESTURE_BUBBLE);      // ...and swipes up to card_idle
+
+    tile_img[slot] = lv_image_create(cell);              // decoded art (hidden until bound)
+    lv_obj_set_size(tile_img[slot], TILE_PX, TILE_PX);
+    lv_image_set_inner_align(tile_img[slot], LV_IMAGE_ALIGN_COVER);  // fill the cell, keep aspect
+    lv_obj_center(tile_img[slot]);
+    lv_obj_add_flag(tile_img[slot], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(tile_img[slot], LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_add_flag(tile_img[slot], LV_OBJ_FLAG_GESTURE_BUBBLE);   // swipe on art -> card_idle
+    tile_cell[slot] = cell;
+  }
+
+  // Pagination dots (one per page, current highlighted) — the old np_pager affordance.
+  mosaic_dots = lv_obj_create(card_idle);
+  lv_obj_set_width(mosaic_dots, LV_SIZE_CONTENT);
+  lv_obj_set_height(mosaic_dots, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(mosaic_dots, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(mosaic_dots, 0, 0);
+  lv_obj_set_style_pad_all(mosaic_dots, 0, 0);
+  lv_obj_set_style_pad_top(mosaic_dots, 28, 0);
+  lv_obj_set_style_pad_column(mosaic_dots, 28, 0);
+  lv_obj_clear_flag(mosaic_dots, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(mosaic_dots, LV_OBJ_FLAG_GESTURE_BUBBLE);   // pass swipes up to card_idle
+  lv_obj_set_flex_flow(mosaic_dots, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(mosaic_dots, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  for (int p = 0; p < MOSAIC_MAX_PAGES; p++) {
+    dot[p] = lv_obj_create(mosaic_dots);
+    lv_obj_set_size(dot[p], 14, 14);
+    lv_obj_set_style_radius(dot[p], 7, 0);
+    lv_obj_set_style_border_width(dot[p], 0, 0);
+    lv_obj_set_style_bg_color(dot[p], lv_color_hex(0x3A434D), 0);
+    lv_obj_clear_flag(dot[p], LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(dot[p], LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(dot[p], LV_OBJ_FLAG_GESTURE_BUBBLE);
+    // The dots are small but paging by tapping them must be reliable, so extend each one's
+    // clickable area well beyond the visible circle (a ~50 px tap target) — taps are exact
+    // (calibrated), so this is the dependable paging path even when a swipe is finicky.
+    lv_obj_set_ext_click_area(dot[p], 18);
+    lv_obj_add_event_cb(dot[p], dot_tap_cb, LV_EVENT_CLICKED, (void *)(intptr_t)p);
+    lv_obj_add_flag(dot[p], LV_OBJ_FLAG_HIDDEN);
+  }
+  mosaic_apply_page();   // initial: empty until the first idle snapshot fills recent[]
 
   // --- setup placeholder (real onboarding is b2-10) ---
   card_setup = make_card(0x16140B);
@@ -467,10 +769,13 @@ static void render_now_playing(const NowPlaying &np) {
     label_set_if_changed(lbl_lyrics, c_lyrics, sizeof(c_lyrics),
                          np.lyrics_available ? LV_SYMBOL_AUDIO "  lyrics on Board 1" : "");
     show_card(card_playing);
+    mosaic_clear_images();      // not idle -> free tile buffers (net reloads on return)
   } else if (strcmp(np.state, "setup") == 0) {
     show_card(card_setup);
-  } else {  // "idle" or anything unrecognized -> safe idle placeholder
+    mosaic_clear_images();
+  } else {  // "idle" or anything unrecognized -> the recent[] mosaic
     show_card(card_idle);
+    mosaic_on_snapshot(np);     // fill ids/dots; the net task decodes the visible page
   }
   progress_on_snapshot(np);   // re-anchor (or stop) the bar interpolation
 }
@@ -514,7 +819,7 @@ static void parse_nowplaying(JsonDocument &doc, NowPlaying &np) {
 
   np.recent_count = 0;
   for (JsonObjectConst t : doc["recent"].as<JsonArrayConst>()) {
-    if (np.recent_count >= 8) break;
+    if (np.recent_count >= NP_RECENT_MAX) break;
     NpRecentTile &rt = np.recent[np.recent_count++];
     read_id(t["id"], rt.id, sizeof(rt.id));
     cpystr(rt.cover_url, t["cover_url"] | "", sizeof(rt.cover_url));
@@ -557,10 +862,12 @@ static int cover_draw_cb(JPEGDRAW *pDraw) {
 }
 
 // Decode a JPEG (in RAM) to a freshly-allocated PSRAM RGB565 buffer, downscaled so the
-// longest side is <= COVER_DISP_MAX. JPEGDEC is heap-allocated: its working buffers
-// (~20 KB+) would blow the net-task stack. With a scale option, JPEGDEC reports draw
-// blocks in the *reduced* output space, so the buffer is sized to the scaled dims.
-static bool decode_cover(uint8_t *jpg, size_t len, uint16_t **out, uint16_t *ow, uint16_t *oh) {
+// longest side is <= max_side (COVER_DISP_MAX for the card, TILE_DISP_MAX for a mosaic
+// tile). JPEGDEC is heap-allocated: its working buffers (~20 KB+) would blow the
+// net-task stack. With a scale option, JPEGDEC reports draw blocks in the *reduced*
+// output space, so the buffer is sized to the scaled dims.
+static bool decode_cover(uint8_t *jpg, size_t len, uint16_t **out, uint16_t *ow, uint16_t *oh,
+                         int max_side) {
   JPEGDEC *jpeg = new JPEGDEC();
   if (!jpeg) return false;
   if (!jpeg->openRAM(jpg, (int)len, cover_draw_cb)) { delete jpeg; return false; }
@@ -570,10 +877,10 @@ static bool decode_cover(uint8_t *jpg, size_t len, uint16_t **out, uint16_t *ow,
     Serial.printf("[cover] bad/oversize dims %dx%d -> placeholder\n", w, h);
     jpeg->close(); delete jpeg; return false;
   }
-  // Pick the coarsest 1/2^shift scale (shift 0..3) that fits COVER_DISP_MAX.
+  // Pick the coarsest 1/2^shift scale (shift 0..3) that fits max_side.
   int shift = 0, longest = (w > h) ? w : h;
   static const int opts[] = { 0, JPEG_SCALE_HALF, JPEG_SCALE_QUARTER, JPEG_SCALE_EIGHTH };
-  while (shift < 3 && (longest >> shift) > COVER_DISP_MAX) shift++;
+  while (shift < 3 && (longest >> shift) > max_side) shift++;
   int sw = w >> shift, sh = h >> shift;
   if (sw < 1) sw = 1;
   if (sh < 1) sh = 1;
@@ -646,6 +953,33 @@ static int http_get_jpeg(const String &url, uint8_t **out, size_t *out_len) {
   return 200;
 }
 
+// Fetch + decode one Cloudinary art URL into a PSRAM RGB565 buffer (longest side <=
+// max_side). Shared by the card cover (b2-04) and the mosaic tiles (b2-06): same
+// f_auto->f_jpg rewrite (JPEGDEC can't read the WebP/AVIF f_auto may serve), the same
+// Accept: image/jpeg, and the same SOI sniff guard. Returns true with *px owned by the
+// caller (free with heap_caps_free); false => show a placeholder. Logs its own failures.
+static bool fetch_decode_art(const char *cover_url, int max_side,
+                             uint16_t **px, uint16_t *w, uint16_t *h) {
+  *px = nullptr; *w = 0; *h = 0;
+  String url(cover_url);
+  url.replace("f_auto", "f_jpg");
+
+  uint8_t *jpg = nullptr; size_t jlen = 0;
+  int code = http_get_jpeg(url, &jpg, &jlen);
+  if (code != 200 || !jpg) {
+    Serial.printf("[art] fetch failed (%d)\n", code);
+    if (jpg) heap_caps_free(jpg);
+    return false;
+  }
+  bool is_jpeg = jlen > 2 && jpg[0] == 0xFF && jpg[1] == 0xD8;   // SOI marker
+  if (!is_jpeg)
+    Serial.printf("[art] not JPEG (first bytes %02X %02X, %u B)\n",
+                  jpg[0], jpg[1], (unsigned)jlen);
+  bool ok = is_jpeg && decode_cover(jpg, jlen, px, w, h, max_side);
+  heap_caps_free(jpg);
+  return ok;
+}
+
 // Hand a cover (or a placeholder signal) to the UI task. On a full queue we drop the
 // buffer rather than leak it — covers change at most ~once per track, so this is rare.
 static void send_cover_msg(uint16_t *buf, uint16_t w, uint16_t h, bool ok) {
@@ -664,33 +998,56 @@ static void handle_cover(const NowPlaying &np) {
   if (strncmp(np.cover_url, cover_last, sizeof(cover_last)) == 0) return;  // unchanged
   cpystr(cover_last, np.cover_url, sizeof(cover_last));
 
-  // Force JPEG: f_auto can return WebP/AVIF (which JPEGDEC can't read); the Accept
-  // header reinforces it. f_auto -> f_jpg is the same Cloudinary transform, JPEG-pinned.
-  String url(np.cover_url);
-  url.replace("f_auto", "f_jpg");
-
-  uint8_t *jpg = nullptr; size_t jlen = 0;
-  int code = http_get_jpeg(url, &jpg, &jlen);
-  if (code != 200 || !jpg) {
-    Serial.printf("[cover] fetch failed (%d) -> placeholder\n", code);
-    if (jpg) heap_caps_free(jpg);
-    send_cover_msg(nullptr, 0, 0, false);
-    return;
-  }
-  bool is_jpeg = jlen > 2 && jpg[0] == 0xFF && jpg[1] == 0xD8;  // SOI marker
   uint16_t *px = nullptr, w = 0, h = 0;
-  bool ok = is_jpeg && decode_cover(jpg, jlen, &px, &w, &h);
-  if (!is_jpeg)
-    Serial.printf("[cover] not JPEG (first bytes %02X %02X, %u B) -> placeholder\n",
-                  jpg[0], jpg[1], (unsigned)jlen);
-  heap_caps_free(jpg);
-
-  if (ok) {
-    Serial.printf("[cover] decoded %ux%u from %u B (free PSRAM %u)\n",
-                  w, h, (unsigned)jlen, (unsigned)ESP.getFreePsram());
+  if (fetch_decode_art(np.cover_url, COVER_DISP_MAX, &px, &w, &h)) {
+    Serial.printf("[cover] decoded %ux%u (free PSRAM %u)\n", w, h, (unsigned)ESP.getFreePsram());
     send_cover_msg(px, w, h, true);
   } else {
+    Serial.println("[cover] -> placeholder");
     send_cover_msg(nullptr, 0, 0, false);
+  }
+}
+
+// --- b2-06 mosaic tile pipeline (net task) -----------------------------------
+// net_np retains the last snapshot so tile loads triggered by a between-poll page swipe
+// still have recent[] to work from. net_slot_url[] records the cover_url last loaded (or
+// attempted) per visible cell — the dedup that bounds the resident set to one page.
+static NowPlaying net_np;
+static char net_slot_url[MOSAIC_PER_PAGE][256] = {{0}};
+
+// Hand a decoded tile (or a clear/placeholder signal) to the UI task; drop+free on a
+// full queue rather than leak (rare — tiles change only on a page swipe).
+static void send_tile_msg(uint16_t *buf, uint16_t w, uint16_t h, uint8_t slot, bool ok) {
+  TileMsg m = { buf, w, h, slot, ok };
+  if (!tile_queue || xQueueSend(tile_queue, &m, pdMS_TO_TICKS(50)) != pdTRUE) {
+    if (buf) heap_caps_free(buf);
+  }
+}
+
+// Reconcile ONE stale cell of the visible page against recent[], then return — so a
+// mid-load page swipe (g_mosaic_page changes) preempts on the next call, and the resident
+// decoded set never exceeds the visible page (PSRAM flat over a long recent[]). A
+// failed/empty slot is recorded too, so we neither re-hammer a broken tile URL nor leave
+// a stale cell. Off the UI task (HTTPS + JPEGDEC), like the card cover.
+static void service_mosaic() {
+  bool active = (strcmp(net_np.state, "idle") == 0) && net_np.recent_count > 0;
+  if (!active) {                              // left idle -> UI freed the buffers; forget urls
+    for (int s = 0; s < MOSAIC_PER_PAGE; s++) net_slot_url[s][0] = '\0';
+    return;
+  }
+  uint8_t page = g_mosaic_page;
+  for (int slot = 0; slot < MOSAIC_PER_PAGE; slot++) {
+    int idx = page * MOSAIC_PER_PAGE + slot;
+    const char *want = (idx < net_np.recent_count) ? net_np.recent[idx].cover_url : "";
+    if (strncmp(want, net_slot_url[slot], sizeof(net_slot_url[slot])) == 0) continue;  // current
+    cpystr(net_slot_url[slot], want, sizeof(net_slot_url[slot]));   // attempt once (win or fail)
+    if (want[0] == '\0') { send_tile_msg(nullptr, 0, 0, slot, false); return; }  // no tile here
+    uint16_t *px = nullptr, w = 0, h = 0;
+    bool ok = fetch_decode_art(want, TILE_DISP_MAX, &px, &w, &h);
+    Serial.printf("[tile] slot %d page %d %s (free PSRAM %u)\n",
+                  slot, page + 1, ok ? "decoded" : "-> placeholder", (unsigned)ESP.getFreePsram());
+    send_tile_msg(ok ? px : nullptr, w, h, slot, ok);
+    return;  // one cell per call -> cooperative; a swipe preempts the rest
   }
 }
 
@@ -739,27 +1096,29 @@ static void poll_once() {
   DeserializationError err = deserializeJson(doc, body);
   if (err) { Serial.printf("[net] /nowplaying JSON parse error: %s\n", err.c_str()); return; }
 
-  NowPlaying np;
-  parse_nowplaying(doc, np);
-  np.received_ms = millis();   // local receipt clock — b2-05 interpolates from this
+  // Parse straight into net_np (the retained snapshot service_mosaic reads between polls).
+  // It's a global, not a stack local — recent[NP_RECENT_MAX] is ~7 KB, too big to sit on
+  // the net stack alongside HTTPClient + (heap) JPEGDEC.
+  parse_nowplaying(doc, net_np);
+  net_np.received_ms = millis();   // local receipt clock — b2-05 interpolates from this
 
-  if (np_is_playing(np)) {
+  if (np_is_playing(net_np)) {
     Serial.printf("[net] state:\"%s\" title:\"%s\" artist:\"%s\" pos:%.1f/%.1fs lyrics:%d recent:%u\n",
-                  np.state, np.title, np.artist,
-                  np.has_position ? np.position_s : -1.0f,
-                  np.has_duration ? np.duration_s : -1.0f,
-                  np.lyrics_available, np.recent_count);
+                  net_np.state, net_np.title, net_np.artist,
+                  net_np.has_position ? net_np.position_s : -1.0f,
+                  net_np.has_duration ? net_np.duration_s : -1.0f,
+                  net_np.lyrics_available, net_np.recent_count);
   } else {
-    Serial.printf("[net] state:\"%s\" recent:%u\n", np.state, np.recent_count);
+    Serial.printf("[net] state:\"%s\" recent:%u\n", net_np.state, net_np.recent_count);
   }
 
   // Latest-wins handoff to the UI task: a 1-deep queue we overwrite, so the UI
   // always renders the freshest snapshot and the net task never blocks.
-  if (np_queue) xQueueOverwrite(np_queue, &np);
+  if (np_queue) xQueueOverwrite(np_queue, &net_np);
 
   // Then fetch/decode the cover if cover_url changed (slow + blocking — fine here,
   // off the UI task). Text is already on its way to the UI; the cover follows.
-  handle_cover(np);
+  handle_cover(net_np);
 }
 
 static void net_task(void *arg) {
@@ -769,7 +1128,14 @@ static void net_task(void *arg) {
   for (;;) {
     if (!wifi_connect()) { vTaskDelay(pdMS_TO_TICKS(3000)); continue; }
     poll_once();
-    vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+    // Between polls, keep the visible mosaic page loaded: service_mosaic reconciles one
+    // stale cell per call, so a page swipe fills in within a few hundred ms rather than
+    // waiting for the next 4 s poll. Cheap no-op when playing / nothing stale.
+    uint32_t t0 = millis();
+    while (millis() - t0 < POLL_MS) {
+      service_mosaic();
+      vTaskDelay(pdMS_TO_TICKS(80));
+    }
   }
 }
 
@@ -821,10 +1187,45 @@ static void ui_consume_cover() {
   while (cover_queue && xQueueReceive(cover_queue, &m, 0) == pdTRUE) ui_apply_cover(m);
 }
 
+// Bind one decoded mosaic tile to its grid cell (or clear the cell to its placeholder),
+// freeing the buffer previously bound to that slot — so at most MOSAIC_PER_PAGE tiles
+// are ever alive. Mirrors ui_apply_cover; LVGL-only, so it runs on the UI task. We unbind
+// before freeing the old buffer the image pointed at. A late tile for a slot that's since
+// gone blank (page changed, slot no longer in range) still binds harmlessly to the hidden
+// cell — the next mosaic_apply_page hides it; its buffer is freed on the next swap/clear.
+static void ui_apply_tile(const TileMsg &m) {
+  if (m.slot >= MOSAIC_PER_PAGE) { if (m.buf) heap_caps_free(m.buf); return; }
+  lv_image_set_src(tile_img[m.slot], NULL);
+  if (tile_buf[m.slot]) { heap_caps_free(tile_buf[m.slot]); tile_buf[m.slot] = nullptr; }
+
+  if (m.ok && m.buf) {
+    lv_image_dsc_t &d = tile_dsc[m.slot];
+    memset(&d, 0, sizeof(d));
+    d.header.magic  = LV_IMAGE_HEADER_MAGIC;
+    d.header.cf     = LV_COLOR_FORMAT_RGB565;
+    d.header.w      = m.w;
+    d.header.h      = m.h;
+    d.header.stride = (uint32_t)m.w * 2;
+    d.data          = (const uint8_t *)m.buf;
+    d.data_size     = (size_t)m.w * m.h * 2;
+    lv_image_set_src(tile_img[m.slot], &d);
+    lv_obj_remove_flag(tile_img[m.slot], LV_OBJ_FLAG_HIDDEN);
+    tile_buf[m.slot] = m.buf;
+  } else {
+    lv_obj_add_flag(tile_img[m.slot], LV_OBJ_FLAG_HIDDEN);   // show the placeholder square
+  }
+}
+
+static void ui_consume_tiles() {
+  TileMsg m;
+  while (tile_queue && xQueueReceive(tile_queue, &m, 0) == pdTRUE) ui_apply_tile(m);
+}
+
 static void ui_task(void *arg) {
   for (;;) {
     ui_consume_np();
     ui_consume_cover();
+    ui_consume_tiles();       // bind any decoded mosaic tiles (b2-06)
     progress_render(false);   // advance the bar between polls (self-throttled to ~4 Hz)
     lv_timer_handler();
     vTaskDelay(pdMS_TO_TICKS(5));
@@ -896,6 +1297,15 @@ void setup() {
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, lv_touch_read_cb);
+  // Make mosaic swipes (b2-06 paging) easy to trigger: the default 50 px gesture distance
+  // is a big fraction of the 480 px-wide portrait, and the default min-velocity can keep
+  // resetting the accumulator on a steady drag. Lower both so a normal finger swipe pages.
+  lv_indev_set_gesture_min_velocity(indev, 1);
+  lv_indev_set_gesture_min_distance(indev, 24);
+  // Sample touch fast (~12 ms) so a swipe is tracked in many small steps instead of a few
+  // coarse jumps; paired with the release-debounce, this keeps a drag continuous and lets
+  // the gesture accumulate. (The default ~33 ms read period under-samples fast motion.)
+  lv_timer_set_period(lv_indev_get_read_timer(indev), 12);
 
   build_ui();
   show_card(card_idle);   // idle placeholder until the first snapshot arrives
@@ -905,14 +1315,18 @@ void setup() {
   // Cover handoff queue (b2-04): small depth — covers change ~once per track. Holds
   // owning buffer pointers, so the UI task must drain it (which frees them).
   cover_queue = xQueueCreate(2, sizeof(CoverMsg));
+  // Mosaic tile handoff queue (b2-06): one slot per page is in flight at a time, but a
+  // page-fill bursts MOSAIC_PER_PAGE messages — size it to a full page so the net task
+  // never has to drop (and thus free) a freshly-decoded tile. Owning pointers: UI drains.
+  tile_queue = xQueueCreate(MOSAIC_PER_PAGE, sizeof(TileMsg));
 
   // Hand drawing to the pinned UI task (core 1); loop() stays idle.
   xTaskCreatePinnedToCore(ui_task, "lvgl", 12288, NULL, 2, NULL, 1);
-  // Net task on core 0 — WiFi/HTTP/JSON poll (b2-02) + cover fetch/decode (b2-04).
-  // Stack bumped to 16 KB: the binary fetch + (heap-allocated) JPEGDEC + HTTPClient
-  // need more headroom than the b2-02 text-only poll did.
+  // Net task on core 0 — WiFi/HTTP/JSON poll (b2-02) + cover fetch/decode (b2-04) +
+  // mosaic tile fetch/decode (b2-06). Stack bumped to 16 KB: the binary fetch + (heap-
+  // allocated) JPEGDEC + HTTPClient need more headroom than the b2-02 text-only poll did.
   xTaskCreatePinnedToCore(net_task, "net", 16384, NULL, 1, NULL, 0);
-  Serial.println("[b2-04] setup done — UI task (card+cover) + net task running");
+  Serial.println("[b2-06] setup done — UI task (card+cover+mosaic) + net task running");
 }
 
 void loop() {

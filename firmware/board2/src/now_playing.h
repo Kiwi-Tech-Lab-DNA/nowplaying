@@ -22,6 +22,13 @@ struct NpRecentTile {
   char cover_url[256];  // cloudinary fetch URLs run ~206 chars — don't undersize
 };
 
+// How many recent tiles we keep client-side. The cloud serves up to RecentRing::
+// RECENT_MAX = 90, but the mosaic (b2-06) only ever decodes one *page* of tiles at a
+// time, so the client cap just bounds how many pages you can swipe through. 24 (≈3
+// pages) exercises paging without bloating the by-value snapshot we pass through the
+// queue (24 * 280 B ≈ 6.7 KB) or the stacks — keep the NowPlaying instances static.
+#define NP_RECENT_MAX 24
+
 struct NowPlaying {
   char  state[12];      // "idle" | "playing" | "setup"
 
@@ -40,7 +47,7 @@ struct NowPlaying {
   bool  lyrics_available;
 
   uint8_t      recent_count;
-  NpRecentTile recent[8];
+  NpRecentTile recent[NP_RECENT_MAX];
 
   uint32_t received_ms; // millis() when this snapshot was received (b2-05 anchor)
 };
