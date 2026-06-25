@@ -392,10 +392,15 @@ static void mosaic_apply_page() {
     int idx = page * MOSAIC_PER_PAGE + slot;
     if (idx < ui_recent_count) {
       cpystr(ui_slot_id[slot], ui_np.recent[idx].id, sizeof(ui_slot_id[slot]));
-      lv_obj_remove_flag(tile_cell[slot], LV_OBJ_FLAG_HIDDEN);
+      lv_obj_set_style_opa(tile_cell[slot], LV_OPA_COVER, 0);
+      lv_obj_add_flag(tile_cell[slot], LV_OBJ_FLAG_CLICKABLE);
     } else {
-      ui_slot_id[slot][0] = '\0';                       // no tile here on this page
-      lv_obj_add_flag(tile_cell[slot], LV_OBJ_FLAG_HIDDEN);
+      // Empty slot on a partial last page: keep the cell in the flex layout (don't HIDE it)
+      // so the grid stays a fixed 3×3 and the real tiles keep their columns — that left-
+      // aligns a partial bottom row. Just make it invisible + untappable.
+      ui_slot_id[slot][0] = '\0';
+      lv_obj_set_style_opa(tile_cell[slot], LV_OPA_TRANSP, 0);
+      lv_obj_remove_flag(tile_cell[slot], LV_OBJ_FLAG_CLICKABLE);
     }
   }
 
@@ -604,6 +609,11 @@ static void build_ui() {
   lv_obj_clear_flag(mosaic_grid, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(mosaic_grid, LV_OBJ_FLAG_GESTURE_BUBBLE);   // pass swipes up to card_idle
   lv_obj_set_flex_flow(mosaic_grid, LV_FLEX_FLOW_ROW_WRAP);
+  // SPACE_EVENLY spreads a FULL row of 3 across the width. Empty cells on a partial last
+  // page are kept in the layout (invisible, see mosaic_apply_page) rather than hidden, so
+  // the grid stays a fixed 3×3 and the few real tiles keep their columns — a partial bottom
+  // row therefore stays LEFT-aligned under the row above (hiding them let flex recentre the
+  // remaining tiles, which read as centered).
   lv_obj_set_flex_align(mosaic_grid, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
   for (int slot = 0; slot < MOSAIC_PER_PAGE; slot++) {
