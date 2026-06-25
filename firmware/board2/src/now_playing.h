@@ -55,3 +55,33 @@ struct NowPlaying {
 static inline bool np_is_playing(const NowPlaying &np) {
   return strcmp(np.state, "playing") == 0;
 }
+
+// --- b2-07 album detail (GET /album/{id}) -----------------------------------
+// The tap-a-cover tracklist screen. Shape = the verified live API
+// (../nowplaying-cloud/app/Http/Controllers/AlbumController.php):
+//   { id, title, artist, cover_url, tracks: [ { number, title, apple_id, heard } ] }
+// A lookup MISS returns 200 with title/artist/cover_url=null and tracks:[] — we map
+// that to `ok=false` and render "Tracklist unavailable" (exactly like the Pi card).
+// Like NowPlaying, this is a fixed-size trivially-copyable struct so the net task can
+// hand a whole album to the UI task by value through a queue (keep instances static).
+
+// Albums can be long, but the detail screen only ever shows one tracklist at a time, so
+// bound it: 30 rows covers the vast majority of single albums and keeps the by-value
+// struct (~30 * 100 B ≈ 3 KB) off the stacks. A longer album is truncated (logged).
+#define ALBUM_TRACKS_MAX 30
+
+struct AlbumTrack {
+  uint16_t number;     // track number (0 if absent)
+  char     title[96];  // track title (bounded; apple_id is unused by Board 2)
+  bool     heard;      // server flagged this row as heard on THIS device's recent ring
+};
+
+struct Album {
+  bool    ok;            // false => miss shape (tracks:[]) -> "Tracklist unavailable"
+  char    id[24];        // the requested track/album id (echoed for log/correlation)
+  char    title[128];
+  char    artist[128];
+  char    cover_url[256];
+  uint8_t track_count;
+  AlbumTrack tracks[ALBUM_TRACKS_MAX];
+};

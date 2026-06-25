@@ -38,6 +38,18 @@
 // GT911 coords (TOUCH_FLIP_X/Y match this panel) and debounce the GT911's mid-drag dropouts.
 // See b2-06-idle-mosaic.md (incl. the swipe-gesture limitation on this touch controller).
 //
+// b2-07 adds the ALBUM DETAIL screen: a 4th card_album shown by NAVIGATION (a tap on the
+// now-playing cover or a mosaic tile) rather than by the poll's server-derived state. The tap
+// hands the track id to the net task over a new request queue; the net task does GET /album/{id}
+// (off the UI task, between polls so it never stalls the /nowplaying loop), parses the tracklist,
+// and hands {title, artist, tracks[], cover} back over album_queue + album_cover_queue. The UI
+// renders the tracklist with the server-flagged `heard` row(s) highlighted (and auto-scrolled
+// into view); a lookup MISS (tracks:[]) shows "Tracklist unavailable" like the Pi card. Because
+// the ~4 s poll re-asserts a state card every snapshot, g_album_open gates render_now_playing's
+// show_card while the detail is up — the poll still parses + records g_active_card, which the
+// back affordance (‹ button or a horizontal swipe) restores. The tracklist is free-scrolling and
+// TEARS on this single-framebuffer RGB panel (b2-11); accepted for this slice. See b2-07-album-detail.md.
+//
 // What you should see: a dark screen with a title, a "TAP ME" button, a status
 // line, and four corner color swatches  TL=RED  TR=GREEN  BL=BLUE  BR=WHITE.
 // Tapping the button updates the status line and logs touch coords to serial.
@@ -75,6 +87,9 @@
 #define COVER_DISP_MAX   400           // target longest displayed side (px)
 #define COVER_SRC_MAX    4096          // reject a source larger than this (px) -> placeholder
 #define JPEG_FETCH_MAX   (512 * 1024)  // cap on the compressed JPEG we'll buffer
+// b2-07 album-detail header art: a thumbnail above the tracklist, not the focus, so decode it
+// smaller than the card cover (the ~600 px CARD source lands at ~150 px -> light + fits 480-wide).
+#define ALBUM_COVER_MAX  180
 
 // b2-05 progress-bar value resolution ≈ the bar's on-screen pixel width, so the indicator
 // only redraws when it visibly advances (keeps RGB-panel flicker minimal — see build_ui).
@@ -233,6 +248,29 @@ static uint8_t          ui_page_count   = 1;
 static NowPlaying       ui_np;                 // UI mirror of the last snapshot (for re-paging between polls)
 static volatile uint8_t g_mosaic_page  = 0;
 
+// b2-07 album detail. A 4th card, shown by NAVIGATION (a tap) rather than by the poll's
+// server-derived state. The poll keeps running underneath: render_now_playing still parses
+// every snapshot and records the card it *would* show in g_active_card, but skips the actual
+// show_card while g_album_open so the album screen isn't clobbered every ~4 s. Back clears
+// the flag and restores g_active_card. ui_track_id is the now-playing track id (set each
+// playing snapshot) so a tap on the card cover knows which album to open.
+static lv_obj_t      *card_album        = nullptr;  // the detail screen
+static lv_obj_t      *album_cover_img   = nullptr;  // header album art (decoded)
+static lv_obj_t      *album_cover_ph    = nullptr;  // header placeholder square
+static lv_obj_t      *lbl_album_title   = nullptr;  // album title (header)
+static lv_obj_t      *lbl_album_artist  = nullptr;  // album artist (header)
+static lv_obj_t      *album_list        = nullptr;  // scrollable tracklist container
+static lv_obj_t      *lbl_album_loading = nullptr;  // "Loading…" until the fetch lands
+static lv_obj_t      *lbl_album_unavail = nullptr;  // "Tracklist unavailable" (miss path)
+static lv_image_dsc_t album_cover_dsc;
+static uint16_t      *cur_album_cover_buf = nullptr;          // bound header-art buffer (UI frees on swap)
+static char           ui_track_id[24] = {0};                  // current playing track id (for the cover tap)
+static lv_obj_t      *g_active_card  = nullptr;               // card the last snapshot would show (restored on back)
+static volatile bool  g_album_open   = false;                 // album detail visible? gates the poll's show_card
+static QueueHandle_t  album_req_queue   = nullptr;            // char[24] id, UI task -> net task (overwrite-latest)
+static QueueHandle_t  album_queue       = nullptr;            // Album, net task -> UI task (overwrite-latest)
+static QueueHandle_t  album_cover_queue = nullptr;            // CoverMsg, net task -> UI task (header art)
+
 static int16_t last_x = -1, last_y = -1;
 static bool     touch_down = false;    // edge-detect a fresh press for one-shot touch logging
 static uint32_t last_touch_ms = 0;     // millis() of the last positive GT911 read (release debounce)
@@ -376,6 +414,8 @@ static lv_obj_t *card_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
 // b2-06 idle mosaic — grid layout, paging, and tap (all UI task).
 // ---------------------------------------------------------------------------
 static void cpystr(char *dst, const char *src, size_t n);   // defined in the net section
+static void open_album(const char *id);                     // b2-07 nav -> album detail
+static void close_album(void);                              // b2-07 back -> prior card
 
 // Apply the current page (g_mosaic_page) to the widgets WITHOUT touching the decoded
 // art: set each slot's tappable id from recent[], update the dot row, and toggle the
@@ -443,8 +483,8 @@ static void mosaic_set_page(int p) {
   Serial.printf("[mosaic] page -> %d/%d\n", (int)g_mosaic_page + 1, ui_page_count);
 }
 
-// Tap a tile -> carry its Apple id to album detail (b2-07). Stubbed here by logging the
-// id, per the issue. Ignores empty slots (a page's trailing blanks have no id).
+// Tap a tile -> open album detail for its Apple id (b2-07). Ignores empty slots (a page's
+// trailing blanks have no id).
 static void tile_tap_cb(lv_event_t *e) {
   // Suppress the tap if this release was actually a swipe. LVGL fires CLICKED on the
   // press-START tile even when the finger dragged across it (our cells are non-scrollable,
@@ -455,14 +495,18 @@ static void tile_tap_cb(lv_event_t *e) {
   int slot = (int)(intptr_t)lv_event_get_user_data(e);
   if (slot < 0 || slot >= MOSAIC_PER_PAGE) return;
   if (ui_slot_id[slot][0] == '\0') return;
-  // Highlight the tapped tile (accent border), clearing the others — immediate visual
-  // feedback that the tap landed, and a touch-calibration aid (the lit tile should be the
-  // one under your finger). b2-07 will replace this with navigation to album detail.
-  for (int s = 0; s < MOSAIC_PER_PAGE; s++)
-    lv_obj_set_style_border_width(tile_cell[s], s == slot ? 4 : 0, 0);
-  lv_obj_set_style_border_color(tile_cell[slot], lv_color_hex(0x9AD1FF), 0);
-  Serial.printf("[mosaic] tap slot %d (page %d) -> album id %s  (b2-07 stub)\n",
+  Serial.printf("[mosaic] tap slot %d (page %d) -> album id %s\n",
                 slot, (int)g_mosaic_page + 1, ui_slot_id[slot]);
+  open_album(ui_slot_id[slot]);
+}
+
+// Tap the now-playing card cover -> open the current track's album (b2-07). Bound to both
+// the decoded cover image and its placeholder square (exactly one is visible at a time).
+static void cover_tap_cb(lv_event_t *e) {
+  if (g_swipe_request) return;               // a swipe over the cover isn't a tap
+  if (ui_track_id[0] == '\0') return;        // nothing playing -> nothing to open
+  Serial.printf("[card] cover tap -> album id %s\n", ui_track_id);
+  open_album(ui_track_id);
 }
 
 // Tap a pagination dot -> jump straight to that page.
@@ -488,6 +532,30 @@ static void mosaic_on_snapshot(const NowPlaying &np) {
   mosaic_apply_page();
 }
 
+// b2-07 back affordance: tap the ‹ button to leave album detail. Suppressed if this
+// release was actually a swipe (the swipe handler in ui_task does the close instead) —
+// same guard the mosaic tiles use, so a swipe-back doesn't also fire a stray button tap.
+static void back_tap_cb(lv_event_t *e) {
+  if (g_swipe_request) return;
+  close_album();
+}
+
+// Reset the album card to its LOADING state: header text cleared, cover -> placeholder,
+// tracklist emptied, "Loading…" shown. Called the instant a tap opens the card, before the
+// fetch lands, so the screen is never blank or stale-from-the-last-album. UI task only.
+static void album_show_loading() {
+  if (lbl_album_title)  lv_label_set_text(lbl_album_title, "");
+  if (lbl_album_artist) lv_label_set_text(lbl_album_artist, "");
+  if (album_list)        { lv_obj_clean(album_list); lv_obj_add_flag(album_list, LV_OBJ_FLAG_HIDDEN); }
+  if (lbl_album_unavail) lv_obj_add_flag(lbl_album_unavail, LV_OBJ_FLAG_HIDDEN);
+  if (lbl_album_loading) lv_obj_remove_flag(lbl_album_loading, LV_OBJ_FLAG_HIDDEN);
+  // Drop any previously-bound header art back to the placeholder (and reclaim its PSRAM).
+  if (album_cover_img) lv_image_set_src(album_cover_img, NULL);
+  if (cur_album_cover_buf) { heap_caps_free(cur_album_cover_buf); cur_album_cover_buf = nullptr; }
+  if (album_cover_img) lv_obj_add_flag(album_cover_img, LV_OBJ_FLAG_HIDDEN);
+  if (album_cover_ph)  lv_obj_remove_flag(album_cover_ph, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void build_ui() {
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
@@ -501,6 +569,8 @@ static void build_ui() {
   // so the card is never blank, even mid-fetch or on a failed cover.
   cover_img = lv_image_create(card_playing);
   lv_obj_add_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_flag(cover_img, LV_OBJ_FLAG_CLICKABLE);       // tap the art -> album detail (b2-07)
+  lv_obj_add_event_cb(cover_img, cover_tap_cb, LV_EVENT_CLICKED, NULL);
 
   cover_ph = lv_obj_create(card_playing);
   lv_obj_set_size(cover_ph, 300, 300);
@@ -508,6 +578,8 @@ static void build_ui() {
   lv_obj_set_style_border_width(cover_ph, 0, 0);
   lv_obj_set_style_radius(cover_ph, 12, 0);
   lv_obj_clear_flag(cover_ph, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(cover_ph, LV_OBJ_FLAG_CLICKABLE);        // tappable even before art decodes
+  lv_obj_add_event_cb(cover_ph, cover_tap_cb, LV_EVENT_CLICKED, NULL);
   lv_obj_t *ph_icon = lv_label_create(cover_ph);
   lv_obj_set_style_text_font(ph_icon, &lv_font_montserrat_40, 0);
   lv_obj_set_style_text_color(ph_icon, lv_color_hex(0x3A434D), 0);
@@ -686,15 +758,121 @@ static void build_ui() {
   lv_obj_set_style_text_color(setup_lbl, lv_color_hex(0xE6C200), 0);
   lv_label_set_text(setup_lbl, LV_SYMBOL_SETTINGS "  Setup");
   lv_obj_center(setup_lbl);
+
+  // --- album detail (b2-07): ‹ back | cover + title/artist header | scrollable tracklist ---
+  // Navigation-driven (a tap opens it), not state-driven — see g_album_open. Column layout:
+  // a top bar with the back button, a small album cover, the title/artist, then the tracklist
+  // (or "Tracklist unavailable" on a miss, "Loading…" until the fetch lands).
+  card_album = make_card(0x0B0E11);
+  lv_obj_set_flex_flow(card_album, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(card_album, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  // Top bar: the ‹ back button, left-aligned. A real tap target (taps are calibrated/reliable
+  // on this panel — see the dot-tap rationale); a right-swipe is the bonus path (ui_task).
+  lv_obj_t *album_bar = lv_obj_create(card_album);
+  lv_obj_set_width(album_bar, LV_PCT(100));
+  lv_obj_set_height(album_bar, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(album_bar, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(album_bar, 0, 0);
+  lv_obj_set_style_pad_all(album_bar, 0, 0);
+  lv_obj_set_style_pad_bottom(album_bar, 10, 0);
+  lv_obj_clear_flag(album_bar, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow(album_bar, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(album_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  lv_obj_t *back_btn = lv_button_create(album_bar);
+  lv_obj_set_style_bg_color(back_btn, lv_color_hex(0x1A2026), 0);
+  lv_obj_set_style_radius(back_btn, 8, 0);
+  lv_obj_set_style_pad_hor(back_btn, 16, 0);
+  lv_obj_set_style_pad_ver(back_btn, 10, 0);
+  lv_obj_set_ext_click_area(back_btn, 12);
+  lv_obj_add_flag(back_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_add_event_cb(back_btn, back_tap_cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *back_lbl = lv_label_create(back_btn);
+  lv_obj_set_style_text_font(back_lbl, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(back_lbl, lv_color_hex(0x9AD1FF), 0);
+  lv_label_set_text(back_lbl, LV_SYMBOL_LEFT "  Back");
+
+  // Header album cover (decoded art over a placeholder square — exactly one visible, like
+  // the now-playing card's cover). Smaller than the card cover: it's a header, not the focus.
+  album_cover_img = lv_image_create(card_album);
+  lv_image_set_inner_align(album_cover_img, LV_IMAGE_ALIGN_CONTAIN);
+  lv_obj_add_flag(album_cover_img, LV_OBJ_FLAG_HIDDEN);
+
+  album_cover_ph = lv_obj_create(card_album);
+  lv_obj_set_size(album_cover_ph, 180, 180);
+  lv_obj_set_style_bg_color(album_cover_ph, lv_color_hex(0x1A2026), 0);
+  lv_obj_set_style_border_width(album_cover_ph, 0, 0);
+  lv_obj_set_style_radius(album_cover_ph, 10, 0);
+  lv_obj_clear_flag(album_cover_ph, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *album_ph_icon = lv_label_create(album_cover_ph);
+  lv_obj_set_style_text_font(album_ph_icon, &lv_font_montserrat_40, 0);
+  lv_obj_set_style_text_color(album_ph_icon, lv_color_hex(0x3A434D), 0);
+  lv_label_set_text(album_ph_icon, LV_SYMBOL_AUDIO);
+  lv_obj_center(album_ph_icon);
+
+  lbl_album_title  = card_label(card_album, &lv_font_montserrat_28, 0xF2F2F2, 12);
+  lbl_album_artist = card_label(card_album, LV_FONT_DEFAULT,        0x9AD1FF, 4);
+
+  // "Loading…" (shown until the fetch lands) and "Tracklist unavailable" (the miss path,
+  // exactly like the Pi card). Exactly one of {loading, unavailable, list} is visible.
+  lbl_album_loading = card_label(card_album, LV_FONT_DEFAULT, 0x6B7480, 24);
+  lv_label_set_text(lbl_album_loading, LV_SYMBOL_REFRESH "  Loading...");
+  lv_obj_add_flag(lbl_album_loading, LV_OBJ_FLAG_HIDDEN);
+
+  lbl_album_unavail = card_label(card_album, &lv_font_montserrat_28, 0x6B7480, 24);
+  lv_label_set_text(lbl_album_unavail, "Tracklist unavailable");
+  lv_obj_add_flag(lbl_album_unavail, LV_OBJ_FLAG_HIDDEN);
+
+  // Scrollable tracklist. A vertical-flex container that grows to fill the rest of the card
+  // (flex_grow=1). It scrolls when the list is longer than a screenful — see the b2-11 note
+  // in the Result block: free scroll TEARS on this single-framebuffer RGB panel, accepted for
+  // this slice (the bounce-buffer fix is platform work). Rows are (re)built per album open.
+  album_list = lv_obj_create(card_album);
+  lv_obj_set_width(album_list, LV_PCT(100));
+  lv_obj_set_flex_grow(album_list, 1);
+  lv_obj_set_style_bg_opa(album_list, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(album_list, 0, 0);
+  lv_obj_set_style_pad_all(album_list, 0, 0);
+  lv_obj_set_style_pad_top(album_list, 16, 0);
+  lv_obj_set_style_pad_row(album_list, 2, 0);
+  lv_obj_set_flex_flow(album_list, LV_FLEX_FLOW_COLUMN);
+  lv_obj_add_flag(album_list, LV_OBJ_FLAG_HIDDEN);
 }
 
 // Show exactly one card state; hide the others.
 static void show_card(lv_obj_t *which) {
-  lv_obj_t *cards[] = { card_playing, card_idle, card_setup };
+  lv_obj_t *cards[] = { card_playing, card_idle, card_setup, card_album };
   for (lv_obj_t *c : cards) {
     if (c == which) lv_obj_remove_flag(c, LV_OBJ_FLAG_HIDDEN);
     else            lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
   }
+}
+
+// Open the album detail for `id` (UI task). Show the card in its loading state immediately
+// (so the tap feels instant), then hand the id to the net task to fetch GET /album/{id};
+// ui_apply_album fills the tracklist when it returns. g_album_open gates the poll's show_card
+// so the next snapshot won't clobber this screen.
+static void open_album(const char *id) {
+  if (!id || id[0] == '\0') return;
+  g_album_open = true;
+  album_show_loading();
+  show_card(card_album);
+  char buf[24];
+  cpystr(buf, id, sizeof(buf));
+  if (album_req_queue) xQueueOverwrite(album_req_queue, buf);   // latest-wins request to net task
+  Serial.printf("[album] open id=%s (loading)\n", id);
+}
+
+// Leave album detail (UI task): clear the flag, reclaim the header art, and restore the card
+// the live poll wants (g_active_card; falls back to idle before the first snapshot).
+static void close_album(void) {
+  if (!g_album_open) return;
+  g_album_open = false;
+  if (album_cover_img) lv_image_set_src(album_cover_img, NULL);
+  if (cur_album_cover_buf) { heap_caps_free(cur_album_cover_buf); cur_album_cover_buf = nullptr; }
+  show_card(g_active_card ? g_active_card : card_idle);
+  Serial.println("[album] back -> prior card");
 }
 
 // "S:SS" / "M:SS" elapsed-time formatting (no hours — tracks are minutes long).
@@ -802,15 +980,22 @@ static void render_now_playing(const NowPlaying &np) {
     label_set_if_changed(lbl_album,  c_album,  sizeof(c_album),  np.album);
     label_set_if_changed(lbl_lyrics, c_lyrics, sizeof(c_lyrics),
                          np.lyrics_available ? LV_SYMBOL_AUDIO "  lyrics on Board 1" : "");
-    show_card(card_playing);
+    cpystr(ui_track_id, np.track_id, sizeof(ui_track_id));  // the cover tap opens THIS album
+    g_active_card = card_playing;
     mosaic_clear_images();      // not idle -> free tile buffers (net reloads on return)
   } else if (strcmp(np.state, "setup") == 0) {
-    show_card(card_setup);
+    ui_track_id[0] = '\0';
+    g_active_card = card_setup;
     mosaic_clear_images();
   } else {  // "idle" or anything unrecognized -> the recent[] mosaic
-    show_card(card_idle);
+    ui_track_id[0] = '\0';
+    g_active_card = card_idle;
     mosaic_on_snapshot(np);     // fill ids/dots; the net task decodes the visible page
   }
+  // The album detail is navigation-driven and must survive the ~4 s poll: while it's open we
+  // still parse + record g_active_card above, but DON'T re-assert the state card over it.
+  // close_album() restores g_active_card on back; the next poll then keeps it fresh.
+  if (!g_album_open) show_card(g_active_card);
   progress_on_snapshot(np);   // re-anchor (or stop) the bar interpolation
 }
 
@@ -1085,6 +1270,75 @@ static void service_mosaic() {
   }
 }
 
+// --- b2-07 album fetch (net task) --------------------------------------------
+// On-demand GET /album/{id} when the UI taps a cover/tile (album_req_queue). Parses into a
+// static Album, hands it to the UI (album_queue), then fetches the header art (album_cover_queue
+// — reuses the cover pipeline). net_album is static (~3 KB) so it stays off the net-task stack
+// alongside HTTPClient + (heap) JPEGDEC, exactly like net_np.
+static Album net_album;
+
+// Hand the album header art (or a placeholder signal) to the UI task; drop+free on a full
+// queue rather than leak (rare — album opens are user-driven).
+static void send_album_cover_msg(uint16_t *buf, uint16_t w, uint16_t h, bool ok) {
+  CoverMsg m = { buf, w, h, ok };
+  if (!album_cover_queue || xQueueSend(album_cover_queue, &m, pdMS_TO_TICKS(50)) != pdTRUE) {
+    if (buf) heap_caps_free(buf);
+  }
+}
+
+static void fetch_album(const char *id) {
+  String body;
+  int code = http_get(String(BASE_URL) + "/album/" + id, true, body);
+
+  memset(&net_album, 0, sizeof(net_album));
+  cpystr(net_album.id, id, sizeof(net_album.id));
+
+  if (code != 200) {
+    Serial.printf("[album] GET /album/%s -> %d (miss)\n", id, code);
+    if (album_queue) xQueueOverwrite(album_queue, &net_album);   // ok=false -> "Tracklist unavailable"
+    send_album_cover_msg(nullptr, 0, 0, false);
+    return;
+  }
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    Serial.printf("[album] /album/%s JSON parse error: %s\n", id, err.c_str());
+    if (album_queue) xQueueOverwrite(album_queue, &net_album);
+    send_album_cover_msg(nullptr, 0, 0, false);
+    return;
+  }
+
+  // Miss shape is a 200 with title/artist/cover_url=null and tracks:[] — the `| ""` defaults
+  // map null cleanly, and track_count==0 below flags it as unavailable.
+  cpystr(net_album.title,     doc["title"]     | "", sizeof(net_album.title));
+  cpystr(net_album.artist,    doc["artist"]    | "", sizeof(net_album.artist));
+  cpystr(net_album.cover_url, doc["cover_url"] | "", sizeof(net_album.cover_url));
+  net_album.track_count = 0;
+  for (JsonObjectConst t : doc["tracks"].as<JsonArrayConst>()) {
+    if (net_album.track_count >= ALBUM_TRACKS_MAX) {
+      Serial.printf("[album] tracklist > %d, truncated\n", ALBUM_TRACKS_MAX);
+      break;
+    }
+    AlbumTrack &at = net_album.tracks[net_album.track_count++];
+    at.number = (uint16_t)(t["number"] | 0);
+    cpystr(at.title, t["title"] | "", sizeof(at.title));
+    at.heard = t["heard"] | false;
+  }
+  net_album.ok = net_album.track_count > 0;
+  Serial.printf("[album] /album/%s -> \"%s\" by \"%s\", %u tracks (free PSRAM %u)\n",
+                id, net_album.title, net_album.artist, net_album.track_count,
+                (unsigned)ESP.getFreePsram());
+  if (album_queue) xQueueOverwrite(album_queue, &net_album);
+
+  // Header art (small thumbnail; reuses the card-cover pipeline). Null cover_url / fetch
+  // failure -> placeholder, never blocks the tracklist (already on its way to the UI).
+  uint16_t *px = nullptr, w = 0, h = 0;
+  if (net_album.cover_url[0] && fetch_decode_art(net_album.cover_url, ALBUM_COVER_MAX, &px, &w, &h))
+    send_album_cover_msg(px, w, h, true);
+  else
+    send_album_cover_msg(nullptr, 0, 0, false);
+}
+
 static bool cloud_health() {
   String body;
   int code = http_get(String(BASE_URL) + "/health", false, body);
@@ -1167,6 +1421,11 @@ static void net_task(void *arg) {
     // waiting for the next 4 s poll. Cheap no-op when playing / nothing stale.
     uint32_t t0 = millis();
     while (millis() - t0 < POLL_MS) {
+      // On-demand album fetch (b2-07) takes priority over mosaic servicing. Handled BETWEEN
+      // polls (never mid-poll), so a tap can't stall the /nowplaying loop — the acceptance
+      // criterion. Latest-wins: a rapid re-tap just supersedes the queued id.
+      char req_id[24];
+      if (album_req_queue && xQueueReceive(album_req_queue, req_id, 0) == pdTRUE) fetch_album(req_id);
       service_mosaic();
       vTaskDelay(pdMS_TO_TICKS(80));
     }
@@ -1187,38 +1446,103 @@ static void ui_consume_np() {
   }
 }
 
-// Bind a decoded cover (or fall back to the placeholder), freeing the previously
-// displayed buffer so only one cover is ever alive. LVGL-only, so it lives on the UI
-// task. We unbind the image BEFORE freeing the old buffer it pointed at.
-static void ui_apply_cover(const CoverMsg &m) {
-  lv_image_set_src(cover_img, NULL);
-  if (cur_cover_buf) { heap_caps_free(cur_cover_buf); cur_cover_buf = nullptr; }
+// Bind a decoded cover (or fall back to its placeholder), freeing the buffer previously bound
+// to *cur so only one image is ever alive per slot. Shared by the now-playing card cover
+// (b2-04) and the album-detail header art (b2-07). LVGL-only, so it lives on the UI task. We
+// unbind the image BEFORE freeing the old buffer it pointed at.
+static void bind_cover(lv_obj_t *img, lv_obj_t *ph, lv_image_dsc_t *dsc,
+                       uint16_t **cur, const CoverMsg &m, const char *tag) {
+  lv_image_set_src(img, NULL);
+  if (*cur) { heap_caps_free(*cur); *cur = nullptr; }
 
   if (m.ok && m.buf) {
-    memset(&cover_dsc, 0, sizeof(cover_dsc));
-    cover_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
-    cover_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
-    cover_dsc.header.w      = m.w;
-    cover_dsc.header.h      = m.h;
-    cover_dsc.header.stride = (uint32_t)m.w * 2;
-    cover_dsc.data          = (const uint8_t *)m.buf;
-    cover_dsc.data_size     = (size_t)m.w * m.h * 2;
-    lv_image_set_src(cover_img, &cover_dsc);
-    lv_obj_remove_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(cover_ph, LV_OBJ_FLAG_HIDDEN);
-    cur_cover_buf = m.buf;
-    Serial.printf("[ui] cover bound %ux%u (free PSRAM %u)\n",
-                  m.w, m.h, (unsigned)ESP.getFreePsram());
+    memset(dsc, 0, sizeof(*dsc));
+    dsc->header.magic  = LV_IMAGE_HEADER_MAGIC;
+    dsc->header.cf     = LV_COLOR_FORMAT_RGB565;
+    dsc->header.w      = m.w;
+    dsc->header.h      = m.h;
+    dsc->header.stride = (uint32_t)m.w * 2;
+    dsc->data          = (const uint8_t *)m.buf;
+    dsc->data_size     = (size_t)m.w * m.h * 2;
+    lv_image_set_src(img, dsc);
+    lv_obj_remove_flag(img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ph, LV_OBJ_FLAG_HIDDEN);
+    *cur = m.buf;
+    Serial.printf("[ui] %s bound %ux%u (free PSRAM %u)\n",
+                  tag, m.w, m.h, (unsigned)ESP.getFreePsram());
   } else {
-    lv_obj_add_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_remove_flag(cover_ph, LV_OBJ_FLAG_HIDDEN);
-    Serial.println("[ui] cover -> placeholder");
+    lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(ph, LV_OBJ_FLAG_HIDDEN);
+    Serial.printf("[ui] %s -> placeholder\n", tag);
   }
 }
 
 static void ui_consume_cover() {
   CoverMsg m;
-  while (cover_queue && xQueueReceive(cover_queue, &m, 0) == pdTRUE) ui_apply_cover(m);
+  while (cover_queue && xQueueReceive(cover_queue, &m, 0) == pdTRUE)
+    bind_cover(cover_img, cover_ph, &cover_dsc, &cur_cover_buf, m, "cover");
+}
+
+// --- b2-07 album-detail consumers (UI task) ----------------------------------
+// Bind the album header art. Dropped (and freed) if the screen was closed before the fetch
+// landed, so we never bind a live buffer onto a hidden card (which would leak it).
+static void ui_consume_album_cover() {
+  CoverMsg m;
+  while (album_cover_queue && xQueueReceive(album_cover_queue, &m, 0) == pdTRUE) {
+    if (!g_album_open) { if (m.buf) heap_caps_free(m.buf); continue; }
+    bind_cover(album_cover_img, album_cover_ph, &album_cover_dsc, &cur_album_cover_buf, m, "album-cover");
+  }
+}
+
+// Render a fetched album: header title/artist, then the tracklist with heard rows highlighted
+// (accent background + accent text), auto-scrolled to the first heard track. A miss (ok=false
+// / no tracks) shows "Tracklist unavailable". Rows are rebuilt per album (opens are rare), so
+// lv_obj_clean frees the previous list. Ignored if the screen was closed before this landed.
+static void ui_apply_album(const Album &a) {
+  if (!g_album_open) return;
+  lv_obj_add_flag(lbl_album_loading, LV_OBJ_FLAG_HIDDEN);
+  lv_label_set_text(lbl_album_title,  a.title);
+  lv_label_set_text(lbl_album_artist, a.artist);
+  lv_obj_clean(album_list);
+
+  if (!a.ok || a.track_count == 0) {                       // miss path (§7 "tracklist fetch fails")
+    lv_obj_add_flag(album_list, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(lbl_album_unavail, LV_OBJ_FLAG_HIDDEN);
+    Serial.printf("[ui] album id=%s -> Tracklist unavailable\n", a.id);
+    return;
+  }
+  lv_obj_add_flag(lbl_album_unavail, LV_OBJ_FLAG_HIDDEN);
+
+  lv_obj_t *first_heard = nullptr;
+  for (int i = 0; i < a.track_count; i++) {
+    const AlbumTrack &t = a.tracks[i];
+    lv_obj_t *row = lv_label_create(album_list);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_label_set_long_mode(row, LV_LABEL_LONG_DOT);        // ellipsize -> fixed row height (no wrap)
+    lv_obj_set_style_pad_ver(row, 7, 0);
+    lv_obj_set_style_pad_hor(row, 8, 0);
+    lv_obj_set_style_radius(row, 6, 0);
+    char line[128];
+    snprintf(line, sizeof(line), "%u.  %s", t.number, t.title);
+    lv_label_set_text(row, line);
+    if (t.heard) {
+      lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+      lv_obj_set_style_bg_color(row, lv_color_hex(0x132A3A), 0);   // dark accent highlight
+      lv_obj_set_style_text_color(row, lv_color_hex(0x9AD1FF), 0); // accent text
+      if (!first_heard) first_heard = row;
+    } else {
+      lv_obj_set_style_text_color(row, lv_color_hex(0xC8CDD3), 0);
+    }
+  }
+  lv_obj_remove_flag(album_list, LV_OBJ_FLAG_HIDDEN);
+  if (first_heard) lv_obj_scroll_to_view(first_heard, LV_ANIM_OFF);  // bring the heard track on-screen
+  Serial.printf("[ui] album id=%s \"%s\" by \"%s\": %u tracks%s\n",
+                a.id, a.title, a.artist, a.track_count, first_heard ? " (heard row shown)" : "");
+}
+
+static void ui_consume_album() {
+  static Album a;   // static: ~3 KB off the task stack
+  if (album_queue && xQueueReceive(album_queue, &a, 0) == pdTRUE) ui_apply_album(a);
 }
 
 // Bind one decoded mosaic tile to its grid cell (or clear the cell to its placeholder),
@@ -1260,6 +1584,8 @@ static void ui_task(void *arg) {
     ui_consume_np();
     ui_consume_cover();
     ui_consume_tiles();       // bind any decoded mosaic tiles (b2-06)
+    ui_consume_album();       // render a fetched album tracklist (b2-07)
+    ui_consume_album_cover(); // bind the album header art (b2-07)
     progress_render(false);   // advance the bar between polls (self-throttled to ~4 Hz)
     lv_timer_handler();
     // Consume a self-detected swipe (set in lv_touch_read_cb on release) AFTER the indev
@@ -1267,7 +1593,11 @@ static void ui_task(void *arg) {
     // the visible card (idle), matching the old gesture handler's guard.
     if (g_swipe_request) {
       int req = g_swipe_request; g_swipe_request = 0;
-      if (card_idle && !lv_obj_has_flag(card_idle, LV_OBJ_FLAG_HIDDEN)) {
+      if (g_album_open) {
+        // On the album screen a horizontal swipe is "back" (the ‹ button is the precise path).
+        Serial.printf("[album] swipe %s -> back\n", req > 0 ? "left" : "right");
+        close_album();
+      } else if (card_idle && !lv_obj_has_flag(card_idle, LV_OBJ_FLAG_HIDDEN)) {
         Serial.printf("[mosaic] swipe %s\n", req > 0 ? "left->next" : "right->prev");
         mosaic_set_page((int)g_mosaic_page + req);
       }
@@ -1359,6 +1689,12 @@ void setup() {
   // page-fill bursts MOSAIC_PER_PAGE messages — size it to a full page so the net task
   // never has to drop (and thus free) a freshly-decoded tile. Owning pointers: UI drains.
   tile_queue = xQueueCreate(MOSAIC_PER_PAGE, sizeof(TileMsg));
+  // b2-07 album detail. The request channel (UI tap -> net fetch) and the two result handoffs
+  // (album JSON + header art). All latest-wins depth-1 except the cover (depth 2): only one
+  // album is ever open, so a fresh open just supersedes any in-flight one.
+  album_req_queue   = xQueueCreate(1, sizeof(char[24]));
+  album_queue       = xQueueCreate(1, sizeof(Album));
+  album_cover_queue = xQueueCreate(2, sizeof(CoverMsg));
 
   // Hand drawing to the pinned UI task (core 1); loop() stays idle.
   xTaskCreatePinnedToCore(ui_task, "lvgl", 12288, NULL, 2, NULL, 1);
