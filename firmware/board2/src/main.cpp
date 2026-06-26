@@ -196,7 +196,7 @@ static lv_display_t *lv_disp = nullptr;
 static lv_obj_t *card_playing = nullptr;
 static lv_obj_t *card_idle    = nullptr;
 static lv_obj_t *card_setup   = nullptr;
-static lv_obj_t *lbl_title = nullptr, *lbl_artist = nullptr, *lbl_album = nullptr, *lbl_lyrics = nullptr;
+static lv_obj_t *lbl_title = nullptr, *lbl_artist = nullptr, *lbl_album = nullptr;
 
 // b2-04 cover slot on the playing card: the decoded album art (cover_img) OR a
 // placeholder square (cover_ph) — exactly one visible. cover_dsc is static because
@@ -559,7 +559,7 @@ static void album_show_loading() {
 static void build_ui() {
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
-  // --- playing: cover art on top, then title / artist / album / lyrics, centered ---
+  // --- playing: cover art on top, then title / artist / album, centered ---
   card_playing = make_card(0x0B0E11);
   lv_obj_set_flex_flow(card_playing, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_flex_align(card_playing, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -589,7 +589,6 @@ static void build_ui() {
   lbl_title  = card_label(card_playing, &lv_font_montserrat_40, 0xF2F2F2, 0);
   lbl_artist = card_label(card_playing, &lv_font_montserrat_28, 0x9AD1FF, 14);
   lbl_album  = card_label(card_playing, LV_FONT_DEFAULT,        0x6B7480, 6);
-  lbl_lyrics = card_label(card_playing, LV_FONT_DEFAULT,        0x3DA35D, 20);
 
   // --- progress bar + elapsed/total time (b2-05) -----------------------------
   // A transparent column: a thin lv_bar on top, then a full-width row with the
@@ -974,12 +973,10 @@ static void render_now_playing(const NowPlaying &np) {
     // re-flush the whole text block each time — a large redraw that flickers this RGB
     // panel (every framebuffer write does). Guarding keeps the screen static between
     // genuine track changes. Caches are sized to the label buffers.
-    static char c_title[128] = {0}, c_artist[128] = {0}, c_album[128] = {0}, c_lyrics[40] = {0};
+    static char c_title[128] = {0}, c_artist[128] = {0}, c_album[128] = {0};
     label_set_if_changed(lbl_title,  c_title,  sizeof(c_title),  np.title);
     label_set_if_changed(lbl_artist, c_artist, sizeof(c_artist), np.artist);
     label_set_if_changed(lbl_album,  c_album,  sizeof(c_album),  np.album);
-    label_set_if_changed(lbl_lyrics, c_lyrics, sizeof(c_lyrics),
-                         np.lyrics_available ? LV_SYMBOL_AUDIO "  lyrics on Board 1" : "");
     cpystr(ui_track_id, np.track_id, sizeof(ui_track_id));  // the cover tap opens THIS album
     g_active_card = card_playing;
     mosaic_clear_images();      // not idle -> free tile buffers (net reloads on return)
