@@ -63,6 +63,19 @@
 // when nothing plays there's nothing to switch to, so it's hidden and the lone RECENTLY tab reads
 // as a plain section title — which also means the tab is never a dead tap when the board is idle.
 //
+// b2-12 adds the MINI NOW-PLAYING STRIP on the recently screen — porting the Pi's np_display
+// _now_strip. While a track plays AND the user is on RECENTLY (apply_view: want==card_idle &&
+// playing — the Pi's shows_now_strip = playing && VIEW_RECENT), a compact banner pins to the
+// bottom of card_idle: a small cover, a "NOW PLAYING" label, title/artist, and a thin progress
+// bar. Tapping it flips back to NOW PLAYING (the Pi's in_strip). It's a FLOATING child so it sits
+// out of the mosaic's flex flow (no grid layout shift) and clears the 3x3 above it on the 800-tall
+// portrait. Zero extra fetch/decode: the strip's cover REUSES the full card's decoded buffer via
+// cover_dsc (mini_cover_refresh re-points it whenever the card cover rebinds — set src NULL first
+// so LVGL drops the decode cached against the freed old buffer). The strip's progress bar mirrors
+// the card bar off the same interpolation state (progress_render drives both; they're never both
+// shown). Verified on hardware: tab to RECENTLY mid-song -> strip with live cover/title/progress;
+// tap the strip -> NOW PLAYING. See docs/issues/board2/b2-12-mini-now-playing-strip.md.
+//
 // What you should see: a dark screen with a title, a "TAP ME" button, a status
 // line, and four corner color swatches  TL=RED  TR=GREEN  BL=BLUE  BR=WHITE.
 // Tapping the button updates the status line and logs touch coords to serial.
@@ -235,6 +248,20 @@ static float    prog_server_pos = 0.0f;    // position_s from the last poll
 static float    prog_duration   = 0.0f;    // duration_s from the last poll (valid iff prog_has_dur)
 static uint32_t prog_recv_ms    = 0;       // millis() at that poll's receipt (the local anchor)
 static char     prog_track_id[24] = {0};   // detect a track change -> snap, don't tween from old pos
+
+// b2-12 mini now-playing strip on the RECENTLY screen (card_idle). The Pi showed a compact
+// now-playing banner on its recently-played view while a track was playing (np_display _now_strip);
+// this is that, ported. Shown ONLY while playing AND the user is on RECENTLY (apply_view); a
+// floating bottom strip with a small cover, "NOW PLAYING" label, title/artist, and a thin progress
+// bar. Tapping it flips back to NOW PLAYING. The cover REUSES the full card's decoded buffer
+// (cover_dsc) — no second fetch/decode — so it's refreshed whenever the card cover rebinds. The
+// progress bar mirrors the card bar off the same interpolation state (progress_render drives both).
+static lv_obj_t *mini_strip     = nullptr;   // floating bottom container (hidden unless shown)
+static lv_obj_t *mini_cover_img = nullptr;   // small cover (shares cover_dsc with the card cover)
+static lv_obj_t *mini_cover_ph  = nullptr;   // placeholder square (no decoded cover yet)
+static lv_obj_t *mini_title     = nullptr;   // track title (1 line, ellipsized)
+static lv_obj_t *mini_artist    = nullptr;   // artist (1 line, ellipsized)
+static lv_obj_t *mini_prog_bar  = nullptr;   // thin progress bar (mirrors prog_bar)
 
 // b2-06 idle mosaic widgets + state. The grid holds exactly MOSAIC_PER_PAGE cells; a
 // page just re-fills the same cells, so at most MOSAIC_PER_PAGE decoded tile buffers are
@@ -585,6 +612,154 @@ static void album_show_loading() {
   if (album_cover_ph)  lv_obj_remove_flag(album_cover_ph, LV_OBJ_FLAG_HIDDEN);
 }
 
+// b2-12 mini-strip dimensions. Thumb is a touch smaller than the Pi's 100 px so the strip
+// (cover + 6 px bar + bottom margin) clears the 3x3 mosaic above it on the 800-tall portrait.
+#define MINI_THUMB 84
+
+// A tap anywhere on the mini strip flips to the full NOW PLAYING card — the Pi's in_strip
+// behaviour. Same swipe guard as the tabs (a page-swipe that grazes the strip mustn't tap).
+static void mini_strip_cb(lv_event_t *e) {
+  if (g_swipe_request) return;
+  g_user_view = VIEW_NOW;
+  apply_view(ui_np);
+  Serial.println("[mini] strip tap -> NOW PLAYING");
+}
+
+// Build the compact now-playing strip on card_idle: [cover | NOW PLAYING / title / artist] over
+// a thin progress bar. FLOATING so it's out of the mosaic's flex flow (no layout shift on the
+// grid) and pinned to the card bottom. Hidden until apply_view shows it (playing + RECENTLY view).
+static void build_mini_strip(lv_obj_t *parent) {
+  mini_strip = lv_obj_create(parent);
+  lv_obj_set_width(mini_strip, LV_PCT(100));
+  lv_obj_set_height(mini_strip, LV_SIZE_CONTENT);
+  lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_FLOATING);          // ignored by the card's flex layout
+  lv_obj_align(mini_strip, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_bg_color(mini_strip, lv_color_hex(0x14181D), 0);
+  lv_obj_set_style_bg_opa(mini_strip, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(mini_strip, 0, 0);
+  lv_obj_set_style_radius(mini_strip, 12, 0);
+  lv_obj_set_style_pad_all(mini_strip, 12, 0);
+  lv_obj_set_style_pad_row(mini_strip, 10, 0);
+  lv_obj_clear_flag(mini_strip, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_GESTURE_BUBBLE);    // a swipe still pages the mosaic
+  lv_obj_add_event_cb(mini_strip, mini_strip_cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_set_flex_flow(mini_strip, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(mini_strip, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+  lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_HIDDEN);
+
+  // Row: cover (img over placeholder, exactly one shown) + a text column.
+  lv_obj_t *row = lv_obj_create(mini_strip);
+  lv_obj_set_width(row, LV_PCT(100));
+  lv_obj_set_height(row, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(row, 0, 0);
+  lv_obj_set_style_pad_all(row, 0, 0);
+  lv_obj_set_style_pad_column(row, 14, 0);
+  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(row, LV_OBJ_FLAG_EVENT_BUBBLE);            // taps fall through to the strip
+  lv_obj_add_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  mini_cover_img = lv_image_create(row);
+  lv_obj_set_size(mini_cover_img, MINI_THUMB, MINI_THUMB);
+  lv_image_set_inner_align(mini_cover_img, LV_IMAGE_ALIGN_COVER);   // scale the card-sized art down
+  lv_obj_add_flag(mini_cover_img, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_flag(mini_cover_img, LV_OBJ_FLAG_EVENT_BUBBLE);
+  lv_obj_add_flag(mini_cover_img, LV_OBJ_FLAG_GESTURE_BUBBLE);
+
+  mini_cover_ph = lv_obj_create(row);
+  lv_obj_set_size(mini_cover_ph, MINI_THUMB, MINI_THUMB);
+  lv_obj_set_style_bg_color(mini_cover_ph, lv_color_hex(0x1A2026), 0);
+  lv_obj_set_style_border_width(mini_cover_ph, 0, 0);
+  lv_obj_set_style_radius(mini_cover_ph, 8, 0);
+  lv_obj_clear_flag(mini_cover_ph, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(mini_cover_ph, LV_OBJ_FLAG_EVENT_BUBBLE);
+  lv_obj_add_flag(mini_cover_ph, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_t *mini_ph_icon = lv_label_create(mini_cover_ph);
+  lv_obj_set_style_text_font(mini_ph_icon, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(mini_ph_icon, lv_color_hex(0x3A434D), 0);
+  lv_label_set_text(mini_ph_icon, LV_SYMBOL_AUDIO);
+  lv_obj_center(mini_ph_icon);
+
+  // Text column (grows to fill the row width so the 1-line labels ellipsize cleanly).
+  lv_obj_t *txt = lv_obj_create(row);
+  lv_obj_set_height(txt, LV_SIZE_CONTENT);
+  lv_obj_set_flex_grow(txt, 1);
+  lv_obj_set_style_bg_opa(txt, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(txt, 0, 0);
+  lv_obj_set_style_pad_all(txt, 0, 0);
+  lv_obj_set_style_pad_row(txt, 2, 0);
+  lv_obj_clear_flag(txt, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(txt, LV_OBJ_FLAG_EVENT_BUBBLE);
+  lv_obj_add_flag(txt, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_set_flex_flow(txt, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(txt, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+  lv_obj_t *now_lbl = lv_label_create(txt);
+  lv_obj_set_style_text_font(now_lbl, LV_FONT_DEFAULT, 0);
+  lv_obj_set_style_text_color(now_lbl, lv_color_hex(0x9AD1FF), 0);
+  lv_label_set_text(now_lbl, "NOW PLAYING");
+  lv_obj_add_flag(now_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+  mini_title = lv_label_create(txt);
+  lv_obj_set_width(mini_title, LV_PCT(100));
+  lv_label_set_long_mode(mini_title, LV_LABEL_LONG_DOT);     // 1 line, ellipsized
+  lv_obj_set_style_text_font(mini_title, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(mini_title, lv_color_hex(0xF2F2F2), 0);
+  lv_label_set_text(mini_title, "");
+  lv_obj_add_flag(mini_title, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+  mini_artist = lv_label_create(txt);
+  lv_obj_set_width(mini_artist, LV_PCT(100));
+  lv_label_set_long_mode(mini_artist, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_text_color(mini_artist, lv_color_hex(0xC8CDD3), 0);
+  lv_label_set_text(mini_artist, "");
+  lv_obj_add_flag(mini_artist, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+  // Thin progress bar under the row — same look + value resolution as the card bar.
+  mini_prog_bar = lv_bar_create(mini_strip);
+  lv_obj_set_width(mini_prog_bar, LV_PCT(100));
+  lv_obj_set_height(mini_prog_bar, 6);
+  lv_bar_set_range(mini_prog_bar, 0, PROG_BAR_STEPS);
+  lv_bar_set_value(mini_prog_bar, 0, LV_ANIM_OFF);
+  lv_obj_set_style_radius(mini_prog_bar, 3, 0);
+  lv_obj_set_style_radius(mini_prog_bar, 3, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(mini_prog_bar, lv_color_hex(0x1A2026), 0);
+  lv_obj_set_style_bg_color(mini_prog_bar, lv_color_hex(0x9AD1FF), LV_PART_INDICATOR);
+  lv_obj_add_flag(mini_prog_bar, LV_OBJ_FLAG_EVENT_BUBBLE);
+}
+
+// Mirror the card cover's current binding onto the mini strip (UI task). The mini image shares
+// the card's decoded buffer via cover_dsc (no copy), so this just re-points it — called after the
+// card cover (re)binds. Set src NULL first so LVGL drops any decode cached against the OLD buffer
+// (cover_dsc is reused in place, so the pointer alone wouldn't invalidate). cur_cover_buf == the
+// live buffer (null on a failed/placeholder cover) -> show the placeholder square instead.
+static void mini_cover_refresh() {
+  if (!mini_cover_img) return;
+  lv_image_set_src(mini_cover_img, NULL);
+  if (cur_cover_buf) {
+    lv_image_set_src(mini_cover_img, &cover_dsc);
+    lv_obj_remove_flag(mini_cover_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(mini_cover_ph, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_add_flag(mini_cover_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(mini_cover_ph, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+// Show/hide the mini strip. Guarded so it only touches LVGL on the actual flip (re-hiding an
+// already-hidden object every ~4 s poll would needlessly invalidate this flicker-prone RGB panel).
+static void set_mini_strip_visible(bool vis) {
+  if (!mini_strip) return;
+  static int last = -1;
+  if ((int)vis == last) return;
+  last = vis;
+  if (vis) lv_obj_remove_flag(mini_strip, LV_OBJ_FLAG_HIDDEN);
+  else     lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void build_ui() {
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
@@ -787,6 +962,10 @@ static void build_ui() {
     lv_obj_add_flag(dot[p], LV_OBJ_FLAG_HIDDEN);
   }
   mosaic_apply_page();   // initial: empty until the first idle snapshot fills recent[]
+
+  // b2-12 the compact now-playing strip, pinned to the bottom of the recently screen (floating,
+  // so it doesn't disturb the mosaic above). Hidden until apply_view shows it (playing + RECENTLY).
+  build_mini_strip(card_idle);
 
   // --- setup placeholder (real onboarding is b2-10) ---
   card_setup = make_card(0x16140B);
@@ -1012,6 +1191,10 @@ static void apply_view(const NowPlaying &np) {
   if (want == card_idle) { g_show_mosaic = true;  mosaic_on_snapshot(np); }
   else                   { g_show_mosaic = false; mosaic_clear_images();  }
   style_tabs(want);
+  // b2-12: the mini now-playing strip rides the recently screen only while a track is playing
+  // (Pi's shows_now_strip = playing && VIEW_RECENT). card_idle is shown either because the user
+  // tabbed to RECENTLY mid-song (playing -> strip) or because the server is idle (no strip).
+  set_mini_strip_visible(want == card_idle && playing);
   if (!g_album_open) show_card(want);
 }
 
@@ -1090,16 +1273,25 @@ static void progress_render(bool force) {
     int val = (int)((pos / prog_duration) * PROG_BAR_STEPS + 0.5f);
     if (val != last_val) {
       lv_bar_set_value(prog_bar, val, LV_ANIM_OFF);          // ANIM_OFF: never tween (track change snaps)
+      if (mini_prog_bar) lv_bar_set_value(mini_prog_bar, val, LV_ANIM_OFF);  // b2-12 mirror onto the strip
       last_val = val;
     }
-    if (last_hidden != 0) { lv_obj_remove_flag(prog_bar, LV_OBJ_FLAG_HIDDEN); last_hidden = 0; }
+    if (last_hidden != 0) {
+      lv_obj_remove_flag(prog_bar, LV_OBJ_FLAG_HIDDEN);
+      if (mini_prog_bar) lv_obj_remove_flag(mini_prog_bar, LV_OBJ_FLAG_HIDDEN);
+      last_hidden = 0;
+    }
     char b[8];
     fmt_mmss(a, sizeof(a), pos);
     fmt_mmss(b, sizeof(b), prog_duration);
     label_set_if_changed(lbl_elapsed, last_elapsed, sizeof(last_elapsed), a);
     label_set_if_changed(lbl_total,   last_total,   sizeof(last_total),   b);
   } else {                                                   // unknown duration -> indeterminate
-    if (last_hidden != 1) { lv_obj_add_flag(prog_bar, LV_OBJ_FLAG_HIDDEN); last_hidden = 1; last_val = -1; }
+    if (last_hidden != 1) {
+      lv_obj_add_flag(prog_bar, LV_OBJ_FLAG_HIDDEN);
+      if (mini_prog_bar) lv_obj_add_flag(mini_prog_bar, LV_OBJ_FLAG_HIDDEN);
+      last_hidden = 1; last_val = -1;
+    }
     fmt_mmss(a, sizeof(a), pos);
     label_set_if_changed(lbl_elapsed, last_elapsed, sizeof(last_elapsed), a);
     label_set_if_changed(lbl_total,   last_total,   sizeof(last_total),   "--:--");
@@ -1145,6 +1337,11 @@ static void render_now_playing(const NowPlaying &np) {
     label_set_if_changed(lbl_title,  c_title,  sizeof(c_title),  np.title);
     label_set_if_changed(lbl_artist, c_artist, sizeof(c_artist), np.artist);
     label_set_if_changed(lbl_album,  c_album,  sizeof(c_album),  np.album);
+    // b2-12 mirror title/artist onto the mini strip (separate caches; it stays current even while
+    // hidden on the NOW view, so a flip to RECENTLY mid-song is instant).
+    static char c_mtitle[128] = {0}, c_martist[128] = {0};
+    if (mini_title)  label_set_if_changed(mini_title,  c_mtitle,  sizeof(c_mtitle),  np.title);
+    if (mini_artist) label_set_if_changed(mini_artist, c_martist, sizeof(c_martist), np.artist);
     cpystr(ui_track_id, np.track_id, sizeof(ui_track_id));  // the cover tap opens THIS album
   } else {
     ui_track_id[0] = '\0';   // setup / idle: no current track to open
@@ -1654,8 +1851,12 @@ static void bind_cover(lv_obj_t *img, lv_obj_t *ph, lv_image_dsc_t *dsc,
 
 static void ui_consume_cover() {
   CoverMsg m;
-  while (cover_queue && xQueueReceive(cover_queue, &m, 0) == pdTRUE)
+  bool got = false;
+  while (cover_queue && xQueueReceive(cover_queue, &m, 0) == pdTRUE) {
     bind_cover(cover_img, cover_ph, &cover_dsc, &cur_cover_buf, m, "cover");
+    got = true;
+  }
+  if (got) mini_cover_refresh();   // b2-12 mirror the new binding onto the mini strip's cover
 }
 
 // --- b2-07 album-detail consumers (UI task) ----------------------------------
