@@ -1205,21 +1205,36 @@ static void send_cover_msg(uint16_t *buf, uint16_t w, uint16_t h, bool ok) {
   }
 }
 
-// cover_url we last *attempted* (success or fail) — so we neither refetch an unchanged
-// URL nor re-hammer a broken one every poll. Empty (idle) leaves the last cover bound.
-static char cover_last[256] = {0};
+// cover_url of the cover we've SUCCESSFULLY bound — latched only on success so a
+// transient fetch failure (e.g. the cloud briefly down at boot) retries on the next
+// poll instead of leaving the card blank until the track changes. A permanently-broken
+// URL still stops after COVER_MAX_TRIES so we don't re-hammer the net task (each attempt
+// blocks on a TLS fetch) every poll forever. Empty (idle) leaves the last cover bound.
+static const uint8_t COVER_MAX_TRIES = 5;   // ~20s of retries at the ~4s poll cadence
+static char    cover_last[256] = {0};       // URL currently bound, or the URL we gave up on
+static char    cover_try[256]  = {0};       // URL whose failure run we're counting
+static uint8_t cover_fails     = 0;         // consecutive failed attempts for cover_try
 
 static void handle_cover(const NowPlaying &np) {
   if (!np_is_playing(np) || np.cover_url[0] == '\0') return;     // idle: keep current cover
-  if (strncmp(np.cover_url, cover_last, sizeof(cover_last)) == 0) return;  // unchanged
-  cpystr(cover_last, np.cover_url, sizeof(cover_last));
+  if (strncmp(np.cover_url, cover_last, sizeof(cover_last)) == 0) return;  // already resolved
+
+  if (strncmp(np.cover_url, cover_try, sizeof(cover_try)) != 0) {  // new URL -> reset the fail run
+    cpystr(cover_try, np.cover_url, sizeof(cover_try));
+    cover_fails = 0;
+  }
 
   uint16_t *px = nullptr, w = 0, h = 0;
   if (fetch_decode_art(np.cover_url, COVER_DISP_MAX, &px, &w, &h)) {
     Serial.printf("[cover] decoded %ux%u (free PSRAM %u)\n", w, h, (unsigned)ESP.getFreePsram());
+    cpystr(cover_last, np.cover_url, sizeof(cover_last));     // latch only on success
     send_cover_msg(px, w, h, true);
+  } else if (++cover_fails >= COVER_MAX_TRIES) {
+    cpystr(cover_last, np.cover_url, sizeof(cover_last));     // give up: stop re-hammering a dead URL
+    Serial.printf("[cover] -> placeholder (gave up after %u tries)\n", cover_fails);
+    send_cover_msg(nullptr, 0, 0, false);
   } else {
-    Serial.println("[cover] -> placeholder");
+    Serial.printf("[cover] -> placeholder (try %u/%u, will retry)\n", cover_fails, COVER_MAX_TRIES);
     send_cover_msg(nullptr, 0, 0, false);
   }
 }
