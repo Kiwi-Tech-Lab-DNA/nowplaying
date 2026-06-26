@@ -50,6 +50,19 @@
 // back affordance (‹ button or a horizontal swipe) restores. The tracklist is free-scrolling and
 // TEARS on this single-framebuffer RGB panel (b2-11); accepted for this slice. See b2-07-album-detail.md.
 //
+// b2-09 adds the TWO-TAB HEADER (NOW PLAYING | RECENTLY) so you can reach the recently-played
+// mosaic WHILE music is playing — porting the Pi's np_view tab bar. A tab tap sets g_user_view,
+// which persists across the ~4 s poll (like the Pi's screen()): playing honours the tab choice,
+// idle always forces the mosaic. apply_view() is the one place that picks the active card from
+// state+view, populates/frees the mosaic, highlights the tab, and shows it (still gated by
+// g_album_open). The net task now loads mosaic tiles whenever the mosaic is the SHOWN card
+// (g_show_mosaic), not only when the server reports idle. No contract change — recent[] is in
+// every snapshot already. The header is built on both card_playing and card_idle (separate
+// panels); on card_playing the content moved into a grow container so it stays centered below.
+// The NOW PLAYING tab is shown ONLY while something is playing (apply_view -> set_now_tab_visible):
+// when nothing plays there's nothing to switch to, so it's hidden and the lone RECENTLY tab reads
+// as a plain section title — which also means the tab is never a dead tap when the board is idle.
+//
 // What you should see: a dark screen with a title, a "TAP ME" button, a status
 // line, and four corner color swatches  TL=RED  TR=GREEN  BL=BLUE  BR=WHITE.
 // Tapping the button updates the status line and logs touch coords to serial.
@@ -267,6 +280,20 @@ static uint16_t      *cur_album_cover_buf = nullptr;          // bound header-ar
 static char           ui_track_id[24] = {0};                  // current playing track id (for the cover tap)
 static lv_obj_t      *g_active_card  = nullptr;               // card the last snapshot would show (restored on back)
 static volatile bool  g_album_open   = false;                 // album detail visible? gates the poll's show_card
+
+// b2-09 two-tab header (NOW PLAYING | RECENTLY). The user-chosen view persists while playing —
+// like the Pi's np_view — so the ~4 s poll won't yank you off the mosaic. While the mosaic is
+// the active card (state idle, OR playing + VIEW_RECENT) g_show_mosaic tells the net task to keep
+// the visible page's tiles loaded (service_mosaic), exactly as the idle state did before.
+enum { VIEW_NOW = 0, VIEW_RECENT = 1 };
+static volatile uint8_t g_user_view   = VIEW_NOW;   // tab selection; honoured only while playing
+static volatile bool    g_show_mosaic = false;      // net task: load tiles whenever the mosaic shows
+// One header per card it sits on (the cards are separate full-screen panels): [0]=card_playing,
+// [1]=card_idle. style_tabs recolors both copies so the highlight stays in sync.
+static lv_obj_t *tab_now_cell[2] = {nullptr, nullptr};
+static lv_obj_t *tab_rec_cell[2] = {nullptr, nullptr};
+static lv_obj_t *tab_now_lbl[2]  = {nullptr, nullptr};
+static lv_obj_t *tab_rec_lbl[2]  = {nullptr, nullptr};
 static QueueHandle_t  album_req_queue   = nullptr;            // char[24] id, UI task -> net task (overwrite-latest)
 static QueueHandle_t  album_queue       = nullptr;            // Album, net task -> UI task (overwrite-latest)
 static QueueHandle_t  album_cover_queue = nullptr;            // CoverMsg, net task -> UI task (header art)
@@ -416,6 +443,8 @@ static lv_obj_t *card_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
 static void cpystr(char *dst, const char *src, size_t n);   // defined in the net section
 static void open_album(const char *id);                     // b2-07 nav -> album detail
 static void close_album(void);                              // b2-07 back -> prior card
+static void build_tab_header(lv_obj_t *parent, int idx);    // b2-09 two-tab header
+static void apply_view(const NowPlaying &np);               // b2-09 pick + show the active card
 
 // Apply the current page (g_mosaic_page) to the widgets WITHOUT touching the decoded
 // art: set each slot's tappable id from recent[], update the dot row, and toggle the
@@ -559,20 +588,33 @@ static void album_show_loading() {
 static void build_ui() {
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
-  // --- playing: cover art on top, then title / artist / album, centered ---
+  // --- playing: a top tab header, then cover art / title / artist / album, centered ---
   card_playing = make_card(0x0B0E11);
   lv_obj_set_flex_flow(card_playing, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_flex_align(card_playing, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_flex_align(card_playing, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  build_tab_header(card_playing, 0);   // b2-09 NOW PLAYING | RECENTLY tabs, pinned at the top
 
-  // Cover slot (b2-04). Created first so it sits at the top of the column. The image
+  // The card content lives in a grow container BELOW the header so the cover/title/progress
+  // group stays vertically centered in the remaining space (the header is a fixed top row).
+  lv_obj_t *play_content = lv_obj_create(card_playing);
+  lv_obj_set_width(play_content, LV_PCT(100));
+  lv_obj_set_flex_grow(play_content, 1);
+  lv_obj_set_style_bg_opa(play_content, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(play_content, 0, 0);
+  lv_obj_set_style_pad_all(play_content, 0, 0);
+  lv_obj_clear_flag(play_content, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow(play_content, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(play_content, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  // Cover slot (b2-04). Created first so it sits at the top of the content column. The image
   // starts hidden (no art yet); the placeholder square shows until a cover decodes —
   // so the card is never blank, even mid-fetch or on a failed cover.
-  cover_img = lv_image_create(card_playing);
+  cover_img = lv_image_create(play_content);
   lv_obj_add_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
   lv_obj_add_flag(cover_img, LV_OBJ_FLAG_CLICKABLE);       // tap the art -> album detail (b2-07)
   lv_obj_add_event_cb(cover_img, cover_tap_cb, LV_EVENT_CLICKED, NULL);
 
-  cover_ph = lv_obj_create(card_playing);
+  cover_ph = lv_obj_create(play_content);
   lv_obj_set_size(cover_ph, 300, 300);
   lv_obj_set_style_bg_color(cover_ph, lv_color_hex(0x1A2026), 0);
   lv_obj_set_style_border_width(cover_ph, 0, 0);
@@ -586,14 +628,14 @@ static void build_ui() {
   lv_label_set_text(ph_icon, LV_SYMBOL_AUDIO);
   lv_obj_center(ph_icon);
 
-  lbl_title  = card_label(card_playing, &lv_font_montserrat_40, 0xF2F2F2, 0);
-  lbl_artist = card_label(card_playing, &lv_font_montserrat_28, 0x9AD1FF, 14);
-  lbl_album  = card_label(card_playing, LV_FONT_DEFAULT,        0x6B7480, 6);
+  lbl_title  = card_label(play_content, &lv_font_montserrat_40, 0xF2F2F2, 0);
+  lbl_artist = card_label(play_content, &lv_font_montserrat_28, 0x9AD1FF, 14);
+  lbl_album  = card_label(play_content, LV_FONT_DEFAULT,        0x6B7480, 6);
 
   // --- progress bar + elapsed/total time (b2-05) -----------------------------
   // A transparent column: a thin lv_bar on top, then a full-width row with the
   // elapsed time pinned left and the total pinned right (target visual design).
-  lv_obj_t *prog_box = lv_obj_create(card_playing);
+  lv_obj_t *prog_box = lv_obj_create(play_content);
   lv_obj_set_width(prog_box, LV_PCT(100));
   lv_obj_set_height(prog_box, LV_SIZE_CONTENT);
   lv_obj_set_style_bg_opa(prog_box, LV_OPA_TRANSP, 0);
@@ -656,11 +698,7 @@ static void build_ui() {
   lv_obj_set_flex_flow(card_idle, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_flex_align(card_idle, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-  lv_obj_t *hdr = lv_label_create(card_idle);
-  lv_obj_set_style_text_font(hdr, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(hdr, lv_color_hex(0x9AD1FF), 0);
-  lv_obj_set_style_pad_bottom(hdr, 16, 0);
-  lv_label_set_text(hdr, "RECENTLY PLAYED");
+  build_tab_header(card_idle, 1);   // b2-09 NOW PLAYING | RECENTLY tabs (replaces the static title)
 
   // Empty state (recent_count == 0) — hidden unless there's nothing to show.
   mosaic_empty = lv_label_create(card_idle);
@@ -848,6 +886,135 @@ static void show_card(lv_obj_t *which) {
   }
 }
 
+// b2-09 two-tab header. A tap sets g_user_view and re-applies the view off the last snapshot
+// (ui_np) so the switch is instant — no wait for the next ~4 s poll. The swipe guard mirrors the
+// mosaic tiles': a page-swipe that grazes the header must not also fire a tab tap.
+static void tab_now_cb(lv_event_t *e) {
+  if (g_swipe_request) return;
+  g_user_view = VIEW_NOW;
+  apply_view(ui_np);
+  Serial.println("[tab] NOW PLAYING");
+}
+static void tab_recent_cb(lv_event_t *e) {
+  if (g_swipe_request) return;
+  g_user_view = VIEW_RECENT;
+  apply_view(ui_np);
+  Serial.println("[tab] RECENTLY");
+}
+
+// One tab cell: a clickable half-width box with a centered label and a permanent (initially
+// invisible) bottom underline — style_tabs only recolors it, so toggling the highlight never
+// changes geometry (no layout shift / extra flicker on this RGB panel). Inactive look by default.
+static void make_tab(lv_obj_t *row, const char *txt, lv_event_cb_t cb,
+                     lv_obj_t **cell_ref, lv_obj_t **lbl_ref) {
+  lv_obj_t *cell = lv_obj_create(row);
+  lv_obj_set_width(cell, LV_PCT(50));
+  lv_obj_set_height(cell, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_radius(cell, 0, 0);
+  lv_obj_set_style_pad_top(cell, 0, 0);
+  lv_obj_set_style_pad_bottom(cell, 8, 0);
+  lv_obj_set_style_border_side(cell, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_border_width(cell, 3, 0);                          // constant width...
+  lv_obj_set_style_border_color(cell, lv_color_hex(0x0B0E11), 0);     // ...invisible (= card bg) until active
+  lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(cell, LV_OBJ_FLAG_GESTURE_BUBBLE);                  // let a swipe reach the card
+  lv_obj_add_event_cb(cell, cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *l = lv_label_create(cell);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(0x6B7480), 0);          // inactive grey by default
+  lv_label_set_text(l, txt);
+  lv_obj_center(l);
+  *cell_ref = cell; *lbl_ref = l;
+}
+
+static void build_tab_header(lv_obj_t *parent, int idx) {
+  lv_obj_t *row = lv_obj_create(parent);
+  lv_obj_set_width(row, LV_PCT(100));
+  lv_obj_set_height(row, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(row, 0, 0);
+  lv_obj_set_style_pad_all(row, 0, 0);
+  lv_obj_set_style_pad_bottom(row, 16, 0);
+  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  make_tab(row, "NOW PLAYING", tab_now_cb,    &tab_now_cell[idx], &tab_now_lbl[idx]);
+  make_tab(row, "RECENTLY",    tab_recent_cb, &tab_rec_cell[idx], &tab_rec_lbl[idx]);
+  // The NOW PLAYING tab only exists when something is playing — there's nothing to switch to
+  // otherwise (and a dead tab reads as broken). Hidden by default; apply_view reveals it on a
+  // playing snapshot. With it hidden, the lone RECENTLY tab centers as a plain section title.
+  lv_obj_add_flag(tab_now_cell[idx], LV_OBJ_FLAG_HIDDEN);
+}
+
+// Show/hide the NOW PLAYING tab on BOTH header copies at once (only one card is visible at a
+// time, but keeping them in lock-step means a tab-back lands on a correct header). The lone
+// RECENTLY tab (NOW hidden / idle) reads as the full "RECENTLY PLAYED" section title; paired with
+// NOW it's shortened to "RECENTLY" so two tabs fit the 480-wide header. Guarded so it only touches
+// LVGL when the playing/idle state actually flips — re-setting a label every ~4 s poll flickers
+// this RGB panel (same discipline as the now-playing text guards).
+static void set_now_tab_visible(bool vis) {
+  static int last = -1;
+  if ((int)vis == last) return;
+  last = vis;
+  for (int i = 0; i < 2; i++) {
+    if (tab_now_cell[i]) {
+      if (vis) lv_obj_remove_flag(tab_now_cell[i], LV_OBJ_FLAG_HIDDEN);
+      else     lv_obj_add_flag(tab_now_cell[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    // The cell clips its label, so the lone title needs the full header width to fit "RECENTLY
+    // PLAYED"; paired with NOW it shares the row at half width (where the short "RECENTLY" fits).
+    if (tab_rec_cell[i]) lv_obj_set_width(tab_rec_cell[i], vis ? LV_PCT(50) : LV_PCT(100));
+    if (tab_rec_lbl[i])  lv_label_set_text(tab_rec_lbl[i], vis ? "RECENTLY" : "RECENTLY PLAYED");
+  }
+}
+
+// Highlight the tab matching the shown card on BOTH header copies. Guarded so it only repaints
+// when the active view actually flips (every redraw flickers this RGB panel). card_playing -> NOW;
+// card_idle -> RECENTLY; the setup/album cards have no header, so leave the tabs as-is.
+static void style_tabs(lv_obj_t *active_card) {
+  int active = (active_card == card_playing) ? VIEW_NOW
+             : (active_card == card_idle)    ? VIEW_RECENT : -1;
+  if (active < 0) return;
+  static int last_active = -2;
+  if (active == last_active) return;
+  last_active = active;
+  for (int i = 0; i < 2; i++) {
+    bool now_on = (active == VIEW_NOW), rec_on = (active == VIEW_RECENT);
+    uint32_t on_txt = 0x9AD1FF, off_txt = 0x6B7480, on_bar = 0x9AD1FF, off_bar = 0x0B0E11;
+    if (tab_now_lbl[i])  lv_obj_set_style_text_color(tab_now_lbl[i], lv_color_hex(now_on ? on_txt : off_txt), 0);
+    if (tab_rec_lbl[i])  lv_obj_set_style_text_color(tab_rec_lbl[i], lv_color_hex(rec_on ? on_txt : off_txt), 0);
+    if (tab_now_cell[i]) lv_obj_set_style_border_color(tab_now_cell[i], lv_color_hex(now_on ? on_bar : off_bar), 0);
+    if (tab_rec_cell[i]) lv_obj_set_style_border_color(tab_rec_cell[i], lv_color_hex(rec_on ? on_bar : off_bar), 0);
+  }
+}
+
+// b2-09 pick the active card from state + the user's tab choice, populate/free the mosaic to
+// match, toggle the NOW PLAYING tab (only meaningful while playing), highlight the active tab,
+// and show it (unless album detail is up — it overrides). Called every poll (render_now_playing)
+// AND on a tab tap (off ui_np), so a view switch is instant and the choice survives the ~4 s poll.
+// Keeps ui_np fresh so a between-poll tab tap has the latest recent[].
+static void apply_view(const NowPlaying &np) {
+  ui_np = np;
+  bool playing = np_is_playing(np);
+  lv_obj_t *want;
+  if (playing)                              want = (g_user_view == VIEW_RECENT) ? card_idle : card_playing;
+  else if (strcmp(np.state, "setup") == 0)  want = card_setup;
+  else                                      want = card_idle;   // idle -> always the mosaic (Pi parity)
+
+  // The NOW PLAYING tab is present only while something plays — so it's never a dead tap, and
+  // when nothing plays the mosaic stands alone (idle naturally forces card_idle above).
+  set_now_tab_visible(playing);
+
+  g_active_card = want;
+  if (want == card_idle) { g_show_mosaic = true;  mosaic_on_snapshot(np); }
+  else                   { g_show_mosaic = false; mosaic_clear_images();  }
+  style_tabs(want);
+  if (!g_album_open) show_card(want);
+}
+
 // Open the album detail for `id` (UI task). Show the card in its loading state immediately
 // (so the tap feels instant), then hand the id to the net task to fetch GET /album/{id};
 // ui_apply_album fills the tracklist when it returns. g_album_open gates the poll's show_card
@@ -972,27 +1139,21 @@ static void render_now_playing(const NowPlaying &np) {
     // track text is usually identical between polls; re-setting it would invalidate and
     // re-flush the whole text block each time — a large redraw that flickers this RGB
     // panel (every framebuffer write does). Guarding keeps the screen static between
-    // genuine track changes. Caches are sized to the label buffers.
+    // genuine track changes. Caches are sized to the label buffers. Labels stay current even
+    // when VIEW_RECENT hides card_playing, so a tab-back to NOW is instant and fresh.
     static char c_title[128] = {0}, c_artist[128] = {0}, c_album[128] = {0};
     label_set_if_changed(lbl_title,  c_title,  sizeof(c_title),  np.title);
     label_set_if_changed(lbl_artist, c_artist, sizeof(c_artist), np.artist);
     label_set_if_changed(lbl_album,  c_album,  sizeof(c_album),  np.album);
     cpystr(ui_track_id, np.track_id, sizeof(ui_track_id));  // the cover tap opens THIS album
-    g_active_card = card_playing;
-    mosaic_clear_images();      // not idle -> free tile buffers (net reloads on return)
-  } else if (strcmp(np.state, "setup") == 0) {
-    ui_track_id[0] = '\0';
-    g_active_card = card_setup;
-    mosaic_clear_images();
-  } else {  // "idle" or anything unrecognized -> the recent[] mosaic
-    ui_track_id[0] = '\0';
-    g_active_card = card_idle;
-    mosaic_on_snapshot(np);     // fill ids/dots; the net task decodes the visible page
+  } else {
+    ui_track_id[0] = '\0';   // setup / idle: no current track to open
   }
-  // The album detail is navigation-driven and must survive the ~4 s poll: while it's open we
-  // still parse + record g_active_card above, but DON'T re-assert the state card over it.
-  // close_album() restores g_active_card on back; the next poll then keeps it fresh.
-  if (!g_album_open) show_card(g_active_card);
+  // b2-09: the active card is state + the user's tab choice. apply_view does the mosaic
+  // populate/free, the tab highlight, g_active_card, and the show (gated by g_album_open so the
+  // album detail still survives the poll). The view choice persists across polls, so a user who
+  // tabbed to RECENTLY while playing isn't yanked back to NOW every ~4 s.
+  apply_view(np);
   progress_on_snapshot(np);   // re-anchor (or stop) the bar interpolation
 }
 
@@ -1261,8 +1422,10 @@ static void send_tile_msg(uint16_t *buf, uint16_t w, uint16_t h, uint8_t slot, b
 // failed/empty slot is recorded too, so we neither re-hammer a broken tile URL nor leave
 // a stale cell. Off the UI task (HTTPS + JPEGDEC), like the card cover.
 static void service_mosaic() {
-  bool active = (strcmp(net_np.state, "idle") == 0) && net_np.recent_count > 0;
-  if (!active) {                              // left idle -> UI freed the buffers; forget urls
+  // b2-09: load tiles whenever the mosaic is the SHOWN card (g_show_mosaic, set by the UI task)
+  // — that's state idle OR playing + the RECENTLY tab — not just when the server reports idle.
+  bool active = g_show_mosaic && net_np.recent_count > 0;
+  if (!active) {                              // mosaic not shown -> UI freed the buffers; forget urls
     for (int s = 0; s < MOSAIC_PER_PAGE; s++) net_slot_url[s][0] = '\0';
     return;
   }
