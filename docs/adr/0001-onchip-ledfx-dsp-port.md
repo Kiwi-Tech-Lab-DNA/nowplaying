@@ -41,5 +41,10 @@ spectrum effect inherits the LedFx look — no per-effect porting.
 - A/B reference for the port = a **wired Adalight rig** (LedFx `adalight.py` serial
   out → USB → WLED `wled_serial.cpp` Adalight-in → panel), replacing the flaky
   wifi-DDP rig. Use the S3's native USB jack (not the CH343 bridge) to avoid baud limits.
-- `mode_2DEqualizerLF` and the "port effects" strategy are throwaway. The §9.2
-  pinout block in `bus_manager.cpp` is kept regardless.
+- The "port effects" *strategy* (hand-porting many LedFx effects) is abandoned in favour
+  of fixing `fftResult[]` once. The §9.2 pinout block in `bus_manager.cpp` is kept regardless.
+- **Update (2026-06-26):** `mode_2DEqualizerLF` (fx 230) itself was NOT thrown away — it was
+  kept and is the **live boot look** ("Mountain", `def.ps=3`). The DSP-port decision above
+  still holds (fx 230 renders the corrected `fftResult[]`, same as any spectrum effect would);
+  fx 230 just happens to be the chosen renderer + custom palette for the hero look. See
+  `firmware/board1/equalizer/README.md`.

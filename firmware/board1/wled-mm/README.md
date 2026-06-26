@@ -29,8 +29,12 @@ cd ~/Code/WLED-MM && ~/.local/bin/pio run -e board1 -t upload    # /dev/ttyACM0
 
 ## Runtime config (persisted on the board, survives flash)
 
-- **Boot preset** `def.ps = 3` ("mountain" = fx 230 Equalizer LF + pal 253) — the board
-  powers up straight into the look. Set via `POST /json/cfg {"def":{"ps":3,...}}`.
+- **Boot preset** `def.ps = 3` ("mountain" = fx 230 Equalizer LF + **pal 255**) — the board
+  powers up straight into the look. Set via `POST /json/cfg {"def":{"ps":3,...}}`. The preset
+  + its custom palette are versioned in `../equalizer/` and re-applied by provisioning (they
+  are flash state, lost on erase). NOTE: the original `pal 253` was an artifact of how many
+  custom palettes existed then — the render path resolves `customPalettes[255-pal]`, so the
+  single `/palette0.json` we ship is **pal 255**, not 253. See `../equalizer/README.md`.
 - **`soundSquelch = 40`** (`um.AudioReactive.config.squelch`) — the RMS silence gate; at the
   stock 8–30 the gate cracked open on room noise and the per-band normalize amplified it.
 - Audio source must stay I2S (`digitalmic.type=1`, `sync.mode=0`) — see the
