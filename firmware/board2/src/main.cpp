@@ -102,6 +102,7 @@
 #include <ArduinoJson.h>
 #include <JPEGDEC.h>
 #include "now_playing.h"
+#include "uart_link.h"  // b2-13 inter-board UART1 frame codec (shared with Board 1)
 #include "secrets.h"   // WIFI_SSID/PASSWORD, BASE_URL, DEVICE_TOKEN (gitignored)
 
 #define POLL_MS 4000   // GET /nowplaying cadence (contract: 3-5 s; under the 90 s window)
@@ -205,6 +206,118 @@ static bool probe_touch_i2c() {
                        : "  -> no GT911 (likely 'N' no-touch or 'R' resistive — panel still OK)");
   return found;
 }
+
+// --- b2-13 IO18 reclaim probe (THROWAWAY diagnostic; set to 0 to disable) -----
+// Option 1 for the inter-board UART (P4 JST: IO17=TX, IO18=RX) reuses IO18, which
+// is the GT911 touch INT. The driver only needs IO18 for ~10 ms at boot to latch
+// the I2C address (0x5D), then leaves it INPUT and never reads it (poll-only). The
+// ONE unknown: does the GT911 chip keep *driving* IO18 (data-ready) after init? If
+// it does, it fights Board 1's TX and IO18 can't be UART RX. This probe samples
+// IO18 under pull-up then pull-down while the user touches — flat at the pull level
+// (no transitions) => chip is high-Z => safe as UART1 RX.
+#define IO18_INT_PROBE 0   // reclaim confirmed 2026-06-26 (flat under touch); kept for reference
+#if IO18_INT_PROBE
+static void probe_io18_after_touch_init() {
+  Serial.println("\n[io18-probe] ===== IO18 / GT911-INT reclaim test (b2-13) =====");
+  Serial.println("[io18-probe] Watch this log AND be at the panel. When a phase says");
+  Serial.println("[io18-probe] 'TOUCH NOW', tap + release the screen repeatedly for 8 s.");
+  for (int phase = 0; phase < 2; phase++) {
+    const bool pullup = (phase == 0);
+    pinMode(TOUCH_INT, pullup ? INPUT_PULLUP : INPUT_PULLDOWN);
+    delay(50);
+    int lo = digitalRead(TOUCH_INT), hi = lo, last = lo, transitions = 0;
+    Serial.printf("[io18-probe] phase %d: IO18=INPUT_%s (idle should read %d) — TOUCH NOW 8 s...\n",
+                  phase, pullup ? "PULLUP" : "PULLDOWN", pullup ? 1 : 0);
+    uint32_t t0 = millis();
+    while (millis() - t0 < 8000) {
+      int v = digitalRead(TOUCH_INT);
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+      if (v != last) { transitions++; last = v; }
+      delay(4);
+    }
+    Serial.printf("[io18-probe] phase %d result: min=%d max=%d transitions=%d  -> %s\n",
+                  phase, lo, hi, transitions,
+                  (transitions == 0 && lo == hi) ? "flat (good)" : "CHIP DRIVES IO18 (bad)");
+  }
+  pinMode(TOUCH_INT, INPUT);  // leave as the driver did; UART setup reconfigures later
+  Serial.println("[io18-probe] VERDICT: BOTH phases flat (pullup 1/1, pulldown 0/0, 0 transitions)");
+  Serial.println("[io18-probe]   => GT911 not driving IO18 => OK to use IO18 as UART1 RX (option 1).");
+  Serial.println("[io18-probe]   Any transitions, or pulldown reading 1 on touch => fall back to");
+  Serial.println("[io18-probe]   option 2 (RX on a free P2/SPI pin). Set IO18_INT_PROBE 0 after.");
+  Serial.println("[io18-probe] ===================================================\n");
+}
+#endif
+
+// --- b2-13 inter-board UART1 link --------------------------------------------
+// P4 JST: IO17 = TX, IO18 = RX (reclaimed from the GT911 INT; touch is poll-only over
+// I2C, so IO18 is free after ts.begin() latches the address). Crossed to Board 1's
+// GPIO17/18. Frame codec in uart_link.h.
+#define UART_TX_PIN 17
+#define UART_RX_PIN 18
+#define UART_BAUD   115200
+
+// Loopback self-test (THROWAWAY milestone; set to 0 to disable). With one jumper
+// IO17->IO18 on P4, Board 2 sends frames on TX and must receive them byte-identical on
+// its own RX — proving the codec, the UART1 config, AND that IO18 truly receives real
+// bytes despite its pull-up (the one thing the boot probe couldn't confirm). No Board 1.
+#define UART_LOOPBACK_TEST 0   // PASS 3/3 with IO17->IO18 jumper, 2026-06-26; kept for reference
+#if UART_LOOPBACK_TEST
+static bool uart_loopback_roundtrip(const uint8_t *frame, size_t n, UartDecoder &dec,
+                                    uint8_t want_type, uint8_t want_len) {
+  dec = UartDecoder();                          // fresh decoder per frame
+  while (Serial1.available()) Serial1.read();   // flush stale RX
+  Serial1.write(frame, n);
+  Serial1.flush();                              // block until TX drained
+  uint32_t t0 = millis();
+  while (millis() - t0 < 200) {
+    while (Serial1.available())
+      if (dec.feed((uint8_t)Serial1.read()))
+        return dec.type == want_type && dec.len == want_len;
+    delay(2);
+  }
+  return false;
+}
+
+static void uart_loopback_test() {
+  Serial.println("\n[uart-loop] ===== UART1 loopback self-test (b2-13) =====");
+  Serial.printf("[uart-loop] TX=IO%d RX=IO%d @ %d. JUMPER IO17->IO18 on P4 required.\n",
+                UART_TX_PIN, UART_RX_PIN, UART_BAUD);
+  UartDecoder dec;
+  uint8_t buf[UART_MAX_FRAME];
+  int pass = 0, total = 0;
+
+  total++;
+  if (uart_loopback_roundtrip(buf, uart_make_recheck(buf, sizeof buf), dec, UART_RECHECK, 0)) {
+    pass++; Serial.println("[uart-loop] RECHECK   round-trip OK");
+  } else Serial.println("[uart-loop] RECHECK   FAILED");
+
+  total++;
+  {
+    size_t n = uart_make_heartbeat(0x12345678, buf, sizeof buf);
+    uint32_t up = 0;
+    bool ok = uart_loopback_roundtrip(buf, n, dec, UART_HEARTBEAT, 4) &&
+              uart_parse_heartbeat(dec, &up) && up == 0x12345678;
+    if (ok) { pass++; Serial.println("[uart-loop] HEARTBEAT round-trip OK (payload verified)"); }
+    else Serial.printf("[uart-loop] HEARTBEAT FAILED (got uptime=0x%08X)\n", up);
+  }
+
+  total++;
+  {
+    size_t n = uart_make_knob(1 /*bright*/, -42, 0x01 /*press*/, buf, sizeof buf);
+    uint8_t knob = 0, flags = 0; int16_t val = 0;
+    bool ok = uart_loopback_roundtrip(buf, n, dec, UART_KNOB_EVENT, 4) &&
+              uart_parse_knob(dec, &knob, &val, &flags) && knob == 1 && val == -42 && flags == 0x01;
+    if (ok) { pass++; Serial.println("[uart-loop] KNOB_EVENT round-trip OK (knob/value/flags verified)"); }
+    else Serial.printf("[uart-loop] KNOB_EVENT FAILED (knob=%d val=%d flags=0x%02X)\n", knob, val, flags);
+  }
+
+  Serial.printf("[uart-loop] VERDICT: %d/%d frames round-tripped -> %s\n", pass, total,
+                pass == total ? "PASS: IO18 receives, codec good, link foundation solid"
+                              : "FAIL: check IO17->IO18 jumper; if absent, IO18 reclaim is bad");
+  Serial.println("[uart-loop] ================================================\n");
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // LVGL glue + the b2-03 now-playing card.
@@ -2010,7 +2123,17 @@ void setup() {
   if (touch_present) {
     ts.begin();
     ts.setRotation(ROTATION_NORMAL);
+#if IO18_INT_PROBE
+    probe_io18_after_touch_init();
+#endif
   }
+
+  // b2-13 inter-board UART1 (P4: IO17=TX, IO18=RX). ts.begin() above already latched the
+  // GT911 address on IO18, so it's free to drive as UART RX now; touch keeps polling I2C.
+  Serial1.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+#if UART_LOOPBACK_TEST
+  uart_loopback_test();
+#endif
 
   // LVGL.
   lv_init();
