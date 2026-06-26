@@ -319,6 +319,49 @@ static void uart_loopback_test() {
 }
 #endif
 
+// --- b2-13 inter-board link runtime state ------------------------------------
+// Set/consumed across the UART task (owns Serial1) and the UI task. The UART task NEVER
+// touches LVGL; the UI task NEVER touches Serial1 — they meet only through these volatiles.
+static volatile bool     g_recheck_request  = false;  // UI button -> UART task sends a RECHECK frame
+static volatile uint32_t g_recheck_optim_ms = 0;      // millis() of the tap; drives the optimistic "LISTENING…"
+static volatile uint32_t g_ear_last_ms      = 0;      // millis() of the last inbound HEARTBEAT (0 = never heard)
+#define EAR_TIMEOUT_MS    3000    // ~3 missed 1 Hz heartbeats -> the ear (Board 1) is considered down
+#define RECHECK_OPTIM_MS  12000   // hold "LISTENING…" this long after a tap (a capture+recognize budget)
+
+// The UART1 task: emit a ~1 Hz HEARTBEAT, send RECHECK on request, and decode inbound frames
+// (HEARTBEAT -> liveness; KNOB_EVENT -> logged in v1, toast lands with Board 1). vTaskDelay each
+// loop keeps core-0 IDLE fed (the watchdog trap that bit Board 1's ingest task).
+static void uart_task(void *arg) {
+  UartDecoder dec;
+  uint8_t buf[UART_MAX_FRAME];
+  uint32_t last_hb = 0;
+  for (;;) {
+    while (Serial1.available()) {
+      if (dec.feed((uint8_t)Serial1.read())) {
+        if (dec.type == UART_HEARTBEAT) {
+          uint32_t up;
+          if (uart_parse_heartbeat(dec, &up)) g_ear_last_ms = millis();
+        } else if (dec.type == UART_KNOB_EVENT) {
+          uint8_t k, fl; int16_t v;
+          if (uart_parse_knob(dec, &k, &v, &fl))
+            Serial.printf("[uart] knob in: id=%d value=%d flags=0x%02X (toast in v2)\n", k, v, fl);
+        }
+      }
+    }
+    if (g_recheck_request) {
+      g_recheck_request = false;
+      Serial1.write(buf, uart_make_recheck(buf, sizeof buf));
+      Serial.println("[uart] RECHECK sent -> Board 1");
+    }
+    uint32_t now = millis();
+    if (now - last_hb >= 1000) {
+      last_hb = now;
+      Serial1.write(buf, uart_make_heartbeat(now / 1000, buf, sizeof buf));
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // LVGL glue + the b2-03 now-playing card.
 // ---------------------------------------------------------------------------
@@ -375,6 +418,15 @@ static lv_obj_t *mini_cover_ph  = nullptr;   // placeholder square (no decoded c
 static lv_obj_t *mini_title     = nullptr;   // track title (1 line, ellipsized)
 static lv_obj_t *mini_artist    = nullptr;   // artist (1 line, ellipsized)
 static lv_obj_t *mini_prog_bar  = nullptr;   // thin progress bar (mirrors prog_bar)
+
+// b2-13 RE-CHECK / listening button (floating bottom of card_playing). The dot is a tri-state
+// listening indicator driven by the Board 1 heartbeat (green alive / red down / grey unknown);
+// the label is "RE-CHECK", flipping to "LISTENING…" for RECHECK_OPTIM_MS after a tap. recheck_ui_tick
+// repaints only on a real state change — a steady (non-breathing) dot, deliberately, so it doesn't
+// add to this RGB panel's whole-screen-per-write flicker. (Animated breath = a later flicker-checked step.)
+static lv_obj_t *recheck_btn = nullptr;   // floating pill
+static lv_obj_t *recheck_dot = nullptr;   // listening indicator
+static lv_obj_t *recheck_lbl = nullptr;   // "RE-CHECK" / "LISTENING…"
 
 // b2-06 idle mosaic widgets + state. The grid holds exactly MOSAIC_PER_PAGE cells; a
 // page just re-fills the same cells, so at most MOSAIC_PER_PAGE decoded tile buffers are
@@ -873,6 +925,75 @@ static void set_mini_strip_visible(bool vis) {
   else     lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_HIDDEN);
 }
 
+// b2-13 RE-CHECK button tap: ask the UART task to send a RECHECK frame (Board 1 re-ingests) and
+// start the optimistic "LISTENING…" window. Same swipe guard as the tabs/strip — a page-swipe that
+// grazes the button must not also fire it.
+static void recheck_btn_cb(lv_event_t *e) {
+  if (g_swipe_request) return;
+  g_recheck_request  = true;
+  g_recheck_optim_ms = millis();
+  Serial.println("[recheck] button tap -> RECHECK requested");
+}
+
+// Floating bottom pill on card_playing: [listening dot] RE-CHECK. FLOATING so it pins to the card
+// bottom without disturbing the centered cover/title/progress column above it.
+static void build_recheck_button(lv_obj_t *parent) {
+  recheck_btn = lv_obj_create(parent);
+  lv_obj_set_size(recheck_btn, 220, 56);
+  lv_obj_add_flag(recheck_btn, LV_OBJ_FLAG_FLOATING);
+  lv_obj_align(recheck_btn, LV_ALIGN_BOTTOM_MID, 0, -12);
+  lv_obj_set_style_bg_color(recheck_btn, lv_color_hex(0x1C1C1E), 0);
+  lv_obj_set_style_bg_opa(recheck_btn, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(recheck_btn, 2, 0);
+  lv_obj_set_style_border_color(recheck_btn, lv_color_hex(0x5F5F66), 0);
+  lv_obj_set_style_radius(recheck_btn, 14, 0);
+  lv_obj_set_style_pad_all(recheck_btn, 0, 0);
+  lv_obj_set_style_pad_column(recheck_btn, 12, 0);
+  lv_obj_clear_flag(recheck_btn, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(recheck_btn, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(recheck_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);   // a swipe still pages the mosaic underneath
+  lv_obj_add_event_cb(recheck_btn, recheck_btn_cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_set_flex_flow(recheck_btn, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(recheck_btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  recheck_dot = lv_obj_create(recheck_btn);
+  lv_obj_set_size(recheck_dot, 14, 14);
+  lv_obj_set_style_radius(recheck_dot, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_border_width(recheck_dot, 0, 0);
+  lv_obj_set_style_bg_color(recheck_dot, lv_color_hex(0x6B7480), 0);   // grey: unknown until first heartbeat
+  lv_obj_clear_flag(recheck_dot, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(recheck_dot, LV_OBJ_FLAG_EVENT_BUBBLE);              // taps fall through to the pill
+
+  recheck_lbl = lv_label_create(recheck_btn);
+  lv_obj_set_style_text_font(recheck_lbl, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(recheck_lbl, lv_color_hex(0xE2E2E2), 0);
+  lv_label_set_text(recheck_lbl, "RE-CHECK");
+  lv_obj_add_flag(recheck_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+}
+
+// Per-tick (UI task): reflect the optimistic LISTENING… window and the heartbeat-derived ear state
+// on the button. Guarded — repaints only when the label or dot state actually changes (no per-tick
+// invalidation of this flicker-prone panel).
+static void recheck_ui_tick() {
+  if (!recheck_btn) return;
+  uint32_t now = millis();
+  bool listening = g_recheck_optim_ms && (now - g_recheck_optim_ms < RECHECK_OPTIM_MS);
+  static int last_listening = -1;
+  if ((int)listening != last_listening) {
+    last_listening = listening;
+    lv_label_set_text(recheck_lbl, listening ? "LISTENING…" : "RE-CHECK");
+    lv_obj_set_style_text_color(recheck_lbl, lv_color_hex(listening ? 0x9AD1FF : 0xE2E2E2), 0);
+  }
+  // 0 = unknown (never heard a heartbeat), 1 = alive (fresh), 2 = down (was heard, now stale).
+  int earst = (g_ear_last_ms == 0) ? 0 : ((now - g_ear_last_ms < EAR_TIMEOUT_MS) ? 1 : 2);
+  static int last_earst = -1;
+  if (earst != last_earst) {
+    last_earst = earst;
+    uint32_t c = (earst == 1) ? 0x6FE08A : (earst == 2) ? 0xE0524A : 0x6B7480;  // green / red / grey
+    lv_obj_set_style_bg_color(recheck_dot, lv_color_hex(c), 0);
+  }
+}
+
 static void build_ui() {
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
@@ -976,6 +1097,9 @@ static void build_ui() {
   lv_obj_set_style_text_align(lbl_total, LV_TEXT_ALIGN_RIGHT, 0);
   lv_obj_set_style_text_color(lbl_total, lv_color_hex(0x6B7480), 0);
   lv_label_set_text(lbl_total, "--:--");
+
+  // b2-13 RE-CHECK / listening pill, floating at the bottom of the now-playing card.
+  build_recheck_button(card_playing);
 
   // --- idle: the RECENTLY PLAYED mosaic (b2-06) ---
   // A column: header, the 3x3 cover grid (or an empty-state label), and a pagination
@@ -2076,6 +2200,7 @@ static void ui_task(void *arg) {
     ui_consume_album();       // render a fetched album tracklist (b2-07)
     ui_consume_album_cover(); // bind the album header art (b2-07)
     progress_render(false);   // advance the bar between polls (self-throttled to ~4 Hz)
+    recheck_ui_tick();        // b2-13 reflect listening/ear state on the RE-CHECK pill (guarded)
     lv_timer_handler();
     // Consume a self-detected swipe (set in lv_touch_read_cb on release) AFTER the indev
     // read, so paging runs outside LVGL's input processing. Only page when the mosaic is
@@ -2201,7 +2326,9 @@ void setup() {
   // mosaic tile fetch/decode (b2-06). Stack bumped to 16 KB: the binary fetch + (heap-
   // allocated) JPEGDEC + HTTPClient need more headroom than the b2-02 text-only poll did.
   xTaskCreatePinnedToCore(net_task, "net", 16384, NULL, 1, NULL, 0);
-  Serial.println("[b2-06] setup done — UI task (card+cover+mosaic) + net task running");
+  // b2-13 UART1 link task on core 0 — owns Serial1 (heartbeat out, RECHECK out, inbound decode).
+  xTaskCreatePinnedToCore(uart_task, "uart", 4096, NULL, 1, NULL, 0);
+  Serial.println("[b2-13] setup done — UI + net + uart tasks running");
 }
 
 void loop() {

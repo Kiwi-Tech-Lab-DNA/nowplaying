@@ -43,9 +43,16 @@ end-to-end RE-CHECK / heartbeat — see `nowplaying-project` roadmap + the board
   byte-identical on RX (payloads verified). Proved the codec, the UART1 config, and that IO18
   actually *receives* real bytes despite its pull-up (the one thing the boot probe couldn't) —
   IO18 reclaim confirmed, no fallback to option 2 needed.
-- **Board 2 app:** a UART1 task — periodic HEARTBEAT out, RECHECK out on the touch button, and
-  inbound KNOB_EVENT→LVGL toast / HEARTBEAT→"ear up/down". RE-CHECK button + breathing
-  "Listening for music…" idle pulse (ported from the Pi's `np_display._pulse`).
+- **Board 2 app — v1 ✅ VERIFIED 2026-06-26:** a `uart_task` (core 0, owns Serial1) emits a ~1 Hz
+  HEARTBEAT, sends RECHECK on the button, and decodes inbound (HEARTBEAT→liveness; KNOB_EVENT
+  logged). A floating **RE-CHECK pill** on the now-playing card: tap → RECHECK frame on IO17
+  (confirmed on serial) + optimistic "LISTENING…" for 12 s (confirmed on the panel). A tri-state
+  **listening dot** (grey unknown / green alive / red down) driven by heartbeat freshness — kept
+  *static* (repaints only on state change) to spare this whole-screen-per-write flicker-prone panel.
+  Touch confirmed intact after the IO18 reclaim.
+  - **v2 (deferred — needs Board 1 sending / visual tuning):** inbound KNOB_EVENT→LVGL toast,
+    HEARTBEAT→explicit "ear down" banner, the idle-screen "Listening for music…" cue, and a
+    flicker-checked animated breath on the dot. Pill hit-area sits low — nudge up if it bugs.
 - **Board 1 (WLED-MM):** `room_mic_uploader` gains a UART RX → immediate ingest on RECHECK
   (watchdog-safe HTTP, bypassing the RMS gate), emits HEARTBEAT, and later KNOB_EVENT when the
   knob C++ lands.
