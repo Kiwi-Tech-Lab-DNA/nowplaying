@@ -328,6 +328,15 @@ static volatile uint32_t g_ear_last_ms      = 0;      // millis() of the last in
 #define EAR_TIMEOUT_MS    3000    // ~3 missed 1 Hz heartbeats -> the ear (Board 1) is considered down
 #define RECHECK_OPTIM_MS  12000   // hold "LISTENING…" this long after a tap (a capture+recognize budget)
 
+// b2-13 v2 knob toast: the UART task records the latest inbound KNOB_EVENT here; the UI task
+// renders it (LVGL is single-threaded). g_knob_seq bumps per event so the UI task spots a new
+// one even if id/value/flags repeat (same knob turned twice the same way).
+static volatile uint32_t g_knob_seq   = 0;
+static volatile uint8_t  g_knob_id    = 0;   // 0=mode, 1=bright, 2=gain
+static volatile int16_t  g_knob_val   = 0;   // new accumulated level/position from Board 1
+static volatile uint8_t  g_knob_flags = 0;   // bit0 = press
+#define KNOB_TOAST_MS     1800    // hold the knob toast this long after the last event
+
 // The UART1 task: emit a ~1 Hz HEARTBEAT, send RECHECK on request, and decode inbound frames
 // (HEARTBEAT -> liveness; KNOB_EVENT -> logged in v1, toast lands with Board 1). vTaskDelay each
 // loop keeps core-0 IDLE fed (the watchdog trap that bit Board 1's ingest task).
@@ -343,8 +352,10 @@ static void uart_task(void *arg) {
           if (uart_parse_heartbeat(dec, &up)) g_ear_last_ms = millis();
         } else if (dec.type == UART_KNOB_EVENT) {
           uint8_t k, fl; int16_t v;
-          if (uart_parse_knob(dec, &k, &v, &fl))
-            Serial.printf("[uart] knob in: id=%d value=%d flags=0x%02X (toast in v2)\n", k, v, fl);
+          if (uart_parse_knob(dec, &k, &v, &fl)) {
+            g_knob_id = k; g_knob_val = v; g_knob_flags = fl; g_knob_seq++;
+            Serial.printf("[uart] knob in: id=%d value=%d flags=0x%02X\n", k, v, fl);
+          }
         }
       }
     }
@@ -427,6 +438,10 @@ static lv_obj_t *mini_prog_bar  = nullptr;   // thin progress bar (mirrors prog_
 static lv_obj_t *recheck_btn = nullptr;   // floating pill
 static lv_obj_t *recheck_dot = nullptr;   // listening indicator
 static lv_obj_t *recheck_lbl = nullptr;   // "RE-CHECK" / "LISTENING…"
+
+static lv_obj_t *knob_toast      = nullptr;   // b2-13 v2 floating knob toast (top layer)
+static lv_obj_t *knob_toast_name = nullptr;   // "BRIGHTNESS"
+static lv_obj_t *knob_toast_val  = nullptr;   // "24" / "press"
 
 // b2-06 idle mosaic widgets + state. The grid holds exactly MOSAIC_PER_PAGE cells; a
 // page just re-fills the same cells, so at most MOSAIC_PER_PAGE decoded tile buffers are
@@ -994,6 +1009,63 @@ static void recheck_ui_tick() {
   }
 }
 
+// b2-13 v2 knob toast. A floating card on the TOP layer so it overlays whatever card is up
+// (playing/idle/album) and survives screen swaps. lv_obj_create is non-clickable by default,
+// so it never steals a touch from the RE-CHECK pill below. Built once, hidden until an event.
+static void build_knob_toast() {
+  knob_toast = lv_obj_create(lv_layer_top());
+  lv_obj_set_size(knob_toast, 300, 100);
+  lv_obj_align(knob_toast, LV_ALIGN_TOP_MID, 0, 28);
+  lv_obj_set_style_bg_color(knob_toast, lv_color_hex(0x111418), 0);
+  lv_obj_set_style_bg_opa(knob_toast, LV_OPA_90, 0);
+  lv_obj_set_style_border_width(knob_toast, 2, 0);
+  lv_obj_set_style_border_color(knob_toast, lv_color_hex(0x5F5F66), 0);
+  lv_obj_set_style_radius(knob_toast, 16, 0);
+  lv_obj_set_style_pad_all(knob_toast, 8, 0);
+  lv_obj_clear_flag(knob_toast, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(knob_toast, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_flex_flow(knob_toast, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(knob_toast, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  knob_toast_name = lv_label_create(knob_toast);
+  lv_obj_set_style_text_font(knob_toast_name, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(knob_toast_name, lv_color_hex(0xFFFFFF), 0);
+  lv_label_set_text(knob_toast_name, "");
+
+  knob_toast_val = lv_label_create(knob_toast);
+  lv_obj_set_style_text_font(knob_toast_val, LV_FONT_DEFAULT, 0);   // montserrat_14
+  lv_obj_set_style_text_color(knob_toast_val, lv_color_hex(0x9AD1FF), 0);
+  lv_label_set_text(knob_toast_val, "");
+}
+
+// Per-tick (UI task): show the toast on a fresh KNOB_EVENT, auto-dismiss after KNOB_TOAST_MS.
+static void knob_toast_tick() {
+  if (!knob_toast) return;
+  static uint32_t last_seq = 0;
+  static uint32_t shown_at = 0;
+  uint32_t seq = g_knob_seq;
+  if (seq != last_seq) {
+    last_seq = seq;
+    uint8_t id = g_knob_id, fl = g_knob_flags; int16_t v = g_knob_val;
+    static const char *NAME[3] = {"MODE", "BRIGHTNESS", "GAIN"};
+    lv_label_set_text(knob_toast_name, id < 3 ? NAME[id] : "KNOB");
+    if (fl & 0x01) {
+      lv_label_set_text(knob_toast_val, "press");
+    } else {
+      char b[20];
+      snprintf(b, sizeof b, "level %d", (int)v);   // 0-based level from Board 1 (never negative)
+      lv_label_set_text(knob_toast_val, b);
+    }
+    lv_obj_clear_flag(knob_toast, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(knob_toast);
+    shown_at = millis();
+  }
+  if (shown_at && (millis() - shown_at >= KNOB_TOAST_MS)) {
+    shown_at = 0;
+    lv_obj_add_flag(knob_toast, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
 static void build_ui() {
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
@@ -1291,6 +1363,9 @@ static void build_ui() {
   lv_obj_set_style_pad_row(album_list, 2, 0);
   lv_obj_set_flex_flow(album_list, LV_FLEX_FLOW_COLUMN);
   lv_obj_add_flag(album_list, LV_OBJ_FLAG_HIDDEN);
+
+  // b2-13 v2: the knob toast lives on the top layer (overlays every card), built last.
+  build_knob_toast();
 }
 
 // Show exactly one card state; hide the others.
@@ -2201,6 +2276,7 @@ static void ui_task(void *arg) {
     ui_consume_album_cover(); // bind the album header art (b2-07)
     progress_render(false);   // advance the bar between polls (self-throttled to ~4 Hz)
     recheck_ui_tick();        // b2-13 reflect listening/ear state on the RE-CHECK pill (guarded)
+    knob_toast_tick();        // b2-13 v2 show/dismiss the inbound-knob toast (guarded)
     lv_timer_handler();
     // Consume a self-detected swipe (set in lv_touch_read_cb on release) AFTER the indev
     // read, so paging runs outside LVGL's input processing. Only page when the mosaic is
