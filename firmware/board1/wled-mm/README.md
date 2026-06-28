@@ -4,7 +4,13 @@
 on-chip LedFx-look DSP baked into `postProcessFFTResults()`. The live build reads it from
 `~/Code/WLED-MM/.pio/libdeps/board1/wled-audioreactive/audio_reactive.h` — a
 PlatformIO-managed dependency checkout that `pio pkg update`/a clean can **wipe**. This
-copy is the source of truth; re-apply it after any dep refresh.
+copy is the source of truth.
+
+The board1 build now **re-applies it automatically**: WLED-MM's
+`pio-scripts/patch_audioreactive.py` detects a stock libdeps copy (no `LFX_DSP`) on the
+appliance build and drops this file in before its three injectors run. So a `pio` clean
+just works — no manual step. It only copies when the libdeps copy is stock, so a local
+edit there survives until the next clean (back-port it here when you're done).
 
 ## What changed
 
@@ -14,12 +20,12 @@ Everything is behind `#define LFX_DSP 1` near the top of `postProcessFFTResults(
 **above its own slow rolling mean** (a beat = a bar rising over the baseline), with a
 fixed resting bottom row. All tuning is `LFX_*` macros at the top of the function.
 
-## Apply after a `pio` dep refresh
+## Vendored path override
 
-```bash
-cp ~/Code/nowplaying/firmware/board1/wled-mm/audio_reactive.h \
-   ~/Code/WLED-MM/.pio/libdeps/board1/wled-audioreactive/audio_reactive.h
-```
+The auto-copy derives the source path as `<WLED-MM>/../nowplaying/firmware/board1/wled-mm/
+audio_reactive.h` (the standard sibling layout). If your checkout differs, point the
+`NP_VENDORED_AUDIOREACTIVE` env var at this file. If stock is detected and the vendored
+file is missing, the build **fails loud** rather than silently shipping the plain GEQ look.
 
 ## Build + flash (COM/CH343 jack)
 

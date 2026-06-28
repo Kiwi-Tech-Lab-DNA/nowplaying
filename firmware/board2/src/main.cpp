@@ -336,6 +336,8 @@ static volatile uint8_t  g_knob_id    = 0;   // 0=mode, 1=bright, 2=gain
 static volatile int16_t  g_knob_val   = 0;   // new accumulated level/position from Board 1
 static volatile uint8_t  g_knob_flags = 0;   // bit0 = press
 #define KNOB_TOAST_MS     1800    // hold the knob toast this long after the last event
+#define MODE_LOOK_COUNT   7       // # of looks Board 1's mode knob cycles (6 Keybeat GIFs + Mountain)
+                                  // ponytail: mirrors Board 1's preset cycle; a drift only mis-labels, never crashes
 
 // The UART1 task: emit a ~1 Hz HEARTBEAT, send RECHECK on request, and decode inbound frames
 // (HEARTBEAT -> liveness; KNOB_EVENT -> logged in v1, toast lands with Board 1). vTaskDelay each
@@ -442,6 +444,13 @@ static lv_obj_t *recheck_lbl = nullptr;   // "RE-CHECK" / "LISTENING…"
 static lv_obj_t *knob_toast      = nullptr;   // b2-13 v2 floating knob toast (top layer)
 static lv_obj_t *knob_toast_name = nullptr;   // "BRIGHTNESS"
 static lv_obj_t *knob_toast_val  = nullptr;   // "24" / "press"
+
+// b2-13 v2 link-state cues. ear_banner: a top-layer "ear down" banner shown when the Board 1
+// heartbeat goes stale (earst==2). idle_listen: a floating "Listening for music…" pill on the
+// idle card so a blank-but-working device reads as listening, not dead. Both repaint only on a
+// real state change (the RGB panel flickers the whole FB on any write — same rule as the dot).
+static lv_obj_t *ear_banner  = nullptr;   // top-layer "ear down" banner
+static lv_obj_t *idle_listen = nullptr;   // floating "Listening…" pill on card_idle
 
 // b2-06 idle mosaic widgets + state. The grid holds exactly MOSAIC_PER_PAGE cells; a
 // page just re-fills the same cells, so at most MOSAIC_PER_PAGE decoded tile buffers are
@@ -929,6 +938,63 @@ static void mini_cover_refresh() {
   }
 }
 
+// b2-13 v2 idle "Listening for music…" pill, floating at the bottom of the idle card so a working
+// but empty device reads as listening, not dead. Compact + bottom-pinned so it sits below the
+// pagination dots. Mutually exclusive with the mini strip (mini = playing+RECENTLY; this = idle),
+// so they never collide. TAPPABLE: it's the idle screen's RE-CHECK affordance — a tap fires the
+// same recheck_btn_cb (RECHECK frame -> Board 1 re-ingests). recheck_ui_tick flips the copy to
+// "Checking for music…" during the optimistic window.
+static lv_obj_t *idle_listen_dot = nullptr;
+static lv_obj_t *idle_listen_lbl = nullptr;
+static void recheck_btn_cb(lv_event_t *e);   // shared RE-CHECK tap handler, defined below
+static void build_idle_listen(lv_obj_t *parent) {
+  idle_listen = lv_obj_create(parent);
+  lv_obj_set_height(idle_listen, LV_SIZE_CONTENT);
+  lv_obj_set_width(idle_listen, LV_SIZE_CONTENT);
+  lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_FLOATING);
+  lv_obj_align(idle_listen, LV_ALIGN_BOTTOM_MID, 0, -8);
+  lv_obj_set_style_bg_color(idle_listen, lv_color_hex(0x14181D), 0);
+  lv_obj_set_style_bg_opa(idle_listen, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(idle_listen, 2, 0);
+  lv_obj_set_style_border_color(idle_listen, lv_color_hex(0x2A3540), 0);
+  lv_obj_set_style_radius(idle_listen, 14, 0);
+  lv_obj_set_style_pad_hor(idle_listen, 16, 0);
+  lv_obj_set_style_pad_ver(idle_listen, 10, 0);
+  lv_obj_set_style_pad_column(idle_listen, 10, 0);
+  lv_obj_clear_flag(idle_listen, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_CLICKABLE);       // tap -> re-check (same as the playing pill)
+  lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_GESTURE_BUBBLE);  // a swipe still pages the mosaic
+  lv_obj_set_ext_click_area(idle_listen, 26);                // bottom-edge pill — extend the tap target
+  lv_obj_add_event_cb(idle_listen, recheck_btn_cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_flex_flow(idle_listen, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(idle_listen, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  idle_listen_dot = lv_obj_create(idle_listen);
+  lv_obj_set_size(idle_listen_dot, 12, 12);
+  lv_obj_set_style_radius(idle_listen_dot, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_border_width(idle_listen_dot, 0, 0);
+  lv_obj_set_style_bg_color(idle_listen_dot, lv_color_hex(0x9AD1FF), 0);   // accent (static — flicker rule)
+  lv_obj_clear_flag(idle_listen_dot, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(idle_listen_dot, LV_OBJ_FLAG_EVENT_BUBBLE);              // taps fall through to the pill
+
+  idle_listen_lbl = lv_label_create(idle_listen);
+  lv_obj_set_style_text_font(idle_listen_lbl, LV_FONT_DEFAULT, 0);
+  lv_obj_set_style_text_color(idle_listen_lbl, lv_color_hex(0x9AD1FF), 0);
+  lv_label_set_text(idle_listen_lbl, "Listening for music...");   // ASCII dots: montserrat_14 has no … glyph
+  lv_obj_add_flag(idle_listen_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
+}
+
+// Show/hide the idle listening pill. Guarded like the mini strip (no no-op invalidation).
+static void set_idle_listen_visible(bool vis) {
+  if (!idle_listen) return;
+  static int last = -1;
+  if ((int)vis == last) return;
+  last = vis;
+  if (vis) lv_obj_remove_flag(idle_listen, LV_OBJ_FLAG_HIDDEN);
+  else     lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_HIDDEN);
+}
+
 // Show/hide the mini strip. Guarded so it only touches LVGL on the actual flip (re-hiding an
 // already-hidden object every ~4 s poll would needlessly invalidate this flicker-prone RGB panel).
 static void set_mini_strip_visible(bool vis) {
@@ -967,6 +1033,7 @@ static void build_recheck_button(lv_obj_t *parent) {
   lv_obj_clear_flag(recheck_btn, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(recheck_btn, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_flag(recheck_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);   // a swipe still pages the mosaic underneath
+  lv_obj_set_ext_click_area(recheck_btn, 26);                 // taps graze ~26 px above the pill — extend the target
   lv_obj_add_event_cb(recheck_btn, recheck_btn_cb, LV_EVENT_CLICKED, NULL);
   lv_obj_set_flex_flow(recheck_btn, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(recheck_btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -986,6 +1053,8 @@ static void build_recheck_button(lv_obj_t *parent) {
   lv_obj_add_flag(recheck_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
 }
 
+static void ear_banner_set_down(bool down);   // defined with build_ear_banner, below
+
 // Per-tick (UI task): reflect the optimistic LISTENING… window and the heartbeat-derived ear state
 // on the button. Guarded — repaints only when the label or dot state actually changes (no per-tick
 // invalidation of this flicker-prone panel).
@@ -996,8 +1065,10 @@ static void recheck_ui_tick() {
   static int last_listening = -1;
   if ((int)listening != last_listening) {
     last_listening = listening;
-    lv_label_set_text(recheck_lbl, listening ? "LISTENING…" : "RE-CHECK");
+    lv_label_set_text(recheck_lbl, listening ? "LISTENING..." : "RE-CHECK");   // ASCII dots: built-in montserrat has no … glyph
     lv_obj_set_style_text_color(recheck_lbl, lv_color_hex(listening ? 0x9AD1FF : 0xE2E2E2), 0);
+    // The idle pill is the idle-screen RE-CHECK affordance — give it the same optimistic feedback.
+    if (idle_listen_lbl) lv_label_set_text(idle_listen_lbl, listening ? "Checking for music..." : "Listening for music...");
   }
   // 0 = unknown (never heard a heartbeat), 1 = alive (fresh), 2 = down (was heard, now stale).
   int earst = (g_ear_last_ms == 0) ? 0 : ((now - g_ear_last_ms < EAR_TIMEOUT_MS) ? 1 : 2);
@@ -1006,6 +1077,7 @@ static void recheck_ui_tick() {
     last_earst = earst;
     uint32_t c = (earst == 1) ? 0x6FE08A : (earst == 2) ? 0xE0524A : 0x6B7480;  // green / red / grey
     lv_obj_set_style_bg_color(recheck_dot, lv_color_hex(c), 0);
+    ear_banner_set_down(earst == 2);   // top-layer "ear offline" banner tracks the same state
   }
 }
 
@@ -1053,7 +1125,10 @@ static void knob_toast_tick() {
       lv_label_set_text(knob_toast_val, "press");
     } else {
       char b[20];
-      snprintf(b, sizeof b, "level %d", (int)v);   // 0-based level from Board 1 (never negative)
+      // MODE is a discrete look index (0-based from Board 1), not a magnitude — show "look N/total".
+      // bright/gain are 0-based levels (never negative).
+      if (id == 0) snprintf(b, sizeof b, "look %d/%d", (int)v + 1, MODE_LOOK_COUNT);
+      else         snprintf(b, sizeof b, "level %d", (int)v);
       lv_label_set_text(knob_toast_val, b);
     }
     lv_obj_clear_flag(knob_toast, LV_OBJ_FLAG_HIDDEN);
@@ -1064,6 +1139,38 @@ static void knob_toast_tick() {
     shown_at = 0;
     lv_obj_add_flag(knob_toast, LV_OBJ_FLAG_HIDDEN);
   }
+}
+
+// b2-13 v2 "ear down" banner. A top-layer pill (overlays every card) shown only when the Board 1
+// heartbeat goes stale. Built once, hidden until recheck_ui_tick flips it on earst==2. Non-clickable
+// (lv_obj_create default) so it never steals a touch. Knob toasts can't co-occur with it — knobs
+// ride the same UART as the heartbeat, so if the ear is down no knob events arrive.
+static void build_ear_banner() {
+  ear_banner = lv_obj_create(lv_layer_top());
+  lv_obj_set_size(ear_banner, 340, 64);
+  lv_obj_align(ear_banner, LV_ALIGN_TOP_MID, 0, 28);
+  lv_obj_set_style_bg_color(ear_banner, lv_color_hex(0x2A0F0E), 0);   // deep red wash
+  lv_obj_set_style_bg_opa(ear_banner, LV_OPA_90, 0);
+  lv_obj_set_style_border_width(ear_banner, 2, 0);
+  lv_obj_set_style_border_color(ear_banner, lv_color_hex(0xE0524A), 0);
+  lv_obj_set_style_radius(ear_banner, 16, 0);
+  lv_obj_set_style_pad_all(ear_banner, 8, 0);
+  lv_obj_clear_flag(ear_banner, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(ear_banner, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_flex_flow(ear_banner, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(ear_banner, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  lv_obj_t *lbl = lv_label_create(ear_banner);
+  lv_obj_set_style_text_font(lbl, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFC9C5), 0);
+  lv_label_set_text(lbl, LV_SYMBOL_WARNING "  Ear offline");
+}
+
+// Reflect ear liveness on the banner. Guarded by the caller (only called on an earst change).
+static void ear_banner_set_down(bool down) {
+  if (!ear_banner) return;
+  if (down) { lv_obj_clear_flag(ear_banner, LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(ear_banner); }
+  else      { lv_obj_add_flag(ear_banner, LV_OBJ_FLAG_HIDDEN); }
 }
 
 static void build_ui() {
@@ -1276,6 +1383,9 @@ static void build_ui() {
   // so it doesn't disturb the mosaic above). Hidden until apply_view shows it (playing + RECENTLY).
   build_mini_strip(card_idle);
 
+  // b2-13 v2 idle "Listening for music…" pill (shown by apply_view when idle, i.e. not playing).
+  build_idle_listen(card_idle);
+
   // --- setup placeholder (real onboarding is b2-10) ---
   card_setup = make_card(0x16140B);
   lv_obj_t *setup_lbl = lv_label_create(card_setup);
@@ -1364,8 +1474,9 @@ static void build_ui() {
   lv_obj_set_flex_flow(album_list, LV_FLEX_FLOW_COLUMN);
   lv_obj_add_flag(album_list, LV_OBJ_FLAG_HIDDEN);
 
-  // b2-13 v2: the knob toast lives on the top layer (overlays every card), built last.
+  // b2-13 v2: the knob toast + ear-down banner live on the top layer (overlay every card), built last.
   build_knob_toast();
+  build_ear_banner();
 }
 
 // Show exactly one card state; hide the others.
@@ -1507,6 +1618,9 @@ static void apply_view(const NowPlaying &np) {
   // (Pi's shows_now_strip = playing && VIEW_RECENT). card_idle is shown either because the user
   // tabbed to RECENTLY mid-song (playing -> strip) or because the server is idle (no strip).
   set_mini_strip_visible(want == card_idle && playing);
+  // The idle listening pill rides card_idle only when nothing is playing (idle stands alone). When a
+  // track plays and the user tabbed to RECENTLY the mini strip takes the bottom slot instead.
+  set_idle_listen_visible(want == card_idle && !playing);
   if (!g_album_open) show_card(want);
 }
 
