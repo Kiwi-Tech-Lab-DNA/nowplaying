@@ -2431,7 +2431,7 @@ void setup() {
   if (!gfx->begin()) {
     Serial.println("[b2-01] gfx->begin() FAILED");
   }
-  gfx->fillScreen(BLACK);
+  gfx->fillScreen(RGB565_BLACK);  // GFX 1.5.x: bare BLACK macro removed (core-3 bump)
 
   // Touch — probe first so we know the variant; only drive GT911 if it answers.
   touch_present = probe_touch_i2c();
