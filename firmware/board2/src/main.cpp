@@ -602,18 +602,23 @@ static volatile int8_t g_swipe_request = 0;            // -1 prev page, +1 next 
 
 static uint32_t lv_tick_cb(void) { return millis(); }
 
-// LVGL renders a full frame into one of the two driver framebuffers (FULL render mode,
-// rotation 0). px_map IS lcd_fb0 or lcd_fb1, so draw_bitmap does no memcpy — it cache-
-// syncs and re-points the DMA descriptors, swapping the scanned buffer tear-free at the
-// next VSYNC (CONFIG_LCD_RGB_RESTART_IN_VSYNC). That swap is the whole flicker fix.
+// DIRECT render mode, rotation 0: LVGL renders only the dirty areas into one of the two
+// driver framebuffers (px_map IS lcd_fb0/lcd_fb1) and keeps both fbs in sync across the
+// swap. It may call this once PER dirty rectangle, so only the LAST call per refresh swaps
+// — we hand the whole buffer to draw_bitmap (no memcpy: it cache-syncs + re-points the DMA
+// descriptors, swapping tear-free at the next VSYNC, CONFIG_LCD_RGB_RESTART_IN_VSYNC).
+// DIRECT writes far fewer PSRAM bytes per refresh than FULL (only dirty areas), which is the
+// flicker lever being tested here.
 static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
-  esp_lcd_panel_draw_bitmap(lcd_panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, px_map);
-  // Wait for the VSYNC that actually performs the swap before telling LVGL the buffer is
-  // free: the first take drains any stale give, the second blocks until the next VSYNC.
-  // Until then px_map's old front buffer is still on screen — releasing early lets LVGL
-  // draw the next full frame into it mid-scanout (tearing). This pacing is the swap's guard.
-  xSemaphoreTake(lcd_vsync_sem, 0);
-  xSemaphoreTake(lcd_vsync_sem, portMAX_DELAY);
+  if (lv_display_flush_is_last(disp)) {
+    esp_lcd_panel_draw_bitmap(lcd_panel, 0, 0, TFT_W, TFT_H, px_map);
+    // Wait for the VSYNC that performs the swap before telling LVGL the buffer is free: the
+    // first take drains any stale give, the second blocks until the next VSYNC. Until then
+    // the old front buffer is still on screen — releasing early lets LVGL draw into it mid-
+    // scanout (tearing). This pacing is the swap's guard.
+    xSemaphoreTake(lcd_vsync_sem, 0);
+    xSemaphoreTake(lcd_vsync_sem, portMAX_DELAY);
+  }
   lv_display_flush_ready(disp);
 }
 
@@ -2519,14 +2524,15 @@ void setup() {
   lv_init();
   lv_tick_set_cb(lv_tick_cb);
 
-  // FULL render mode with the two driver framebuffers as LVGL's draw buffers: LVGL renders
-  // the whole 800x480 frame into the back fb, flush swaps to it (zero-copy, tear-free at
-  // VSYNC — see lv_flush_cb). Whole-screen redraw per refresh is fine now that the swap no
-  // longer flickers; refreshes are still event-driven (the UI invalidates rarely).
+  // DIRECT render mode with the two driver framebuffers as LVGL's draw buffers: LVGL renders
+  // only the dirty areas into the back fb (keeping both fbs in sync across the swap), and the
+  // last flush per refresh swaps to it (zero-copy, tear-free at VSYNC — see lv_flush_cb).
+  // DIRECT writes far fewer PSRAM bytes/refresh than FULL — testing whether the leftover
+  // flicker is PSRAM-scanout contention from FULL's whole-screen redraw.
   const size_t fb_bytes = (size_t)TFT_W * TFT_H * 2;
   lv_disp = lv_display_create(TFT_W, TFT_H);   // native landscape, rotation 0 (default)
   lv_display_set_flush_cb(lv_disp, lv_flush_cb);
-  lv_display_set_buffers(lv_disp, lcd_fb0, lcd_fb1, fb_bytes, LV_DISPLAY_RENDER_MODE_FULL);
+  lv_display_set_buffers(lv_disp, lcd_fb0, lcd_fb1, fb_bytes, LV_DISPLAY_RENDER_MODE_DIRECT);
 
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
