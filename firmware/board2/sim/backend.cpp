@@ -138,6 +138,11 @@ static void handle_cover() {
 // Reconcile the visible mosaic page against g_np.recent. Cheap each tick; only fetches a
 // slot whose desired url changed (so a page swipe reloads promptly without polling /nowplaying).
 static void reconcile_tiles() {
+  // Mirror the device's service_mosaic gating (main.cpp): when the mosaic isn't the shown
+  // card the UI has freed/hidden the tile_img buffers, so forget the per-slot urls — else
+  // the dedup below thinks they're still loaded and never re-sends the art when the mosaic
+  // returns, leaving every tile a placeholder.
+  if (!g_show_mosaic) { for (int s = 0; s < MOSAIC_PER_PAGE; s++) g_slot_url[s].clear(); g_slot_page = -1; return; }
   int page = g_mosaic_page;
   if (page != g_slot_page) { g_slot_page = page; for (int s = 0; s < MOSAIC_PER_PAGE; s++) g_slot_url[s].clear(); }
   for (int s = 0; s < MOSAIC_PER_PAGE; s++) {

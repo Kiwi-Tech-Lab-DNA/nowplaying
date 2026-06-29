@@ -136,8 +136,11 @@
 #define ALBUM_COVER_MAX  180
 
 
-// b2-06 idle mosaic. The cloud's TILE Cloudinary transform serves ~160 px wide (w_160),
-// so decoding tiles at TILE_DISP_MAX=160 is a no-op downscale — they arrive pre-sized.
+// b2-06 idle mosaic. The cloud's TILE Cloudinary transform serves w_300 (NOT w_160) ON PURPOSE:
+// JPEGDEC only decodes correctly on a >=HALF-scale path (the full-scale path renders a corner-
+// only frame — same trap as the card, see cloud config/nowplaying.php). 300 > TILE_DISP_MAX(160)
+// so decode_cover picks shift=1 -> 150 px. Don't shrink the cloud tile to ~160: that drops it to
+// the full-scale path and breaks tiles on hardware. So source is half-scaled here, not pre-sized.
 // The mosaic shows ONE page at a time (4x2 landscape); paging re-fills the same widgets, so
 // the resident decoded set is bounded to MOSAIC_PER_PAGE buffers no matter how long recent[]
 // is — that's how PSRAM stays flat while you swipe a 90-tile history (b2-06 acceptance).

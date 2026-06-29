@@ -1033,7 +1033,7 @@ void build_ui() {
   lv_obj_set_style_bg_opa(mosaic_grid, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(mosaic_grid, 0, 0);
   lv_obj_set_style_pad_all(mosaic_grid, 0, 0);
-  lv_obj_set_style_pad_row(mosaic_grid, 18, 0);
+  lv_obj_set_style_pad_row(mosaic_grid, 12, 0);   // 2x150 tiles + gap must fit the grid's 317px (else rows clip, squaring the corners)
   lv_obj_clear_flag(mosaic_grid, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(mosaic_grid, LV_OBJ_FLAG_GESTURE_BUBBLE);   // pass swipes up to card_idle
   lv_obj_set_flex_flow(mosaic_grid, LV_FLEX_FLOW_ROW_WRAP);
