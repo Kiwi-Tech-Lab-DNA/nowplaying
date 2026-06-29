@@ -8,6 +8,36 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+// === Design tokens (firmware/board2/docs/ui-design-spec.md) ====================
+// Colors. Muted greys are NOT separate hexes — they're COL_TEXT at a reduced text
+// opacity (the spec's rgba(243,244,246,α)); see TXT_* below.
+#define COL_BG      0x0A0B0E   // screen background
+#define COL_TEXT    0xF3F4F6   // primary text
+#define COL_TITLE   0xFBFBFD   // brightest (now-playing / album titles)
+#define COL_ACCENT  0x6FC7E8   // oklch(0.76 0.145 230) ~ sky cyan
+                               // ponytail: one fixed accent. Per-album hue from the decoded
+                               // cover is the upgrade path — no struct field carries it.
+#define COL_AMBER   0xE9B765   // mic offline / ear-down banner
+#define COL_GREEN   0x5CC98C   // mic OK (oklch 0.78 0.13 150)
+#define COL_PANEL   0x14161B   // mini-strip / album rail wash
+#define COL_PH      0x171A1F   // placeholder square
+
+// Text opacities = the spec's rgba alphas over COL_TEXT.
+#define TXT_ELAPSED 179   // ~0.70
+#define TXT_ALBUM   118   // ~0.46
+#define TXT_FAINT   102   // ~0.40
+#define TXT_LEAST    87   // ~0.34
+
+// Type scale -> the 8 enabled Montserrat faces (platformio.ini / sim/lv_conf.h).
+#define F_TINY    &lv_font_montserrat_10   // mini-strip eyebrow(9), HEARD(10)
+#define F_EYEBROW &lv_font_montserrat_12   // "NOW PLAYING"(11), back-link(12)
+#define F_SMALL   &lv_font_montserrat_14   // clock / times / pill / banner(13)
+#define F_BODY    &lv_font_montserrat_16   // album / subtitle / track(15-16)
+#define F_TAB     &lv_font_montserrat_18   // tabs(18), mini track(17)
+#define F_H2      &lv_font_montserrat_24   // artist / album title / knob mode(24-25)
+#define F_H1      &lv_font_montserrat_32   // "Listening"(30)
+#define F_HERO    &lv_font_montserrat_44   // now-playing title(44)
+
 volatile bool     g_recheck_request  = false;  // UI button -> UART task sends a RECHECK frame
 volatile uint32_t g_recheck_optim_ms = 0;      // ui_millis() of the tap; drives the optimistic "LISTENING…"
 volatile uint32_t g_ear_last_ms      = 0;      // ui_millis() of the last inbound HEARTBEAT (0 = never heard)
@@ -28,6 +58,7 @@ volatile uint8_t  g_knob_flags = 0;   // bit0 = press
 static lv_obj_t *card_playing = nullptr;
 lv_obj_t *card_idle    = nullptr;
 static lv_obj_t *card_setup   = nullptr;
+static lv_obj_t *card_listening = nullptr;   // idle/Listening screen (NOW tab when nothing plays)
 static lv_obj_t *lbl_title = nullptr, *lbl_artist = nullptr, *lbl_album = nullptr;
 
 // b2-04 cover slot on the playing card: the decoded album art (cover_img) OR a
@@ -37,6 +68,15 @@ static lv_obj_t *lbl_title = nullptr, *lbl_artist = nullptr, *lbl_album = nullpt
 static lv_obj_t      *cover_img = nullptr, *cover_ph = nullptr;
 static lv_image_dsc_t cover_dsc;
 static uint16_t      *cur_cover_buf = nullptr;
+// Full-bleed blurred backdrop on the playing card (spec's blur(64px) backdrop). LVGL has no
+// gaussian blur, so we box-average the decoded cover down to a tiny BG_W×BG_H buffer and let the
+// anti-aliased image scaler upscale it to fill the screen — a tiny source reads as a soft blur.
+// Refreshed alongside the card cover in bind_cover. Static buffer (no alloc): BG_W*BG_H*2 bytes.
+#define BG_W 24
+#define BG_H 15
+static lv_obj_t      *cover_bg_img = nullptr;
+static uint16_t       bg_small[BG_W * BG_H];
+static lv_image_dsc_t bg_dsc;
 
 // b2-05 progress bar: an lv_bar with elapsed (left) / total (right) time labels on the
 // playing card. The bar advances every UI tick by interpolating LOCALLY between polls,
@@ -81,12 +121,10 @@ static lv_obj_t *knob_toast      = nullptr;   // b2-13 v2 floating knob toast (t
 static lv_obj_t *knob_toast_name = nullptr;   // "BRIGHTNESS"
 static lv_obj_t *knob_toast_val  = nullptr;   // "24" / "press"
 
-// b2-13 v2 link-state cues. ear_banner: a top-layer "ear down" banner shown when the Board 1
-// heartbeat goes stale (earst==2). idle_listen: a floating "Listening for music…" pill on the
-// idle card so a blank-but-working device reads as listening, not dead. Both repaint only on a
-// real state change (the RGB panel flickers the whole FB on any write — same rule as the dot).
+// b2-13 v2 link-state cue. ear_banner: a top-layer "ear down" banner shown when the Board 1
+// heartbeat goes stale (earst==2). Repaints only on a real state change (the RGB panel flickers
+// the whole FB on any write — same rule as the dot).
 static lv_obj_t *ear_banner  = nullptr;   // top-layer "ear down" banner
-static lv_obj_t *idle_listen = nullptr;   // floating "Listening…" pill on card_idle
 
 // b2-06 idle mosaic widgets + state. The grid holds exactly MOSAIC_PER_PAGE cells; a
 // page just re-fills the same cells, so at most MOSAIC_PER_PAGE decoded tile buffers are
@@ -123,6 +161,7 @@ static lv_obj_t      *album_cover_img   = nullptr;  // header album art (decoded
 static lv_obj_t      *album_cover_ph    = nullptr;  // header placeholder square
 static lv_obj_t      *lbl_album_title   = nullptr;  // album title (header)
 static lv_obj_t      *lbl_album_artist  = nullptr;  // album artist (header)
+static lv_obj_t      *lbl_album_meta    = nullptr;  // "{n} TRACKS · {dur}" under the artist
 static lv_obj_t      *album_list        = nullptr;  // scrollable tracklist container
 static lv_obj_t      *lbl_album_loading = nullptr;  // "Loading…" until the fetch lands
 static lv_obj_t      *lbl_album_unavail = nullptr;  // "Tracklist unavailable" (miss path)
@@ -139,12 +178,14 @@ volatile bool  g_album_open   = false;                 // album detail visible? 
 enum { VIEW_NOW = 0, VIEW_RECENT = 1 };
 volatile uint8_t g_user_view   = VIEW_NOW;   // tab selection; honoured only while playing
 volatile bool    g_show_mosaic = false;      // net task: load tiles whenever the mosaic shows
-// One header per card it sits on (the cards are separate full-screen panels): [0]=card_playing,
-// [1]=card_idle. style_tabs recolors both copies so the highlight stays in sync.
-static lv_obj_t *tab_now_cell[2] = {nullptr, nullptr};
-static lv_obj_t *tab_rec_cell[2] = {nullptr, nullptr};
-static lv_obj_t *tab_now_lbl[2]  = {nullptr, nullptr};
-static lv_obj_t *tab_rec_lbl[2]  = {nullptr, nullptr};
+// One header per card it sits on (separate full-screen panels): [0]=card_playing,
+// [1]=card_idle (Recently mosaic), [2]=card_listening. style_tabs recolors all copies in sync.
+#define TAB_HDRS 3
+static lv_obj_t *tab_now_cell[TAB_HDRS] = {nullptr};
+static lv_obj_t *tab_rec_cell[TAB_HDRS] = {nullptr};
+static lv_obj_t *tab_now_lbl[TAB_HDRS]  = {nullptr};
+static lv_obj_t *tab_rec_lbl[TAB_HDRS]  = {nullptr};
+static lv_obj_t *tab_status_dot[TAB_HDRS] = {nullptr};   // right-side mic/ear dot per header
 
 volatile int8_t g_swipe_request = 0;            // -1 prev page, +1 next page, 0 none
 
@@ -172,6 +213,49 @@ static lv_obj_t *card_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
   lv_obj_set_style_pad_top(l, pad_top, 0);
   lv_label_set_text(l, "");
   return l;
+}
+
+// A LEFT-aligned label (the redesign's now-playing / album text). opa is the spec's text
+// alpha over COL_TEXT (LV_OPA_COVER for full). Wraps at the parent width.
+static lv_obj_t *meta_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color,
+                            lv_opa_t opa, int pad_top) {
+  lv_obj_t *l = lv_label_create(parent);
+  lv_obj_set_style_text_font(l, font, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+  lv_obj_set_style_text_opa(l, opa, 0);
+  lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_LEFT, 0);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(l, LV_PCT(100));
+  lv_obj_set_style_pad_top(l, pad_top, 0);
+  lv_label_set_text(l, "");
+  return l;
+}
+
+// A small horizontal equalizer ornament (N accent bars) — the decorative "playing" cue
+// next to NOW PLAYING eyebrows and mini strips. Static bars (no animation): the RGB panel
+// flickers on every redraw, so an animated equalizer is a later flicker-checked step.
+static lv_obj_t *make_equalizer(lv_obj_t *parent, int bars, int bar_w, int gap,
+                                const int *heights, uint32_t color) {
+  lv_obj_t *row = lv_obj_create(parent);
+  lv_obj_set_size(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(row, 0, 0);
+  lv_obj_set_style_pad_all(row, 0, 0);
+  lv_obj_set_style_pad_column(row, gap, 0);
+  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(row, LV_OBJ_FLAG_EVENT_BUBBLE);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+  for (int i = 0; i < bars; i++) {
+    lv_obj_t *b = lv_obj_create(row);
+    lv_obj_set_size(b, bar_w, heights[i]);
+    lv_obj_set_style_bg_color(b, lv_color_hex(color), 0);
+    lv_obj_set_style_border_width(b, 0, 0);
+    lv_obj_set_style_radius(b, bar_w / 2, 0);
+    lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_EVENT_BUBBLE);
+  }
+  return row;
 }
 
 // ---------------------------------------------------------------------------
@@ -209,12 +293,14 @@ static void mosaic_apply_page() {
     }
   }
 
-  // Dots: show one per page, highlight the current. Hidden when a single page.
+  // Dots: show one per page, highlight the current as a wide pill. Hidden when a single page.
   for (int p = 0; p < MOSAIC_MAX_PAGES; p++) {
     if (!dot[p]) continue;
     if (p < ui_page_count && ui_page_count > 1) {
       lv_obj_remove_flag(dot[p], LV_OBJ_FLAG_HIDDEN);
-      lv_obj_set_style_bg_color(dot[p], lv_color_hex(p == page ? 0x9AD1FF : 0x3A434D), 0);
+      bool on = (p == page);
+      lv_obj_set_width(dot[p], on ? 18 : 5);                       // active = 18x5 pill, else 5x5
+      lv_obj_set_style_bg_opa(dot[p], on ? 217 : 72, 0);           // ~0.85 / ~0.28
     } else {
       lv_obj_add_flag(dot[p], LV_OBJ_FLAG_HIDDEN);
     }
@@ -311,6 +397,7 @@ static void back_tap_cb(lv_event_t *e) {
 static void album_show_loading() {
   if (lbl_album_title)  lv_label_set_text(lbl_album_title, "");
   if (lbl_album_artist) lv_label_set_text(lbl_album_artist, "");
+  if (lbl_album_meta)   lv_label_set_text(lbl_album_meta, "");
   if (album_list)        { lv_obj_clean(album_list); lv_obj_add_flag(album_list, LV_OBJ_FLAG_HIDDEN); }
   if (lbl_album_unavail) lv_obj_add_flag(lbl_album_unavail, LV_OBJ_FLAG_HIDDEN);
   if (lbl_album_loading) lv_obj_remove_flag(lbl_album_loading, LV_OBJ_FLAG_HIDDEN);
@@ -321,9 +408,8 @@ static void album_show_loading() {
   if (album_cover_ph)  lv_obj_remove_flag(album_cover_ph, LV_OBJ_FLAG_HIDDEN);
 }
 
-// b2-12 mini-strip dimensions. Thumb is a touch smaller than the Pi's 100 px so the strip
-// (cover + 6 px bar + bottom margin) clears the 3x3 mosaic above it on the 800-tall portrait.
-#define MINI_THUMB 84
+// b2-12 mini-strip cover thumbnail size (redesign: 44px, fits the 66px strip).
+#define MINI_THUMB 44
 
 // A tap anywhere on the mini strip flips to the full NOW PLAYING card — the Pi's in_strip
 // behaviour. Same swipe guard as the tabs (a page-swipe that grazes the strip mustn't tap).
@@ -334,72 +420,65 @@ static void mini_strip_cb(lv_event_t *e) {
   ui_logf("[mini] strip tap -> NOW PLAYING\n");
 }
 
-// Build the compact now-playing strip on card_idle: [cover | NOW PLAYING / title / artist] over
-// a thin progress bar. FLOATING so it's out of the mosaic's flex flow (no layout shift on the
-// grid) and pinned to the card bottom. Hidden until apply_view shows it (playing + RECENTLY view).
+// Build the compact now-playing strip on card_idle: [44px cover | NOW PLAYING eyebrow + "title —
+// artist" | 4-bar equalizer]. FLOATING so it's out of the mosaic's flex flow and pinned full-bleed
+// to the card bottom. Hidden until apply_view shows it (playing + RECENTLY view).
 static void build_mini_strip(lv_obj_t *parent) {
   mini_strip = lv_obj_create(parent);
   lv_obj_set_width(mini_strip, LV_PCT(100));
-  lv_obj_set_height(mini_strip, LV_SIZE_CONTENT);
+  lv_obj_set_height(mini_strip, 66);
   lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_FLOATING);          // ignored by the card's flex layout
-  lv_obj_align(mini_strip, LV_ALIGN_BOTTOM_MID, 0, 0);
-  lv_obj_set_style_bg_color(mini_strip, lv_color_hex(0x14181D), 0);
-  lv_obj_set_style_bg_opa(mini_strip, LV_OPA_COVER, 0);
-  lv_obj_set_style_border_width(mini_strip, 0, 0);
-  lv_obj_set_style_radius(mini_strip, 12, 0);
-  lv_obj_set_style_pad_all(mini_strip, 12, 0);
-  lv_obj_set_style_pad_row(mini_strip, 10, 0);
+  lv_obj_align(mini_strip, LV_ALIGN_BOTTOM_MID, 0, 78);       // +pad_bottom -> flush at the card's bottom edge
+  lv_obj_set_style_bg_color(mini_strip, lv_color_hex(COL_PANEL), 0);
+  lv_obj_set_style_bg_opa(mini_strip, 235, 0);
+  lv_obj_set_style_border_width(mini_strip, 1, 0);
+  lv_obj_set_style_border_side(mini_strip, LV_BORDER_SIDE_TOP, 0);
+  lv_obj_set_style_border_color(mini_strip, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_border_opa(mini_strip, 20, 0);
+  lv_obj_set_style_radius(mini_strip, 0, 0);
+  lv_obj_set_style_pad_ver(mini_strip, 11, 0);
+  lv_obj_set_style_pad_hor(mini_strip, 40, 0);
+  lv_obj_set_style_pad_column(mini_strip, 14, 0);
   lv_obj_clear_flag(mini_strip, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_GESTURE_BUBBLE);    // a swipe still pages the mosaic
   lv_obj_add_event_cb(mini_strip, mini_strip_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_set_flex_flow(mini_strip, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_flex_align(mini_strip, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+  lv_obj_set_flex_flow(mini_strip, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(mini_strip, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
   lv_obj_add_flag(mini_strip, LV_OBJ_FLAG_HIDDEN);
 
-  // Row: cover (img over placeholder, exactly one shown) + a text column.
-  lv_obj_t *row = lv_obj_create(mini_strip);
-  lv_obj_set_width(row, LV_PCT(100));
-  lv_obj_set_height(row, LV_SIZE_CONTENT);
-  lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(row, 0, 0);
-  lv_obj_set_style_pad_all(row, 0, 0);
-  lv_obj_set_style_pad_column(row, 14, 0);
-  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(row, LV_OBJ_FLAG_EVENT_BUBBLE);            // taps fall through to the strip
-  lv_obj_add_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
-  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-  mini_cover_img = lv_image_create(row);
+  mini_cover_img = lv_image_create(mini_strip);
   lv_obj_set_size(mini_cover_img, MINI_THUMB, MINI_THUMB);
   lv_image_set_inner_align(mini_cover_img, LV_IMAGE_ALIGN_COVER);   // scale the card-sized art down
+  lv_obj_set_style_radius(mini_cover_img, 6, 0);
+  lv_obj_set_style_clip_corner(mini_cover_img, true, 0);
   lv_obj_add_flag(mini_cover_img, LV_OBJ_FLAG_HIDDEN);
   lv_obj_add_flag(mini_cover_img, LV_OBJ_FLAG_EVENT_BUBBLE);
   lv_obj_add_flag(mini_cover_img, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
-  mini_cover_ph = lv_obj_create(row);
+  mini_cover_ph = lv_obj_create(mini_strip);
   lv_obj_set_size(mini_cover_ph, MINI_THUMB, MINI_THUMB);
-  lv_obj_set_style_bg_color(mini_cover_ph, lv_color_hex(0x1A2026), 0);
+  lv_obj_set_style_bg_color(mini_cover_ph, lv_color_hex(COL_PH), 0);
   lv_obj_set_style_border_width(mini_cover_ph, 0, 0);
-  lv_obj_set_style_radius(mini_cover_ph, 8, 0);
+  lv_obj_set_style_radius(mini_cover_ph, 6, 0);
   lv_obj_clear_flag(mini_cover_ph, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(mini_cover_ph, LV_OBJ_FLAG_EVENT_BUBBLE);
   lv_obj_add_flag(mini_cover_ph, LV_OBJ_FLAG_GESTURE_BUBBLE);
   lv_obj_t *mini_ph_icon = lv_label_create(mini_cover_ph);
-  lv_obj_set_style_text_font(mini_ph_icon, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(mini_ph_icon, lv_color_hex(0x3A434D), 0);
+  lv_obj_set_style_text_font(mini_ph_icon, F_BODY, 0);
+  lv_obj_set_style_text_color(mini_ph_icon, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(mini_ph_icon, TXT_LEAST, 0);
   lv_label_set_text(mini_ph_icon, LV_SYMBOL_AUDIO);
   lv_obj_center(mini_ph_icon);
 
-  // Text column (grows to fill the row width so the 1-line labels ellipsize cleanly).
-  lv_obj_t *txt = lv_obj_create(row);
+  // Text column (grows): eyebrow over a "title — artist" row.
+  lv_obj_t *txt = lv_obj_create(mini_strip);
   lv_obj_set_height(txt, LV_SIZE_CONTENT);
   lv_obj_set_flex_grow(txt, 1);
   lv_obj_set_style_bg_opa(txt, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(txt, 0, 0);
   lv_obj_set_style_pad_all(txt, 0, 0);
-  lv_obj_set_style_pad_row(txt, 2, 0);
+  lv_obj_set_style_pad_row(txt, 3, 0);
   lv_obj_clear_flag(txt, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(txt, LV_OBJ_FLAG_EVENT_BUBBLE);
   lv_obj_add_flag(txt, LV_OBJ_FLAG_GESTURE_BUBBLE);
@@ -407,37 +486,55 @@ static void build_mini_strip(lv_obj_t *parent) {
   lv_obj_set_flex_align(txt, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
   lv_obj_t *now_lbl = lv_label_create(txt);
-  lv_obj_set_style_text_font(now_lbl, LV_FONT_DEFAULT, 0);
-  lv_obj_set_style_text_color(now_lbl, lv_color_hex(0x9AD1FF), 0);
+  lv_obj_set_style_text_font(now_lbl, F_TINY, 0);
+  lv_obj_set_style_text_color(now_lbl, lv_color_hex(COL_ACCENT), 0);
+  lv_obj_set_style_text_letter_space(now_lbl, 2, 0);
   lv_label_set_text(now_lbl, "NOW PLAYING");
   lv_obj_add_flag(now_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-  mini_title = lv_label_create(txt);
-  lv_obj_set_width(mini_title, LV_PCT(100));
+  // "title — artist" on one line: title bright, then a muted em-dash + artist.
+  lv_obj_t *line = lv_obj_create(txt);
+  lv_obj_set_width(line, LV_PCT(100));
+  lv_obj_set_height(line, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(line, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(line, 0, 0);
+  lv_obj_set_style_pad_all(line, 0, 0);
+  lv_obj_set_style_pad_column(line, 7, 0);
+  lv_obj_clear_flag(line, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(line, LV_OBJ_FLAG_EVENT_BUBBLE);
+  lv_obj_add_flag(line, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_set_flex_flow(line, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(line, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+
+  mini_title = lv_label_create(line);
   lv_label_set_long_mode(mini_title, LV_LABEL_LONG_DOT);     // 1 line, ellipsized
-  lv_obj_set_style_text_font(mini_title, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(mini_title, lv_color_hex(0xF2F2F2), 0);
+  lv_obj_set_style_text_font(mini_title, F_TAB, 0);
+  lv_obj_set_style_text_color(mini_title, lv_color_hex(COL_TITLE), 0);
   lv_label_set_text(mini_title, "");
   lv_obj_add_flag(mini_title, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-  mini_artist = lv_label_create(txt);
-  lv_obj_set_width(mini_artist, LV_PCT(100));
+  lv_obj_t *dash = lv_label_create(line);
+  lv_obj_set_style_text_font(dash, F_TAB, 0);
+  lv_obj_set_style_text_color(dash, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(dash, 107, 0);
+  lv_label_set_text(dash, "-");
+  lv_obj_add_flag(dash, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+  mini_artist = lv_label_create(line);
   lv_label_set_long_mode(mini_artist, LV_LABEL_LONG_DOT);
-  lv_obj_set_style_text_color(mini_artist, lv_color_hex(0xC8CDD3), 0);
+  lv_obj_set_flex_grow(mini_artist, 1);
+  lv_obj_set_style_text_font(mini_artist, F_TAB, 0);
+  lv_obj_set_style_text_color(mini_artist, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(mini_artist, 107, 0);            // ~0.42
   lv_label_set_text(mini_artist, "");
   lv_obj_add_flag(mini_artist, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-  // Thin progress bar under the row — same look + value resolution as the card bar.
-  mini_prog_bar = lv_bar_create(mini_strip);
-  lv_obj_set_width(mini_prog_bar, LV_PCT(100));
-  lv_obj_set_height(mini_prog_bar, 6);
-  lv_bar_set_range(mini_prog_bar, 0, PROG_BAR_STEPS);
-  lv_bar_set_value(mini_prog_bar, 0, LV_ANIM_OFF);
-  lv_obj_set_style_radius(mini_prog_bar, 3, 0);
-  lv_obj_set_style_radius(mini_prog_bar, 3, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_color(mini_prog_bar, lv_color_hex(0x1A2026), 0);
-  lv_obj_set_style_bg_color(mini_prog_bar, lv_color_hex(0x9AD1FF), LV_PART_INDICATOR);
-  lv_obj_add_flag(mini_prog_bar, LV_OBJ_FLAG_EVENT_BUBBLE);
+  // Right: a 4-bar equalizer cue (decorative, static — flicker rule).
+  static const int eq4[] = {9, 16, 11, 18};
+  lv_obj_t *eq = make_equalizer(mini_strip, 4, 3, 4, eq4, COL_ACCENT);
+  lv_obj_add_flag(eq, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+  mini_prog_bar = nullptr;   // the redesign mini strip has no progress bar (progress_render guards on null)
 }
 
 // Mirror the card cover's current binding onto the mini strip (UI task). The mini image shares
@@ -458,61 +555,77 @@ static void mini_cover_refresh() {
   }
 }
 
-// b2-13 v2 idle "Listening for music…" pill, floating at the bottom of the idle card so a working
-// but empty device reads as listening, not dead. Compact + bottom-pinned so it sits below the
-// pagination dots. Mutually exclusive with the mini strip (mini = playing+RECENTLY; this = idle),
-// so they never collide. TAPPABLE: it's the idle screen's RE-CHECK affordance — a tap fires the
-// same recheck_btn_cb (RECHECK frame -> Board 1 re-ingests). recheck_ui_tick flips the copy to
-// "Checking for music…" during the optimistic window.
-static lv_obj_t *idle_listen_dot = nullptr;
-static lv_obj_t *idle_listen_lbl = nullptr;
 static void recheck_btn_cb(lv_event_t *e);   // shared RE-CHECK tap handler, defined below
-static void build_idle_listen(lv_obj_t *parent) {
-  idle_listen = lv_obj_create(parent);
-  lv_obj_set_height(idle_listen, LV_SIZE_CONTENT);
-  lv_obj_set_width(idle_listen, LV_SIZE_CONTENT);
-  lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_FLOATING);
-  lv_obj_align(idle_listen, LV_ALIGN_BOTTOM_MID, 0, -8);
-  lv_obj_set_style_bg_color(idle_listen, lv_color_hex(0x14181D), 0);
-  lv_obj_set_style_bg_opa(idle_listen, LV_OPA_COVER, 0);
-  lv_obj_set_style_border_width(idle_listen, 2, 0);
-  lv_obj_set_style_border_color(idle_listen, lv_color_hex(0x2A3540), 0);
-  lv_obj_set_style_radius(idle_listen, 14, 0);
-  lv_obj_set_style_pad_hor(idle_listen, 16, 0);
-  lv_obj_set_style_pad_ver(idle_listen, 10, 0);
-  lv_obj_set_style_pad_column(idle_listen, 10, 0);
-  lv_obj_clear_flag(idle_listen, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_CLICKABLE);       // tap -> re-check (same as the playing pill)
-  lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_GESTURE_BUBBLE);  // a swipe still pages the mosaic
-  lv_obj_set_ext_click_area(idle_listen, 26);                // bottom-edge pill — extend the tap target
-  lv_obj_add_event_cb(idle_listen, recheck_btn_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_set_flex_flow(idle_listen, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(idle_listen, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-  idle_listen_dot = lv_obj_create(idle_listen);
-  lv_obj_set_size(idle_listen_dot, 12, 12);
-  lv_obj_set_style_radius(idle_listen_dot, LV_RADIUS_CIRCLE, 0);
-  lv_obj_set_style_border_width(idle_listen_dot, 0, 0);
-  lv_obj_set_style_bg_color(idle_listen_dot, lv_color_hex(0x9AD1FF), 0);   // accent (static — flicker rule)
-  lv_obj_clear_flag(idle_listen_dot, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(idle_listen_dot, LV_OBJ_FLAG_EVENT_BUBBLE);              // taps fall through to the pill
+// The idle/Listening screen (card_listening): three concentric rings around a 4-bar equalizer,
+// then "Listening" + a subtitle. Shown under the NOW tab when nothing is playing (apply_view).
+// The whole card is the RE-CHECK affordance (a tap re-ingests) — the design shows no pill here.
+static void build_listening_card() {
+  card_listening = make_card(COL_BG);
+  lv_obj_set_style_pad_hor(card_listening, 40, 0);
+  lv_obj_set_style_pad_top(card_listening, 16, 0);
+  lv_obj_set_style_pad_bottom(card_listening, 0, 0);
+  lv_obj_set_flex_flow(card_listening, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(card_listening, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_add_flag(card_listening, LV_OBJ_FLAG_CLICKABLE);   // tap anywhere -> re-check
+  lv_obj_add_event_cb(card_listening, recheck_btn_cb, LV_EVENT_CLICKED, NULL);
+  build_tab_header(card_listening, 2);
 
-  idle_listen_lbl = lv_label_create(idle_listen);
-  lv_obj_set_style_text_font(idle_listen_lbl, LV_FONT_DEFAULT, 0);
-  lv_obj_set_style_text_color(idle_listen_lbl, lv_color_hex(0x9AD1FF), 0);
-  lv_label_set_text(idle_listen_lbl, "Listening for music...");   // ASCII dots: montserrat_14 has no … glyph
-  lv_obj_add_flag(idle_listen_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
-}
+  // Centered hero zone below the header.
+  lv_obj_t *zone = lv_obj_create(card_listening);
+  lv_obj_set_width(zone, LV_PCT(100));
+  lv_obj_set_flex_grow(zone, 1);
+  lv_obj_set_style_bg_opa(zone, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(zone, 0, 0);
+  lv_obj_set_style_pad_all(zone, 0, 0);
+  lv_obj_clear_flag(zone, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(zone, LV_OBJ_FLAG_EVENT_BUBBLE);
+  lv_obj_set_flex_flow(zone, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(zone, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-// Show/hide the idle listening pill. Guarded like the mini strip (no no-op invalidation).
-static void set_idle_listen_visible(bool vis) {
-  if (!idle_listen) return;
-  static int last = -1;
-  if ((int)vis == last) return;
-  last = vis;
-  if (vis) lv_obj_remove_flag(idle_listen, LV_OBJ_FLAG_HIDDEN);
-  else     lv_obj_add_flag(idle_listen, LV_OBJ_FLAG_HIDDEN);
+  // Ring + equalizer halo: a 140x140 box with 3 concentric ring circles (static; the spec's
+  // pulse animation is a later flicker-checked step) and a 4-bar equalizer centered on top.
+  lv_obj_t *halo = lv_obj_create(zone);
+  lv_obj_set_size(halo, 140, 140);
+  lv_obj_set_style_bg_opa(halo, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(halo, 0, 0);
+  lv_obj_set_style_pad_all(halo, 0, 0);
+  lv_obj_clear_flag(halo, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(halo, LV_OBJ_FLAG_EVENT_BUBBLE);
+  static const int ring_px[] = {140, 104, 70};
+  for (int r = 0; r < 3; r++) {
+    lv_obj_t *ring = lv_obj_create(halo);
+    lv_obj_set_size(ring, ring_px[r], ring_px[r]);
+    lv_obj_center(ring);
+    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(ring, 1, 0);
+    lv_obj_set_style_border_color(ring, lv_color_hex(0xADC2DD), 0);
+    lv_obj_set_style_border_opa(ring, 60 - r * 14, 0);   // outer rings fainter
+    lv_obj_clear_flag(ring, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ring, LV_OBJ_FLAG_EVENT_BUBBLE);
+  }
+  static const int eq4[] = {12, 22, 16, 26};
+  lv_obj_t *eq = make_equalizer(halo, 4, 5, 5, eq4, 0xADC2DD);
+  lv_obj_center(eq);
+
+  lv_obj_t *t = lv_label_create(zone);
+  lv_obj_set_style_text_font(t, F_H1, 0);
+  lv_obj_set_style_text_color(t, lv_color_hex(COL_TITLE), 0);
+  lv_obj_set_style_pad_top(t, 38, 0);
+  lv_label_set_text(t, "Listening");
+  lv_obj_add_flag(t, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+  lv_obj_t *sub = lv_label_create(zone);
+  lv_obj_set_width(sub, 360);
+  lv_obj_set_style_text_font(sub, F_BODY, 0);
+  lv_obj_set_style_text_color(sub, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(sub, TXT_ALBUM, 0);
+  lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_pad_top(sub, 10, 0);
+  lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
+  lv_label_set_text(sub, "Play something in the room - I'll recognise it and show what's on.");
+  lv_obj_add_flag(sub, LV_OBJ_FLAG_EVENT_BUBBLE);
 }
 
 // Show/hide the mini strip. Guarded so it only touches LVGL on the actual flip (re-hiding an
@@ -540,16 +653,18 @@ static void recheck_btn_cb(lv_event_t *e) {
 // bottom without disturbing the centered cover/title/progress column above it.
 static void build_recheck_button(lv_obj_t *parent) {
   recheck_btn = lv_obj_create(parent);
-  lv_obj_set_size(recheck_btn, 220, 56);
+  lv_obj_set_size(recheck_btn, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
   lv_obj_add_flag(recheck_btn, LV_OBJ_FLAG_FLOATING);
-  lv_obj_align(recheck_btn, LV_ALIGN_BOTTOM_MID, 0, -12);
-  lv_obj_set_style_bg_color(recheck_btn, lv_color_hex(0x1C1C1E), 0);
-  lv_obj_set_style_bg_opa(recheck_btn, LV_OPA_COVER, 0);
-  lv_obj_set_style_border_width(recheck_btn, 2, 0);
-  lv_obj_set_style_border_color(recheck_btn, lv_color_hex(0x5F5F66), 0);
-  lv_obj_set_style_radius(recheck_btn, 14, 0);
-  lv_obj_set_style_pad_all(recheck_btn, 0, 0);
-  lv_obj_set_style_pad_column(recheck_btn, 12, 0);
+  lv_obj_align(recheck_btn, LV_ALIGN_BOTTOM_MID, 0, -26);
+  lv_obj_set_style_bg_color(recheck_btn, lv_color_hex(0x12141A), 0);
+  lv_obj_set_style_bg_opa(recheck_btn, 184, 0);   // ~0.72 (spec's blur panel, sans blur)
+  lv_obj_set_style_border_width(recheck_btn, 1, 0);
+  lv_obj_set_style_border_color(recheck_btn, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_border_opa(recheck_btn, 28, 0);
+  lv_obj_set_style_radius(recheck_btn, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_pad_hor(recheck_btn, 22, 0);
+  lv_obj_set_style_pad_ver(recheck_btn, 11, 0);
+  lv_obj_set_style_pad_column(recheck_btn, 10, 0);
   lv_obj_clear_flag(recheck_btn, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(recheck_btn, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_flag(recheck_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);   // a swipe still pages the mosaic underneath
@@ -559,16 +674,17 @@ static void build_recheck_button(lv_obj_t *parent) {
   lv_obj_set_flex_align(recheck_btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
   recheck_dot = lv_obj_create(recheck_btn);
-  lv_obj_set_size(recheck_dot, 14, 14);
+  lv_obj_set_size(recheck_dot, 8, 8);
   lv_obj_set_style_radius(recheck_dot, LV_RADIUS_CIRCLE, 0);
   lv_obj_set_style_border_width(recheck_dot, 0, 0);
-  lv_obj_set_style_bg_color(recheck_dot, lv_color_hex(0x6B7480), 0);   // grey: unknown until first heartbeat
+  lv_obj_set_style_bg_color(recheck_dot, lv_color_hex(COL_ACCENT), 0);   // accent idle; heartbeat recolors it
   lv_obj_clear_flag(recheck_dot, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(recheck_dot, LV_OBJ_FLAG_EVENT_BUBBLE);              // taps fall through to the pill
+  lv_obj_add_flag(recheck_dot, LV_OBJ_FLAG_EVENT_BUBBLE);                // taps fall through to the pill
 
   recheck_lbl = lv_label_create(recheck_btn);
-  lv_obj_set_style_text_font(recheck_lbl, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(recheck_lbl, lv_color_hex(0xE2E2E2), 0);
+  lv_obj_set_style_text_font(recheck_lbl, F_SMALL, 0);
+  lv_obj_set_style_text_color(recheck_lbl, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_letter_space(recheck_lbl, 2, 0);   // ~0.16em
   lv_label_set_text(recheck_lbl, "RE-CHECK");
   lv_obj_add_flag(recheck_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
 }
@@ -586,17 +702,19 @@ void recheck_ui_tick() {
   if ((int)listening != last_listening) {
     last_listening = listening;
     lv_label_set_text(recheck_lbl, listening ? "LISTENING..." : "RE-CHECK");   // ASCII dots: built-in montserrat has no … glyph
-    lv_obj_set_style_text_color(recheck_lbl, lv_color_hex(listening ? 0x9AD1FF : 0xE2E2E2), 0);
-    // The idle pill is the idle-screen RE-CHECK affordance — give it the same optimistic feedback.
-    if (idle_listen_lbl) lv_label_set_text(idle_listen_lbl, listening ? "Checking for music..." : "Listening for music...");
+    lv_obj_set_style_text_color(recheck_lbl, lv_color_hex(listening ? COL_ACCENT : COL_TEXT), 0);
   }
   // 0 = unknown (never heard a heartbeat), 1 = alive (fresh), 2 = down (was heard, now stale).
   int earst = (g_ear_last_ms == 0) ? 0 : ((now - g_ear_last_ms < EAR_TIMEOUT_MS) ? 1 : 2);
   static int last_earst = -1;
   if (earst != last_earst) {
     last_earst = earst;
-    uint32_t c = (earst == 1) ? 0x6FE08A : (earst == 2) ? 0xE0524A : 0x6B7480;  // green / red / grey
-    lv_obj_set_style_bg_color(recheck_dot, lv_color_hex(c), 0);
+    uint32_t pill_c = (earst == 1) ? COL_GREEN : (earst == 2) ? 0xE0524A : 0x6B7480;  // green / red / grey
+    lv_obj_set_style_bg_color(recheck_dot, lv_color_hex(pill_c), 0);
+    // Header status dot: green ok / amber offline (spec); grey while unknown.
+    uint32_t hdr_c = (earst == 2) ? COL_AMBER : (earst == 1) ? COL_GREEN : 0x6B7480;
+    for (int i = 0; i < TAB_HDRS; i++)
+      if (tab_status_dot[i]) lv_obj_set_style_bg_color(tab_status_dot[i], lv_color_hex(hdr_c), 0);
     ear_banner_set_down(earst == 2);   // top-layer "ear offline" banner tracks the same state
   }
 }
@@ -606,27 +724,32 @@ void recheck_ui_tick() {
 // so it never steals a touch from the RE-CHECK pill below. Built once, hidden until an event.
 static void build_knob_toast() {
   knob_toast = lv_obj_create(lv_layer_top());
-  lv_obj_set_size(knob_toast, 300, 100);
-  lv_obj_align(knob_toast, LV_ALIGN_TOP_MID, 0, 28);
-  lv_obj_set_style_bg_color(knob_toast, lv_color_hex(0x111418), 0);
-  lv_obj_set_style_bg_opa(knob_toast, LV_OPA_90, 0);
-  lv_obj_set_style_border_width(knob_toast, 2, 0);
-  lv_obj_set_style_border_color(knob_toast, lv_color_hex(0x5F5F66), 0);
-  lv_obj_set_style_radius(knob_toast, 16, 0);
-  lv_obj_set_style_pad_all(knob_toast, 8, 0);
+  lv_obj_set_size(knob_toast, 320, LV_SIZE_CONTENT);
+  lv_obj_align(knob_toast, LV_ALIGN_BOTTOM_MID, 0, -30);
+  lv_obj_set_style_bg_color(knob_toast, lv_color_hex(0x14161C), 0);
+  lv_obj_set_style_bg_opa(knob_toast, 220, 0);   // ~0.86
+  lv_obj_set_style_border_width(knob_toast, 1, 0);
+  lv_obj_set_style_border_color(knob_toast, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_border_opa(knob_toast, 24, 0);
+  lv_obj_set_style_radius(knob_toast, 18, 0);
+  lv_obj_set_style_pad_ver(knob_toast, 18, 0);
+  lv_obj_set_style_pad_hor(knob_toast, 22, 0);
+  lv_obj_set_style_pad_row(knob_toast, 8, 0);
   lv_obj_clear_flag(knob_toast, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(knob_toast, LV_OBJ_FLAG_HIDDEN);
   lv_obj_set_flex_flow(knob_toast, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_flex_align(knob_toast, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_flex_align(knob_toast, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
-  knob_toast_name = lv_label_create(knob_toast);
-  lv_obj_set_style_text_font(knob_toast_name, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(knob_toast_name, lv_color_hex(0xFFFFFF), 0);
+  knob_toast_name = lv_label_create(knob_toast);   // small eyebrow label ("BRIGHTNESS")
+  lv_obj_set_style_text_font(knob_toast_name, F_EYEBROW, 0);
+  lv_obj_set_style_text_color(knob_toast_name, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(knob_toast_name, TXT_ELAPSED, 0);
+  lv_obj_set_style_text_letter_space(knob_toast_name, 2, 0);   // ~0.18em
   lv_label_set_text(knob_toast_name, "");
 
-  knob_toast_val = lv_label_create(knob_toast);
-  lv_obj_set_style_text_font(knob_toast_val, LV_FONT_DEFAULT, 0);   // montserrat_14
-  lv_obj_set_style_text_color(knob_toast_val, lv_color_hex(0x9AD1FF), 0);
+  knob_toast_val = lv_label_create(knob_toast);    // big value ("look 3/7", "level 24", "press")
+  lv_obj_set_style_text_font(knob_toast_val, F_H2, 0);
+  lv_obj_set_style_text_color(knob_toast_val, lv_color_hex(COL_TITLE), 0);
   lv_label_set_text(knob_toast_val, "");
 }
 
@@ -667,23 +790,31 @@ void knob_toast_tick() {
 // ride the same UART as the heartbeat, so if the ear is down no knob events arrive.
 static void build_ear_banner() {
   ear_banner = lv_obj_create(lv_layer_top());
-  lv_obj_set_size(ear_banner, 340, 64);
-  lv_obj_align(ear_banner, LV_ALIGN_TOP_MID, 0, 28);
-  lv_obj_set_style_bg_color(ear_banner, lv_color_hex(0x2A0F0E), 0);   // deep red wash
-  lv_obj_set_style_bg_opa(ear_banner, LV_OPA_90, 0);
-  lv_obj_set_style_border_width(ear_banner, 2, 0);
-  lv_obj_set_style_border_color(ear_banner, lv_color_hex(0xE0524A), 0);
-  lv_obj_set_style_radius(ear_banner, 16, 0);
+  lv_obj_set_size(ear_banner, LV_PCT(100), 42);          // full-width strip pinned to the top edge
+  lv_obj_align(ear_banner, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_set_style_bg_color(ear_banner, lv_color_hex(0x3C2C10), 0);   // amber wash
+  lv_obj_set_style_bg_opa(ear_banner, 240, 0);   // ~0.94
+  lv_obj_set_style_border_width(ear_banner, 1, 0);
+  lv_obj_set_style_border_side(ear_banner, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_border_color(ear_banner, lv_color_hex(COL_AMBER), 0);
+  lv_obj_set_style_border_opa(ear_banner, 140, 0);
+  lv_obj_set_style_radius(ear_banner, 0, 0);
   lv_obj_set_style_pad_all(ear_banner, 8, 0);
+  lv_obj_set_style_pad_column(ear_banner, 8, 0);
   lv_obj_clear_flag(ear_banner, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(ear_banner, LV_OBJ_FLAG_HIDDEN);
   lv_obj_set_flex_flow(ear_banner, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(ear_banner, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
+  lv_obj_t *eicon = lv_label_create(ear_banner);
+  lv_obj_set_style_text_font(eicon, F_SMALL, 0);
+  lv_obj_set_style_text_color(eicon, lv_color_hex(COL_AMBER), 0);
+  lv_label_set_text(eicon, LV_SYMBOL_MUTE);
+
   lv_obj_t *lbl = lv_label_create(ear_banner);
-  lv_obj_set_style_text_font(lbl, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFC9C5), 0);
-  lv_label_set_text(lbl, LV_SYMBOL_WARNING "  Ear offline");
+  lv_obj_set_style_text_font(lbl, F_SMALL, 0);
+  lv_obj_set_style_text_color(lbl, lv_color_hex(0xF3E4C4), 0);
+  lv_label_set_text(lbl, "Microphone offline - can't hear the room");
 }
 
 // Reflect ear liveness on the banner. Guarded by the caller (only called on an earst change).
@@ -696,53 +827,89 @@ static void ear_banner_set_down(bool down) {
 void build_ui() {
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
-  // --- playing: a top tab header, then cover art LEFT | title/artist/album/progress RIGHT ---
-  // Landscape (800x480): the cover and metadata sit side-by-side so a 300 px cover and the
-  // text both fit the short 480 height (a vertical stack would overflow).
-  card_playing = make_card(0x0B0E11);
+  // --- NOW PLAYING (hero) -------------------------------------------------------
+  // Full-bleed blurred cover backdrop + dark veil; over it the tab header, then a row:
+  // 340px cover LEFT | left-aligned eyebrow/title/artist/album/progress column RIGHT.
+  card_playing = make_card(COL_BG);
+  lv_obj_set_style_pad_all(card_playing, 0, 0);   // backdrop is full-bleed; inner content carries its own pads
   lv_obj_set_flex_flow(card_playing, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_flex_align(card_playing, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  build_tab_header(card_playing, 0);   // b2-09 NOW PLAYING | RECENTLY tabs, pinned at the top
 
-  // The card content lives in a grow container BELOW the header. It's a ROW: the cover slot
-  // on the left, a metadata COLUMN (title/artist/album/progress) on the right, both centered
-  // in the remaining height.
-  lv_obj_t *play_content = lv_obj_create(card_playing);
+  // Backdrop (floating, full-screen, created FIRST so it's behind everything). Shares the card
+  // cover's decoded buffer via cover_dsc; COVER-scaled to fill. Hidden until a cover binds.
+  cover_bg_img = lv_image_create(card_playing);
+  lv_obj_add_flag(cover_bg_img, LV_OBJ_FLAG_FLOATING);
+  lv_obj_set_size(cover_bg_img, LV_PCT(100), LV_PCT(100));
+  lv_obj_set_pos(cover_bg_img, 0, 0);
+  lv_image_set_inner_align(cover_bg_img, LV_IMAGE_ALIGN_COVER);
+  lv_image_set_antialias(cover_bg_img, true);   // smooth the tiny-source upscale into a blur
+  lv_obj_add_flag(cover_bg_img, LV_OBJ_FLAG_HIDDEN);
+
+  // Dark veil over the backdrop (spec gradient .55->.82; ponytail: flat veil for v1, the
+  // top->bottom gradient is later polish). Non-clickable so cover/pill taps pass through.
+  lv_obj_t *veil = lv_obj_create(card_playing);
+  lv_obj_add_flag(veil, LV_OBJ_FLAG_FLOATING);
+  lv_obj_set_size(veil, LV_PCT(100), LV_PCT(100));
+  lv_obj_set_pos(veil, 0, 0);
+  lv_obj_set_style_bg_color(veil, lv_color_hex(COL_BG), 0);
+  lv_obj_set_style_bg_opa(veil, 200, 0);   // ~0.78
+  lv_obj_set_style_border_width(veil, 0, 0);
+  lv_obj_set_style_radius(veil, 0, 0);
+  lv_obj_clear_flag(veil, LV_OBJ_FLAG_SCROLLABLE);
+
+  // Inner content wrapper (above the veil): the header + cover/meta row live here, carrying the
+  // 40px horizontal inset (card pad is 0 for the full-bleed backdrop).
+  lv_obj_t *play_inner = lv_obj_create(card_playing);
+  lv_obj_set_size(play_inner, LV_PCT(100), LV_PCT(100));
+  lv_obj_set_style_bg_opa(play_inner, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(play_inner, 0, 0);
+  lv_obj_set_style_pad_all(play_inner, 0, 0);
+  lv_obj_set_style_pad_hor(play_inner, 40, 0);
+  lv_obj_set_style_pad_top(play_inner, 16, 0);
+  lv_obj_clear_flag(play_inner, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow(play_inner, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(play_inner, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  build_tab_header(play_inner, 0);     // b2-09 NOW PLAYING | RECENTLY tabs, pinned at the top
+
+  // Cover + metadata row, centered in the remaining height.
+  lv_obj_t *play_content = lv_obj_create(play_inner);
   lv_obj_set_width(play_content, LV_PCT(100));
   lv_obj_set_flex_grow(play_content, 1);
   lv_obj_set_style_bg_opa(play_content, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(play_content, 0, 0);
   lv_obj_set_style_pad_all(play_content, 0, 0);
-  lv_obj_set_style_pad_column(play_content, 28, 0);   // gap between cover and metadata
+  lv_obj_set_style_pad_column(play_content, 40, 0);   // gap between cover and metadata
   lv_obj_clear_flag(play_content, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_flex_flow(play_content, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(play_content, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-  // Cover slot (b2-04), left. The image starts hidden (no art yet); the placeholder square
-  // shows until a cover decodes — so the card is never blank, even mid-fetch or on a failed
-  // cover. Exactly one of {cover_img, cover_ph} is visible, so the hidden one drops out of
-  // the row layout and the cover occupies a single left column.
+  // Cover slot (b2-04), left, 340x340. Image hidden until a cover decodes; placeholder shows
+  // meanwhile. Exactly one of {cover_img, cover_ph} is visible.
   cover_img = lv_image_create(play_content);
+  lv_obj_set_size(cover_img, 340, 340);
+  lv_image_set_inner_align(cover_img, LV_IMAGE_ALIGN_COVER);   // fill the 340 box at any decode size
+  lv_obj_set_style_radius(cover_img, 12, 0);
+  lv_obj_set_style_clip_corner(cover_img, true, 0);
   lv_obj_add_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
   lv_obj_add_flag(cover_img, LV_OBJ_FLAG_CLICKABLE);       // tap the art -> album detail (b2-07)
   lv_obj_add_event_cb(cover_img, cover_tap_cb, LV_EVENT_CLICKED, NULL);
 
   cover_ph = lv_obj_create(play_content);
-  lv_obj_set_size(cover_ph, 300, 300);
-  lv_obj_set_style_bg_color(cover_ph, lv_color_hex(0x1A2026), 0);
+  lv_obj_set_size(cover_ph, 340, 340);
+  lv_obj_set_style_bg_color(cover_ph, lv_color_hex(COL_PH), 0);
   lv_obj_set_style_border_width(cover_ph, 0, 0);
   lv_obj_set_style_radius(cover_ph, 12, 0);
   lv_obj_clear_flag(cover_ph, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(cover_ph, LV_OBJ_FLAG_CLICKABLE);        // tappable even before art decodes
   lv_obj_add_event_cb(cover_ph, cover_tap_cb, LV_EVENT_CLICKED, NULL);
   lv_obj_t *ph_icon = lv_label_create(cover_ph);
-  lv_obj_set_style_text_font(ph_icon, &lv_font_montserrat_40, 0);
-  lv_obj_set_style_text_color(ph_icon, lv_color_hex(0x3A434D), 0);
+  lv_obj_set_style_text_font(ph_icon, F_H1, 0);
+  lv_obj_set_style_text_color(ph_icon, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(ph_icon, TXT_LEAST, 0);
   lv_label_set_text(ph_icon, LV_SYMBOL_AUDIO);
   lv_obj_center(ph_icon);
 
-  // Metadata column (right): title / artist / album / progress, stacked, filling the width
-  // left of the cover.
+  // Metadata column (right): eyebrow / title / artist / album / progress, left-aligned.
   lv_obj_t *meta_col = lv_obj_create(play_content);
   lv_obj_set_height(meta_col, LV_PCT(100));
   lv_obj_set_flex_grow(meta_col, 1);
@@ -751,40 +918,59 @@ void build_ui() {
   lv_obj_set_style_pad_all(meta_col, 0, 0);
   lv_obj_clear_flag(meta_col, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_flex_flow(meta_col, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_flex_align(meta_col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_flex_align(meta_col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
-  lbl_title  = card_label(meta_col, &lv_font_montserrat_40, 0xF2F2F2, 0);
-  lbl_artist = card_label(meta_col, &lv_font_montserrat_28, 0x9AD1FF, 14);
-  lbl_album  = card_label(meta_col, LV_FONT_DEFAULT,        0x6B7480, 6);
+  // Eyebrow: 3-bar equalizer + "NOW PLAYING".
+  lv_obj_t *eyebrow = lv_obj_create(meta_col);
+  lv_obj_set_size(eyebrow, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(eyebrow, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(eyebrow, 0, 0);
+  lv_obj_set_style_pad_all(eyebrow, 0, 0);
+  lv_obj_set_style_pad_column(eyebrow, 8, 0);
+  lv_obj_clear_flag(eyebrow, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow(eyebrow, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(eyebrow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  static const int eq3[] = {8, 14, 10};
+  make_equalizer(eyebrow, 3, 3, 3, eq3, COL_ACCENT);
+  lv_obj_t *eyebrow_lbl = lv_label_create(eyebrow);
+  lv_obj_set_style_text_font(eyebrow_lbl, F_EYEBROW, 0);
+  lv_obj_set_style_text_color(eyebrow_lbl, lv_color_hex(COL_ACCENT), 0);
+  lv_obj_set_style_text_letter_space(eyebrow_lbl, 3, 0);   // ~0.22em
+  lv_label_set_text(eyebrow_lbl, "NOW PLAYING");
 
-  // --- progress bar + elapsed/total time (b2-05) -----------------------------
-  // A transparent column: a thin lv_bar on top, then a full-width row with the
-  // elapsed time pinned left and the total pinned right (target visual design).
+  lbl_title  = meta_label(meta_col, F_HERO, COL_TITLE,  LV_OPA_COVER, 10);
+  lv_obj_set_style_text_line_space(lbl_title, 0, 0);   // 44/1.04 tight
+  lbl_artist = meta_label(meta_col, F_H2,   COL_ACCENT, LV_OPA_COVER, 12);
+  lbl_album  = meta_label(meta_col, F_BODY, COL_TEXT,   TXT_ALBUM,    5);
+
+  // --- progress bar + elapsed/-remaining time (b2-05) ------------------------
   lv_obj_t *prog_box = lv_obj_create(meta_col);
   lv_obj_set_width(prog_box, LV_PCT(100));
+  lv_obj_set_style_max_width(prog_box, 380, 0);
   lv_obj_set_height(prog_box, LV_SIZE_CONTENT);
   lv_obj_set_style_bg_opa(prog_box, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(prog_box, 0, 0);
   lv_obj_set_style_pad_all(prog_box, 0, 0);
-  lv_obj_set_style_pad_top(prog_box, 22, 0);
+  lv_obj_set_style_pad_top(prog_box, 30, 0);
   lv_obj_clear_flag(prog_box, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_flex_flow(prog_box, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_flex_align(prog_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_flex_align(prog_box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
   prog_bar = lv_bar_create(prog_box);
   lv_obj_set_width(prog_bar, LV_PCT(100));
-  lv_obj_set_height(prog_bar, 6);
-  // Range == the bar's pixel width (~432 px on the 480-wide card). Matching the value
-  // resolution to pixels means lv_bar_set_value only changes — and only flushes — when the
-  // indicator actually moves a pixel (~1.3x/s for a 5-min track), instead of ~4x/s with a
-  // 0..1000 range. On this RGB panel every framebuffer write flickers the whole screen
-  // (LCD DMA vs PSRAM contention), so fewer no-op-looking redraws == far less flicker.
+  lv_obj_set_height(prog_bar, 5);
+  // Range == the bar's pixel width: lv_bar_set_value only changes (and only flushes) when the
+  // indicator moves a whole pixel (~1.3x/s), instead of ~4x/s with a 0..1000 range — fewer
+  // whole-screen flushes on this flicker-prone RGB panel. (b2-05 rationale, unchanged.)
   lv_bar_set_range(prog_bar, 0, PROG_BAR_STEPS);
   lv_bar_set_value(prog_bar, 0, LV_ANIM_OFF);
   lv_obj_set_style_radius(prog_bar, 3, 0);
   lv_obj_set_style_radius(prog_bar, 3, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_color(prog_bar, lv_color_hex(0x1A2026), 0);                    // track
-  lv_obj_set_style_bg_color(prog_bar, lv_color_hex(0x9AD1FF), LV_PART_INDICATOR);    // fill (accent)
+  lv_obj_set_style_bg_color(prog_bar, lv_color_hex(0xFFFFFF), 0);                 // track
+  lv_obj_set_style_bg_opa(prog_bar, 33, 0);                                       // ~0.13
+  lv_obj_set_style_bg_color(prog_bar, lv_color_hex(COL_ACCENT), LV_PART_INDICATOR);
+  // ponytail: no slider knob on the fill end (spec's 13px white dot) — lv_bar has none and a
+  // slider would change the set_value path. Add when the bare fill reads as unfinished.
 
   lv_obj_t *time_row = lv_obj_create(prog_box);
   lv_obj_set_width(time_row, LV_PCT(100));
@@ -792,26 +978,27 @@ void build_ui() {
   lv_obj_set_style_bg_opa(time_row, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(time_row, 0, 0);
   lv_obj_set_style_pad_all(time_row, 0, 0);
-  lv_obj_set_style_pad_top(time_row, 6, 0);
+  lv_obj_set_style_pad_top(time_row, 9, 0);
   lv_obj_clear_flag(time_row, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_flex_flow(time_row, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(time_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-  // Fixed-width, edge-aligned time labels. The width is FIXED (not content-sized) on
-  // purpose: the elapsed text changes width every second (proportional-font digits), and
-  // a content-sized label would re-run the flex layout each tick — that reflow propagates
-  // up to the center-aligned card column and visibly jitters the cover/title. A fixed
-  // width pins the geometry so a text change only repaints the label itself.
+  // Fixed-width edge-aligned time labels (fixed so the per-second width change doesn't reflow
+  // the column — b2-05 jitter fix). Elapsed left (.70), -remaining right (.40).
   lbl_elapsed = lv_label_create(time_row);
   lv_obj_set_width(lbl_elapsed, 84);
+  lv_obj_set_style_text_font(lbl_elapsed, F_SMALL, 0);
   lv_obj_set_style_text_align(lbl_elapsed, LV_TEXT_ALIGN_LEFT, 0);
-  lv_obj_set_style_text_color(lbl_elapsed, lv_color_hex(0x9AD1FF), 0);
+  lv_obj_set_style_text_color(lbl_elapsed, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(lbl_elapsed, TXT_ELAPSED, 0);
   lv_label_set_text(lbl_elapsed, "0:00");
 
   lbl_total = lv_label_create(time_row);
   lv_obj_set_width(lbl_total, 84);
+  lv_obj_set_style_text_font(lbl_total, F_SMALL, 0);
   lv_obj_set_style_text_align(lbl_total, LV_TEXT_ALIGN_RIGHT, 0);
-  lv_obj_set_style_text_color(lbl_total, lv_color_hex(0x6B7480), 0);
+  lv_obj_set_style_text_color(lbl_total, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(lbl_total, TXT_FAINT, 0);
   lv_label_set_text(lbl_total, "--:--");
 
   // b2-13 RE-CHECK / listening pill, floating at the bottom of the now-playing card.
@@ -822,7 +1009,10 @@ void build_ui() {
   // dot row. Tiles are cover-only (the contract gives recent[] as {id, cover_url}); tap
   // -> album detail (b2-07). Paging is snap (swipe / dot tap), not free scroll, to keep
   // the RGB-panel tearing (b2-11) to one flick per page.
-  card_idle = make_card(0x0B0E11);
+  card_idle = make_card(COL_BG);
+  lv_obj_set_style_pad_hor(card_idle, 40, 0);
+  lv_obj_set_style_pad_top(card_idle, 16, 0);
+  lv_obj_set_style_pad_bottom(card_idle, 78, 0);   // reserve the bottom for the floating mini strip (66px)
   lv_obj_set_flex_flow(card_idle, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_flex_align(card_idle, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
@@ -830,19 +1020,20 @@ void build_ui() {
 
   // Empty state (recent_count == 0) — hidden unless there's nothing to show.
   mosaic_empty = lv_label_create(card_idle);
-  lv_obj_set_style_text_font(mosaic_empty, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(mosaic_empty, lv_color_hex(0x6B7480), 0);
+  lv_obj_set_style_text_font(mosaic_empty, F_BODY, 0);
+  lv_obj_set_style_text_color(mosaic_empty, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(mosaic_empty, TXT_ALBUM, 0);
   lv_label_set_text(mosaic_empty, LV_SYMBOL_AUDIO "  Nothing played yet");
   lv_obj_add_flag(mosaic_empty, LV_OBJ_FLAG_HIDDEN);
 
-  // The tile grid: flex-wrap so 3 fit per row, space-evenly across the card width.
+  // The tile grid: flex-wrap so a row of 4 fits, space-evenly across the card width.
   mosaic_grid = lv_obj_create(card_idle);
   lv_obj_set_width(mosaic_grid, LV_PCT(100));
-  lv_obj_set_height(mosaic_grid, LV_SIZE_CONTENT);
+  lv_obj_set_flex_grow(mosaic_grid, 1);
   lv_obj_set_style_bg_opa(mosaic_grid, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(mosaic_grid, 0, 0);
   lv_obj_set_style_pad_all(mosaic_grid, 0, 0);
-  lv_obj_set_style_pad_row(mosaic_grid, 12, 0);
+  lv_obj_set_style_pad_row(mosaic_grid, 18, 0);
   lv_obj_clear_flag(mosaic_grid, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(mosaic_grid, LV_OBJ_FLAG_GESTURE_BUBBLE);   // pass swipes up to card_idle
   lv_obj_set_flex_flow(mosaic_grid, LV_FLEX_FLOW_ROW_WRAP);
@@ -857,9 +1048,10 @@ void build_ui() {
     // Each cell is a clickable rounded square (the placeholder look) that clips its art.
     lv_obj_t *cell = lv_obj_create(mosaic_grid);
     lv_obj_set_size(cell, TILE_PX, TILE_PX);
-    lv_obj_set_style_bg_color(cell, lv_color_hex(0x1A2026), 0);
+    lv_obj_set_style_bg_color(cell, lv_color_hex(COL_PH), 0);
     lv_obj_set_style_border_width(cell, 0, 0);
     lv_obj_set_style_radius(cell, 10, 0);
+    lv_obj_set_style_clip_corner(cell, true, 0);
     lv_obj_set_style_pad_all(cell, 0, 0);
     lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
@@ -868,8 +1060,9 @@ void build_ui() {
     lv_obj_add_event_cb(cell, tile_tap_cb, LV_EVENT_CLICKED, (void *)(intptr_t)slot);
 
     lv_obj_t *g = lv_label_create(cell);                 // ♪ placeholder glyph
-    lv_obj_set_style_text_font(g, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(g, lv_color_hex(0x3A434D), 0);
+    lv_obj_set_style_text_font(g, F_H1, 0);
+    lv_obj_set_style_text_color(g, lv_color_hex(COL_TEXT), 0);
+    lv_obj_set_style_text_opa(g, TXT_LEAST, 0);
     lv_label_set_text(g, LV_SYMBOL_AUDIO);
     lv_obj_center(g);
     lv_obj_add_flag(g, LV_OBJ_FLAG_EVENT_BUBBLE);        // taps fall through to the cell
@@ -892,18 +1085,19 @@ void build_ui() {
   lv_obj_set_style_bg_opa(mosaic_dots, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(mosaic_dots, 0, 0);
   lv_obj_set_style_pad_all(mosaic_dots, 0, 0);
-  lv_obj_set_style_pad_top(mosaic_dots, 28, 0);
-  lv_obj_set_style_pad_column(mosaic_dots, 28, 0);
+  lv_obj_set_style_pad_top(mosaic_dots, 18, 0);
+  lv_obj_set_style_pad_column(mosaic_dots, 7, 0);
   lv_obj_clear_flag(mosaic_dots, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(mosaic_dots, LV_OBJ_FLAG_GESTURE_BUBBLE);   // pass swipes up to card_idle
   lv_obj_set_flex_flow(mosaic_dots, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(mosaic_dots, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
   for (int p = 0; p < MOSAIC_MAX_PAGES; p++) {
     dot[p] = lv_obj_create(mosaic_dots);
-    lv_obj_set_size(dot[p], 14, 14);
-    lv_obj_set_style_radius(dot[p], 7, 0);
+    lv_obj_set_size(dot[p], 5, 5);                            // inactive 5x5; active grows to a pill (mosaic_apply_page)
+    lv_obj_set_style_radius(dot[p], 3, 0);
     lv_obj_set_style_border_width(dot[p], 0, 0);
-    lv_obj_set_style_bg_color(dot[p], lv_color_hex(0x3A434D), 0);
+    lv_obj_set_style_bg_color(dot[p], lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(dot[p], 72, 0);                   // ~0.28 inactive
     lv_obj_clear_flag(dot[p], LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(dot[p], LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(dot[p], LV_OBJ_FLAG_GESTURE_BUBBLE);
@@ -920,94 +1114,120 @@ void build_ui() {
   // so it doesn't disturb the mosaic above). Hidden until apply_view shows it (playing + RECENTLY).
   build_mini_strip(card_idle);
 
-  // b2-13 v2 idle "Listening for music…" pill (shown by apply_view when idle, i.e. not playing).
-  build_idle_listen(card_idle);
+  // --- idle/Listening screen (NOW tab when nothing plays) ---
+  build_listening_card();
 
   // --- setup placeholder (real onboarding is b2-10) ---
-  card_setup = make_card(0x16140B);
+  card_setup = make_card(COL_BG);
   lv_obj_t *setup_lbl = lv_label_create(card_setup);
-  lv_obj_set_style_text_font(setup_lbl, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(setup_lbl, lv_color_hex(0xE6C200), 0);
+  lv_obj_set_style_text_font(setup_lbl, F_H2, 0);
+  lv_obj_set_style_text_color(setup_lbl, lv_color_hex(COL_AMBER), 0);
   lv_label_set_text(setup_lbl, LV_SYMBOL_SETTINGS "  Setup");
   lv_obj_center(setup_lbl);
 
-  // --- album detail (b2-07): ‹ back | cover + title/artist header | scrollable tracklist ---
-  // Navigation-driven (a tap opens it), not state-driven — see g_album_open. Column layout:
-  // a top bar with the back button, a small album cover, the title/artist, then the tracklist
-  // (or "Tracklist unavailable" on a miss, "Loading…" until the fetch lands).
-  card_album = make_card(0x0B0E11);
-  lv_obj_set_flex_flow(card_album, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_flex_align(card_album, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  // --- album detail (b2-07): two columns. LEFT 300px = back-link + cover + title/artist/meta;
+  // RIGHT = scrollable tracklist (or "Tracklist unavailable" / "Loading…"). Navigation-driven
+  // (a tap opens it), not state-driven — see g_album_open.
+  card_album = make_card(COL_BG);
+  lv_obj_set_style_pad_all(card_album, 0, 0);
+  lv_obj_set_flex_flow(card_album, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(card_album, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
-  // Top bar: the ‹ back button, left-aligned. A real tap target (taps are calibrated/reliable
-  // on this panel — see the dot-tap rationale); a right-swipe is the bonus path (ui_task).
-  lv_obj_t *album_bar = lv_obj_create(card_album);
-  lv_obj_set_width(album_bar, LV_PCT(100));
-  lv_obj_set_height(album_bar, LV_SIZE_CONTENT);
-  lv_obj_set_style_bg_opa(album_bar, LV_OPA_TRANSP, 0);
-  lv_obj_set_style_border_width(album_bar, 0, 0);
-  lv_obj_set_style_pad_all(album_bar, 0, 0);
-  lv_obj_set_style_pad_bottom(album_bar, 10, 0);
-  lv_obj_clear_flag(album_bar, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_flex_flow(album_bar, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(album_bar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  // Left rail (300px): faint wash + 1px right border.
+  lv_obj_t *album_left = lv_obj_create(card_album);
+  lv_obj_set_size(album_left, 300, LV_PCT(100));
+  lv_obj_set_style_bg_color(album_left, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_bg_opa(album_left, 4, 0);                  // ~0.015
+  lv_obj_set_style_border_width(album_left, 1, 0);
+  lv_obj_set_style_border_side(album_left, LV_BORDER_SIDE_RIGHT, 0);
+  lv_obj_set_style_border_color(album_left, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_border_opa(album_left, 16, 0);
+  lv_obj_set_style_radius(album_left, 0, 0);
+  lv_obj_set_style_pad_all(album_left, 26, 0);
+  lv_obj_clear_flag(album_left, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow(album_left, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(album_left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
-  lv_obj_t *back_btn = lv_button_create(album_bar);
-  lv_obj_set_style_bg_color(back_btn, lv_color_hex(0x1A2026), 0);
-  lv_obj_set_style_radius(back_btn, 8, 0);
-  lv_obj_set_style_pad_hor(back_btn, 16, 0);
-  lv_obj_set_style_pad_ver(back_btn, 10, 0);
-  lv_obj_set_ext_click_area(back_btn, 12);
+  // Back-link: chevron + "RECENTLY PLAYED" eyebrow (the whole row taps back).
+  lv_obj_t *back_btn = lv_obj_create(album_left);
+  lv_obj_set_size(back_btn, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(back_btn, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(back_btn, 0, 0);
+  lv_obj_set_style_pad_all(back_btn, 0, 0);
+  lv_obj_set_style_pad_column(back_btn, 6, 0);
+  lv_obj_clear_flag(back_btn, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(back_btn, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_flag(back_btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_set_ext_click_area(back_btn, 16);
   lv_obj_add_event_cb(back_btn, back_tap_cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_set_flex_flow(back_btn, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(back_btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
   lv_obj_t *back_lbl = lv_label_create(back_btn);
-  lv_obj_set_style_text_font(back_lbl, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(back_lbl, lv_color_hex(0x9AD1FF), 0);
-  lv_label_set_text(back_lbl, LV_SYMBOL_LEFT "  Back");
+  lv_obj_set_style_text_font(back_lbl, F_EYEBROW, 0);
+  lv_obj_set_style_text_color(back_lbl, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(back_lbl, TXT_ALBUM, 0);
+  lv_obj_set_style_text_letter_space(back_lbl, 2, 0);
+  lv_label_set_text(back_lbl, LV_SYMBOL_LEFT "  RECENTLY PLAYED");
+  lv_obj_add_flag(back_lbl, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-  // Header album cover (decoded art over a placeholder square — exactly one visible, like
-  // the now-playing card's cover). Smaller than the card cover: it's a header, not the focus.
-  album_cover_img = lv_image_create(card_album);
-  lv_image_set_inner_align(album_cover_img, LV_IMAGE_ALIGN_CONTAIN);
+  // Album cover 248x248 (decoded art over a placeholder square — exactly one visible).
+  album_cover_img = lv_image_create(album_left);
+  lv_obj_set_size(album_cover_img, 248, 248);
+  lv_image_set_inner_align(album_cover_img, LV_IMAGE_ALIGN_COVER);
+  lv_obj_set_style_radius(album_cover_img, 12, 0);
+  lv_obj_set_style_clip_corner(album_cover_img, true, 0);
+  lv_obj_set_style_margin_top(album_cover_img, 22, 0);
   lv_obj_add_flag(album_cover_img, LV_OBJ_FLAG_HIDDEN);
 
-  album_cover_ph = lv_obj_create(card_album);
-  lv_obj_set_size(album_cover_ph, 180, 180);
-  lv_obj_set_style_bg_color(album_cover_ph, lv_color_hex(0x1A2026), 0);
+  album_cover_ph = lv_obj_create(album_left);
+  lv_obj_set_size(album_cover_ph, 248, 248);
+  lv_obj_set_style_bg_color(album_cover_ph, lv_color_hex(COL_PH), 0);
   lv_obj_set_style_border_width(album_cover_ph, 0, 0);
-  lv_obj_set_style_radius(album_cover_ph, 10, 0);
+  lv_obj_set_style_radius(album_cover_ph, 12, 0);
+  lv_obj_set_style_margin_top(album_cover_ph, 22, 0);
   lv_obj_clear_flag(album_cover_ph, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_t *album_ph_icon = lv_label_create(album_cover_ph);
-  lv_obj_set_style_text_font(album_ph_icon, &lv_font_montserrat_40, 0);
-  lv_obj_set_style_text_color(album_ph_icon, lv_color_hex(0x3A434D), 0);
+  lv_obj_set_style_text_font(album_ph_icon, F_H1, 0);
+  lv_obj_set_style_text_color(album_ph_icon, lv_color_hex(COL_TEXT), 0);
+  lv_obj_set_style_text_opa(album_ph_icon, TXT_LEAST, 0);
   lv_label_set_text(album_ph_icon, LV_SYMBOL_AUDIO);
   lv_obj_center(album_ph_icon);
 
-  lbl_album_title  = card_label(card_album, &lv_font_montserrat_28, 0xF2F2F2, 12);
-  lbl_album_artist = card_label(card_album, LV_FONT_DEFAULT,        0x9AD1FF, 4);
+  lbl_album_title  = meta_label(album_left, F_H2,   COL_TITLE,  LV_OPA_COVER, 18);
+  lbl_album_artist = meta_label(album_left, F_BODY, COL_ACCENT, LV_OPA_COVER, 6);
+  lbl_album_meta   = meta_label(album_left, F_SMALL, COL_TEXT,  TXT_FAINT,    8);
+  lv_obj_set_style_text_letter_space(lbl_album_meta, 1, 0);
 
-  // "Loading…" (shown until the fetch lands) and "Tracklist unavailable" (the miss path,
-  // exactly like the Pi card). Exactly one of {loading, unavailable, list} is visible.
-  lbl_album_loading = card_label(card_album, LV_FONT_DEFAULT, 0x6B7480, 24);
+  // Right column: the tracklist (scroll-y) + loading / unavailable states.
+  lv_obj_t *album_right = lv_obj_create(card_album);
+  lv_obj_set_height(album_right, LV_PCT(100));
+  lv_obj_set_flex_grow(album_right, 1);
+  lv_obj_set_style_bg_opa(album_right, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(album_right, 0, 0);
+  lv_obj_set_style_pad_ver(album_right, 18, 0);
+  lv_obj_set_style_pad_hor(album_right, 22, 0);
+  lv_obj_clear_flag(album_right, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow(album_right, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(album_right, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+  // "Loading…" / "Tracklist unavailable" — centered states. Exactly one of {loading, unavail, list}.
+  lbl_album_loading = meta_label(album_right, F_BODY, COL_TEXT, TXT_ALBUM, 24);
   lv_label_set_text(lbl_album_loading, LV_SYMBOL_REFRESH "  Loading...");
   lv_obj_add_flag(lbl_album_loading, LV_OBJ_FLAG_HIDDEN);
 
-  lbl_album_unavail = card_label(card_album, &lv_font_montserrat_28, 0x6B7480, 24);
+  lbl_album_unavail = meta_label(album_right, F_BODY, COL_TEXT, TXT_ALBUM, 24);
   lv_label_set_text(lbl_album_unavail, "Tracklist unavailable");
   lv_obj_add_flag(lbl_album_unavail, LV_OBJ_FLAG_HIDDEN);
 
-  // Scrollable tracklist. A vertical-flex container that grows to fill the rest of the card
-  // (flex_grow=1). It scrolls when the list is longer than a screenful — see the b2-11 note
-  // in the Result block: free scroll TEARS on this single-framebuffer RGB panel, accepted for
-  // this slice (the bounce-buffer fix is platform work). Rows are (re)built per album open.
-  album_list = lv_obj_create(card_album);
+  // Scrollable tracklist (grows to fill). Free scroll TEARS on this single-framebuffer RGB panel
+  // (b2-11) — accepted for this slice; the bounce-buffer fix is platform work. Rows built per open.
+  album_list = lv_obj_create(album_right);
   lv_obj_set_width(album_list, LV_PCT(100));
   lv_obj_set_flex_grow(album_list, 1);
   lv_obj_set_style_bg_opa(album_list, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(album_list, 0, 0);
   lv_obj_set_style_pad_all(album_list, 0, 0);
-  lv_obj_set_style_pad_top(album_list, 16, 0);
-  lv_obj_set_style_pad_row(album_list, 2, 0);
+  lv_obj_set_style_pad_row(album_list, 4, 0);
   lv_obj_set_flex_flow(album_list, LV_FLEX_FLOW_COLUMN);
   lv_obj_add_flag(album_list, LV_OBJ_FLAG_HIDDEN);
 
@@ -1018,7 +1238,7 @@ void build_ui() {
 
 // Show exactly one card state; hide the others.
 void show_card(lv_obj_t *which) {
-  lv_obj_t *cards[] = { card_playing, card_idle, card_setup, card_album };
+  lv_obj_t *cards[] = { card_playing, card_idle, card_setup, card_album, card_listening };
   for (lv_obj_t *c : cards) {
     if (c == which) lv_obj_remove_flag(c, LV_OBJ_FLAG_HIDDEN);
     else            lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
@@ -1047,82 +1267,89 @@ static void tab_recent_cb(lv_event_t *e) {
 static void make_tab(lv_obj_t *row, const char *txt, lv_event_cb_t cb,
                      lv_obj_t **cell_ref, lv_obj_t **lbl_ref) {
   lv_obj_t *cell = lv_obj_create(row);
-  lv_obj_set_width(cell, LV_PCT(50));
-  lv_obj_set_height(cell, LV_SIZE_CONTENT);
+  lv_obj_set_size(cell, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
   lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
   lv_obj_set_style_radius(cell, 0, 0);
+  lv_obj_set_style_pad_hor(cell, 0, 0);
   lv_obj_set_style_pad_top(cell, 0, 0);
-  lv_obj_set_style_pad_bottom(cell, 8, 0);
+  lv_obj_set_style_pad_bottom(cell, 7, 0);
   lv_obj_set_style_border_side(cell, LV_BORDER_SIDE_BOTTOM, 0);
-  lv_obj_set_style_border_width(cell, 3, 0);                          // constant width...
-  lv_obj_set_style_border_color(cell, lv_color_hex(0x0B0E11), 0);     // ...invisible (= card bg) until active
+  lv_obj_set_style_border_width(cell, 2, 0);                          // constant width...
+  lv_obj_set_style_border_color(cell, lv_color_hex(COL_BG), 0);       // ...invisible (= card bg) until active
   lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_flag(cell, LV_OBJ_FLAG_GESTURE_BUBBLE);                  // let a swipe reach the card
+  lv_obj_set_ext_click_area(cell, 12);
   lv_obj_add_event_cb(cell, cb, LV_EVENT_CLICKED, NULL);
   lv_obj_t *l = lv_label_create(cell);
-  lv_obj_set_style_text_font(l, &lv_font_montserrat_28, 0);
-  lv_obj_set_style_text_color(l, lv_color_hex(0x6B7480), 0);          // inactive grey by default
+  lv_obj_set_style_text_font(l, F_TAB, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(0x5E6066), 0);          // inactive grey by default
+  lv_obj_set_style_text_letter_space(l, 2, 0);                        // ~0.13em
   lv_label_set_text(l, txt);
-  lv_obj_center(l);
   *cell_ref = cell; *lbl_ref = l;
 }
 
+// Header: left tab group ("NOW PLAYING" / "RECENTLY PLAYED", 34px gap), grow spacer, right
+// status dot (mic/ear liveness). Both tabs are always present — the NOW tab shows the playing
+// card or the Listening screen, the RECENTLY tab the mosaic. style_tabs sets the active highlight.
 static void build_tab_header(lv_obj_t *parent, int idx) {
   lv_obj_t *row = lv_obj_create(parent);
   lv_obj_set_width(row, LV_PCT(100));
-  lv_obj_set_height(row, LV_SIZE_CONTENT);
+  lv_obj_set_height(row, 46);
   lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(row, 0, 0);
   lv_obj_set_style_pad_all(row, 0, 0);
-  lv_obj_set_style_pad_bottom(row, 16, 0);
+  lv_obj_set_style_pad_bottom(row, 14, 0);
   lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
   lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  make_tab(row, "NOW PLAYING", tab_now_cb,    &tab_now_cell[idx], &tab_now_lbl[idx]);
-  make_tab(row, "RECENTLY",    tab_recent_cb, &tab_rec_cell[idx], &tab_rec_lbl[idx]);
-  // The NOW PLAYING tab only exists when something is playing — there's nothing to switch to
-  // otherwise (and a dead tab reads as broken). Hidden by default; apply_view reveals it on a
-  // playing snapshot. With it hidden, the lone RECENTLY tab centers as a plain section title.
-  lv_obj_add_flag(tab_now_cell[idx], LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+
+  lv_obj_t *tabs = lv_obj_create(row);
+  lv_obj_set_size(tabs, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_opa(tabs, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(tabs, 0, 0);
+  lv_obj_set_style_pad_all(tabs, 0, 0);
+  lv_obj_set_style_pad_column(tabs, 34, 0);
+  lv_obj_clear_flag(tabs, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(tabs, LV_OBJ_FLAG_GESTURE_BUBBLE);
+  lv_obj_set_flex_flow(tabs, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(tabs, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+  make_tab(tabs, "NOW PLAYING",     tab_now_cb,    &tab_now_cell[idx], &tab_now_lbl[idx]);
+  make_tab(tabs, "RECENTLY PLAYED", tab_recent_cb, &tab_rec_cell[idx], &tab_rec_lbl[idx]);
+
+  lv_obj_t *spacer = lv_obj_create(row);
+  lv_obj_set_height(spacer, 1);
+  lv_obj_set_flex_grow(spacer, 1);
+  lv_obj_set_style_bg_opa(spacer, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(spacer, 0, 0);
+  lv_obj_clear_flag(spacer, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(spacer, LV_OBJ_FLAG_GESTURE_BUBBLE);
+
+  // Right: mic/ear liveness dot (green ok / amber offline) — recheck_ui_tick recolors it.
+  // ponytail: clock omitted — no time source on the device yet (would show a wrong time).
+  tab_status_dot[idx] = lv_obj_create(row);
+  lv_obj_set_size(tab_status_dot[idx], 7, 7);
+  lv_obj_set_style_radius(tab_status_dot[idx], LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_border_width(tab_status_dot[idx], 0, 0);
+  lv_obj_set_style_bg_color(tab_status_dot[idx], lv_color_hex(COL_GREEN), 0);
+  lv_obj_set_style_margin_bottom(tab_status_dot[idx], 6, 0);
+  lv_obj_clear_flag(tab_status_dot[idx], LV_OBJ_FLAG_SCROLLABLE);
 }
 
-// Show/hide the NOW PLAYING tab on BOTH header copies at once (only one card is visible at a
-// time, but keeping them in lock-step means a tab-back lands on a correct header). The lone
-// RECENTLY tab (NOW hidden / idle) reads as the full "RECENTLY PLAYED" section title; paired with
-// NOW it's shortened to "RECENTLY" so two tabs fit the 480-wide header. Guarded so it only touches
-// LVGL when the playing/idle state actually flips — re-setting a label every ~4 s poll flickers
-// this RGB panel (same discipline as the now-playing text guards).
-static void set_now_tab_visible(bool vis) {
-  static int last = -1;
-  if ((int)vis == last) return;
-  last = vis;
-  for (int i = 0; i < 2; i++) {
-    if (tab_now_cell[i]) {
-      if (vis) lv_obj_remove_flag(tab_now_cell[i], LV_OBJ_FLAG_HIDDEN);
-      else     lv_obj_add_flag(tab_now_cell[i], LV_OBJ_FLAG_HIDDEN);
-    }
-    // The cell clips its label, so the lone title needs the full header width to fit "RECENTLY
-    // PLAYED"; paired with NOW it shares the row at half width (where the short "RECENTLY" fits).
-    if (tab_rec_cell[i]) lv_obj_set_width(tab_rec_cell[i], vis ? LV_PCT(50) : LV_PCT(100));
-    if (tab_rec_lbl[i])  lv_label_set_text(tab_rec_lbl[i], vis ? "RECENTLY" : "RECENTLY PLAYED");
-  }
-}
-
-// Highlight the tab matching the shown card on BOTH header copies. Guarded so it only repaints
-// when the active view actually flips (every redraw flickers this RGB panel). card_playing -> NOW;
-// card_idle -> RECENTLY; the setup/album cards have no header, so leave the tabs as-is.
+// Highlight the tab matching the shown card on ALL header copies. Guarded so it only repaints
+// when the active view actually flips (every redraw flickers this RGB panel). NOW = card_playing
+// OR card_listening; RECENTLY = card_idle (mosaic); setup/album have no header, leave tabs as-is.
 static void style_tabs(lv_obj_t *active_card) {
-  int active = (active_card == card_playing) ? VIEW_NOW
-             : (active_card == card_idle)    ? VIEW_RECENT : -1;
+  int active = (active_card == card_playing || active_card == card_listening) ? VIEW_NOW
+             : (active_card == card_idle)                                     ? VIEW_RECENT : -1;
   if (active < 0) return;
   static int last_active = -2;
   if (active == last_active) return;
   last_active = active;
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < TAB_HDRS; i++) {
     bool now_on = (active == VIEW_NOW), rec_on = (active == VIEW_RECENT);
-    uint32_t on_txt = 0x9AD1FF, off_txt = 0x6B7480, on_bar = 0x9AD1FF, off_bar = 0x0B0E11;
+    uint32_t on_txt = COL_ACCENT, off_txt = 0x5E6066, on_bar = COL_ACCENT, off_bar = COL_BG;
     if (tab_now_lbl[i])  lv_obj_set_style_text_color(tab_now_lbl[i], lv_color_hex(now_on ? on_txt : off_txt), 0);
     if (tab_rec_lbl[i])  lv_obj_set_style_text_color(tab_rec_lbl[i], lv_color_hex(rec_on ? on_txt : off_txt), 0);
     if (tab_now_cell[i]) lv_obj_set_style_border_color(tab_now_cell[i], lv_color_hex(now_on ? on_bar : off_bar), 0);
@@ -1138,26 +1365,21 @@ static void style_tabs(lv_obj_t *active_card) {
 static void apply_view(const NowPlaying &np) {
   ui_np = np;
   bool playing = np_is_playing(np);
+  // Both tabs always present. RECENTLY -> the mosaic (playing or idle). NOW -> the playing card
+  // when something plays, else the Listening screen. setup state overrides.
   lv_obj_t *want;
-  if (playing)                              want = (g_user_view == VIEW_RECENT) ? card_idle : card_playing;
-  else if (strcmp(np.state, "setup") == 0)  want = card_setup;
-  else                                      want = card_idle;   // idle -> always the mosaic (Pi parity)
-
-  // The NOW PLAYING tab is present only while something plays — so it's never a dead tap, and
-  // when nothing plays the mosaic stands alone (idle naturally forces card_idle above).
-  set_now_tab_visible(playing);
+  if (strcmp(np.state, "setup") == 0)  want = card_setup;
+  else if (g_user_view == VIEW_RECENT) want = card_idle;        // mosaic
+  else if (playing)                    want = card_playing;     // NOW + playing
+  else                                 want = card_listening;   // NOW + idle -> Listening
 
   g_active_card = want;
   if (want == card_idle) { g_show_mosaic = true;  mosaic_on_snapshot(np); }
   else                   { g_show_mosaic = false; mosaic_clear_images();  }
   style_tabs(want);
-  // b2-12: the mini now-playing strip rides the recently screen only while a track is playing
-  // (Pi's shows_now_strip = playing && VIEW_RECENT). card_idle is shown either because the user
-  // tabbed to RECENTLY mid-song (playing -> strip) or because the server is idle (no strip).
+  // b2-12: the mini now-playing strip rides the mosaic only while a track is playing (Pi's
+  // shows_now_strip = playing && VIEW_RECENT).
   set_mini_strip_visible(want == card_idle && playing);
-  // The idle listening pill rides card_idle only when nothing is playing (idle stands alone). When a
-  // track plays and the user tabbed to RECENTLY the mini strip takes the bottom slot instead.
-  set_idle_listen_visible(want == card_idle && !playing);
   if (!g_album_open) show_card(want);
 }
 
@@ -1242,9 +1464,10 @@ void progress_render(bool force) {
       if (mini_prog_bar) lv_obj_remove_flag(mini_prog_bar, LV_OBJ_FLAG_HIDDEN);
       last_hidden = 0;
     }
-    char b[8];
+    char b[10];
     fmt_mmss(a, sizeof(a), pos);
-    fmt_mmss(b, sizeof(b), prog_duration);
+    float rem = prog_duration - pos; if (rem < 0) rem = 0;   // spec shows -remaining, not total
+    b[0] = '-'; fmt_mmss(b + 1, sizeof(b) - 1, rem);
     label_set_if_changed(lbl_elapsed, last_elapsed, sizeof(last_elapsed), a);
     label_set_if_changed(lbl_total,   last_total,   sizeof(last_total),   b);
   } else {                                                   // unknown duration -> indeterminate
@@ -1343,9 +1566,45 @@ static void bind_cover_impl(lv_obj_t *img, lv_obj_t *ph, lv_image_dsc_t *dsc,
   }
 }
 
+// Box-average the decoded cover down into bg_small[] and bind it to the full-bleed backdrop.
+// LVGL's anti-aliased scaler upscales the tiny source to fill the screen -> a soft blur.
+static void make_backdrop(const CoverMsg &m) {
+  if (!cover_bg_img) return;
+  if (!(m.ok && m.buf && m.w && m.h)) { lv_obj_add_flag(cover_bg_img, LV_OBJ_FLAG_HIDDEN); return; }
+  const uint16_t *src = m.buf;
+  for (int ty = 0; ty < BG_H; ty++) {
+    int y0 = ty * m.h / BG_H, y1 = (ty + 1) * m.h / BG_H; if (y1 <= y0) y1 = y0 + 1;
+    for (int tx = 0; tx < BG_W; tx++) {
+      int x0 = tx * m.w / BG_W, x1 = (tx + 1) * m.w / BG_W; if (x1 <= x0) x1 = x0 + 1;
+      uint32_t r = 0, g = 0, b = 0, n = 0;
+      for (int y = y0; y < y1; y++) {
+        const uint16_t *row = src + (size_t)y * m.w;
+        for (int x = x0; x < x1; x++) {
+          uint16_t p = row[x];
+          r += (p >> 11) & 0x1F; g += (p >> 5) & 0x3F; b += p & 0x1F; n++;
+        }
+      }
+      if (!n) n = 1;
+      bg_small[ty * BG_W + tx] = (uint16_t)(((r / n) << 11) | ((g / n) << 5) | (b / n));
+    }
+  }
+  memset(&bg_dsc, 0, sizeof(bg_dsc));
+  bg_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+  bg_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
+  bg_dsc.header.w      = BG_W;
+  bg_dsc.header.h      = BG_H;
+  bg_dsc.header.stride = BG_W * 2;
+  bg_dsc.data          = (const uint8_t *)bg_small;
+  bg_dsc.data_size     = sizeof(bg_small);
+  lv_image_set_src(cover_bg_img, NULL);
+  lv_image_set_src(cover_bg_img, &bg_dsc);
+  lv_obj_remove_flag(cover_bg_img, LV_OBJ_FLAG_HIDDEN);
+}
+
 void bind_cover(const CoverMsg &m) {
   bind_cover_impl(cover_img, cover_ph, &cover_dsc, &cur_cover_buf, m, "cover");
-  mini_cover_refresh();   // b2-12 mirror onto the mini strip
+  mini_cover_refresh();      // b2-12 mirror onto the mini strip
+  make_backdrop(m);          // soft-blur full-bleed backdrop from the same decoded art
 }
 
 void bind_album_cover(const CoverMsg &m) {
@@ -1357,6 +1616,11 @@ void ui_apply_album(const Album &a) {
   lv_obj_add_flag(lbl_album_loading, LV_OBJ_FLAG_HIDDEN);
   lv_label_set_text(lbl_album_title,  a.title);
   lv_label_set_text(lbl_album_artist, a.artist);
+  // Meta: track count only — the contract gives no album duration (ponytail: add "· {dur}" if a
+  // duration field is ever added to Album).
+  char meta[32];
+  snprintf(meta, sizeof meta, "%u TRACKS", a.track_count);
+  lv_label_set_text(lbl_album_meta, a.track_count ? meta : "");
   lv_obj_clean(album_list);
 
   if (!a.ok || a.track_count == 0) {                       // miss path (§7 "tracklist fetch fails")
@@ -1370,22 +1634,46 @@ void ui_apply_album(const Album &a) {
   lv_obj_t *first_heard = nullptr;
   for (int i = 0; i < a.track_count; i++) {
     const AlbumTrack &t = a.tracks[i];
-    lv_obj_t *row = lv_label_create(album_list);
+    // Row: [number, right-aligned faint] [title, grows] [✓ HEARD badge when heard]. 46px, radius 9.
+    // ponytail: no "currently-playing" row highlight/equalizer — the contract doesn't flag which
+    // track is live (AlbumTrack drops apple_id), so we can't identify it. HEARD marks come from t.heard.
+    lv_obj_t *row = lv_obj_create(album_list);
     lv_obj_set_width(row, LV_PCT(100));
-    lv_label_set_long_mode(row, LV_LABEL_LONG_DOT);        // ellipsize -> fixed row height (no wrap)
-    lv_obj_set_style_pad_ver(row, 7, 0);
-    lv_obj_set_style_pad_hor(row, 8, 0);
-    lv_obj_set_style_radius(row, 6, 0);
-    char line[128];
-    snprintf(line, sizeof(line), "%u.  %s", t.number, t.title);
-    lv_label_set_text(row, line);
+    lv_obj_set_height(row, 46);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_style_radius(row, 9, 0);
+    lv_obj_set_style_pad_hor(row, 16, 0);
+    lv_obj_set_style_pad_ver(row, 0, 0);
+    lv_obj_set_style_pad_column(row, 14, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *num = lv_label_create(row);
+    lv_obj_set_width(num, 22);
+    lv_obj_set_style_text_font(num, F_BODY, 0);
+    lv_obj_set_style_text_align(num, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_color(num, lv_color_hex(COL_TEXT), 0);
+    lv_obj_set_style_text_opa(num, TXT_LEAST, 0);
+    char nb[8]; snprintf(nb, sizeof nb, "%u", t.number);
+    lv_label_set_text(num, nb);
+
+    lv_obj_t *tt = lv_label_create(row);
+    lv_obj_set_flex_grow(tt, 1);
+    lv_label_set_long_mode(tt, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(tt, F_BODY, 0);
+    lv_obj_set_style_text_color(tt, lv_color_hex(t.heard ? COL_TITLE : COL_TEXT), 0);
+    lv_obj_set_style_text_opa(tt, t.heard ? LV_OPA_COVER : 209, 0);   // heard brighter, else ~0.82
+    lv_label_set_text(tt, t.title);
+
     if (t.heard) {
-      lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-      lv_obj_set_style_bg_color(row, lv_color_hex(0x132A3A), 0);   // dark accent highlight
-      lv_obj_set_style_text_color(row, lv_color_hex(0x9AD1FF), 0); // accent text
+      lv_obj_t *hb = lv_label_create(row);
+      lv_obj_set_style_text_font(hb, F_TINY, 0);
+      lv_obj_set_style_text_color(hb, lv_color_hex(COL_ACCENT), 0);
+      lv_obj_set_style_text_letter_space(hb, 1, 0);
+      lv_label_set_text(hb, LV_SYMBOL_OK "  HEARD");
       if (!first_heard) first_heard = row;
-    } else {
-      lv_obj_set_style_text_color(row, lv_color_hex(0xC8CDD3), 0);
     }
   }
   lv_obj_remove_flag(album_list, LV_OBJ_FLAG_HIDDEN);

@@ -17,14 +17,19 @@
 /* SDL window backend (the whole point of the sim). */
 #define LV_USE_SDL 1
 
-/* Fonts used by the UI / music demo. */
+/* Fonts: the 10..44 set mirrors ../platformio.ini (redesign type scale);
+ * 22/28/40 stay for lv_demo_music. */
+#define LV_FONT_MONTSERRAT_10 1
 #define LV_FONT_MONTSERRAT_12 1
 #define LV_FONT_MONTSERRAT_14 1
 #define LV_FONT_MONTSERRAT_16 1
+#define LV_FONT_MONTSERRAT_18 1
 #define LV_FONT_MONTSERRAT_22 1
+#define LV_FONT_MONTSERRAT_24 1
 #define LV_FONT_MONTSERRAT_28 1
 #define LV_FONT_MONTSERRAT_32 1
 #define LV_FONT_MONTSERRAT_40 1
+#define LV_FONT_MONTSERRAT_44 1
 
 /* Music demo (proof the sim works; swap for our build_ui() later). */
 #define LV_USE_DEMO_MUSIC 1
