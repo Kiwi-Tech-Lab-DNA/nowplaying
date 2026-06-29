@@ -213,8 +213,15 @@ static void init_panel() {
   cfg.timings.flags.pclk_active_neg = 1;
   cfg.data_width = 16;
   cfg.bits_per_pixel = 16;
-  cfg.num_fbs = 2;                          // <-- double framebuffer
-  cfg.bounce_buffer_size_px = 0;            // not needed with double-fb
+  cfg.num_fbs = 2;                          // <-- double framebuffer: fixes tearing/shear
+  // Bounce buffer: streams scanout through fast internal SRAM instead of the RGB peripheral
+  // fetching directly from (bandwidth-marginal) octal PSRAM. This is what actually kills the
+  // FLICKER — double-fb alone (bounce off) still flickered on the bench (PSRAM-scanout
+  // underrun, orthogonal to the contention double-fb fixes). 10 lines divides the 384000-px
+  // frame evenly (x48); two buffers ≈ 32 KB SRAM. ponytail: raise if flicker persists, lower
+  // if internal RAM gets tight. The shear that bounce-alone caused is suppressed here because
+  // double-fb means the scanned (front) buffer is stable + cache-synced by the draw_bitmap swap.
+  cfg.bounce_buffer_size_px = TFT_W * 10;
   cfg.hsync_gpio_num = 39;
   cfg.vsync_gpio_num = 41;
   cfg.de_gpio_num    = 40;
@@ -228,6 +235,10 @@ static void init_panel() {
   for (int i = 0; i < 16; i++) cfg.data_gpio_nums[i] = data_pins[i];
   cfg.flags.disp_active_low = 1;
   cfg.flags.fb_in_psram = 1;
+  // bb_invalidate_cache: invalidates the fb cache lines the bounce fill just read. Start
+  // false — with double-fb the front buffer isn't being CPU-written, so the stale-read shear
+  // that plagued the single-fb config shouldn't recur. Flip to 1 if shear reappears.
+  cfg.flags.bb_invalidate_cache = 0;
 
   ESP_ERROR_CHECK(esp_lcd_new_rgb_panel(&cfg, &lcd_panel));
   lcd_vsync_sem = xSemaphoreCreateBinary();
@@ -610,8 +621,9 @@ static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_m
 // through — logical == physical, LVGL does NOT rotate. The flips only correct a GT911
 // origin-vs-panel-origin mismatch. CALIBRATION (recheck on the landscape/guitar-body mount):
 // tap a known corner and watch the [touch] serial line; if a tap lands mirrored, flip the
-// offending axis. Carried from the portrait mount as the starting point.
-#define TOUCH_FLIP_X 1
+// offending axis. Bench-calibrated on the landscape mount (2026-06-29): tapping the right
+// side selected the LEFT tile -> X was mirrored, so X is now UNflipped; Y left as-is.
+#define TOUCH_FLIP_X 0
 #define TOUCH_FLIP_Y 1
 
 static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
@@ -652,9 +664,9 @@ static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     // Genuine release (we held a press and the debounce window expired). Decide the swipe
     // from the net first->last travel. In landscape the HORIZONTAL screen axis is raw-x, so
     // a left/right swipe is a change in raw-x; raw-y is the vertical axis. Require horizontal-
-    // dominant travel past SWIPE_MIN_PX so taps and vertical drags don't page. With
-    // TOUCH_FLIP_X on, decreasing finger-x reads as increasing raw-x => swipe LEFT => next
-    // page (+1); the dot row stays the precise alternative. (Sign is a calibration knob.)
+    // dominant travel past SWIPE_MIN_PX so taps and vertical drags don't page. With X now
+    // UNflipped, a swipe LEFT (finger right->left) decreases raw-x (dh<0) => -1. If paging
+    // ends up backwards on the bench, flip the sign below. (The dot row is the precise path.)
     if (touch_down) {
       int dh = last_x - swipe_start_x;   // horizontal-screen travel (raw-x units)
       int dv = last_y - swipe_start_y;   // vertical-screen travel (raw-y units)
