@@ -1,7 +1,15 @@
 // Board 2 (touch display) — b2-01 "hello panel" + b2-02 "hello cloud".
 //
+// ⚠ CURRENT ARCHITECTURE (landscape double-fb rewrite, supersedes the portrait/Arduino_GFX
+// descriptions in the slice notes below): the panel is driven by DIRECT esp_lcd_rgb_panel
+// with TWO framebuffers (num_fbs=2) in NATIVE 800x480 LANDSCAPE — no Arduino_GFX, no software
+// rotation. LVGL renders full frames into the back fb; draw_bitmap swaps tear-free at VSYNC
+// (the flush blocks on a VSYNC semaphore). This replaced the single-fb portrait stack to kill
+// the LCD-DMA-vs-PSRAM flicker/shear. Layouts are landscape: the now-playing card is cover-
+// left | metadata-right, the mosaic is 4x2. See init_panel() + lv_flush_cb().
+//
 // Proves the ESP32-8048S050C foundation every later slice builds on:
-//   - Arduino_GFX drives the on-board ST7262 800x480 16-bit RGB panel.
+//   - DIRECT esp_lcd_rgb_panel (double-fb) drives the on-board ST7262 800x480 RGB panel.
 //   - LVGL 9 renders the UI on a pinned UI/LVGL task (owns all drawing).
 //   - GT911 capacitive touch feeds an LVGL pointer indev.
 //   - the framebuffer + draw buffer live in PSRAM (8 MB octal variant).
@@ -93,8 +101,14 @@
 
 #include <Arduino.h>
 #include <Wire.h>
-#include <Arduino_GFX_Library.h>
 #include <lvgl.h>
+// Direct esp_lcd RGB panel (double-framebuffer). Replaces Arduino_GFX's single-fb
+// panel layer — the flicker fix. See setup() + lv_flush_cb.
+#include "esp_lcd_panel_rgb.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include <TAMC_GT911.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -124,20 +138,15 @@
 
 // b2-06 idle mosaic. The cloud's TILE Cloudinary transform serves ~160 px wide (w_160),
 // so decoding tiles at TILE_DISP_MAX=160 is a no-op downscale — they arrive pre-sized.
-// The mosaic shows ONE page at a time (3x3); paging re-fills the same widgets, so the
-// resident decoded set is bounded to MOSAIC_PER_PAGE buffers no matter how long recent[]
+// The mosaic shows ONE page at a time (4x2 landscape); paging re-fills the same widgets, so
+// the resident decoded set is bounded to MOSAIC_PER_PAGE buffers no matter how long recent[]
 // is — that's how PSRAM stays flat while you swipe a 90-tile history (b2-06 acceptance).
 #define TILE_DISP_MAX    160
-#define MOSAIC_COLS      3
-#define MOSAIC_ROWS      3
+#define MOSAIC_COLS      4
+#define MOSAIC_ROWS      2
 #define MOSAIC_PER_PAGE  (MOSAIC_COLS * MOSAIC_ROWS)
 #define MOSAIC_MAX_PAGES ((NP_RECENT_MAX + MOSAIC_PER_PAGE - 1) / MOSAIC_PER_PAGE)
-#define TILE_PX          132           // on-screen tile side (3 across the 480-wide card)
-
-// LVGL logical (portrait) resolution. The panel is physically 800x480; UI_ROTATION=90
-// gives this rotated logical canvas — used by the touch transform below.
-#define LV_LOGICAL_W     480
-#define LV_LOGICAL_H     800
+#define TILE_PX          150           // on-screen tile side (landscape: 4 across the 800-wide card)
 
 // Net task -> UI task cover handoff. `buf` is a PSRAM RGB565 image the RECEIVER owns
 // (frees the prior one on swap); ok=false means "show the placeholder" (fetch/decode
@@ -166,19 +175,72 @@ struct TileMsg {
 #define TFT_H 480
 #define TFT_BL 2  // backlight, active high
 
-// RGB control: DE, VSYNC, HSYNC, PCLK
-// Data: R0..R4 (5), G0..G5 (6), B0..B4 (5)  — 16-bit RGB565 bus.
-// NOTE the R/B grouping per the color-test remedy above.
-static Arduino_ESP32RGBPanel *rgbpanel = new Arduino_ESP32RGBPanel(
-    40 /* DE */, 41 /* VSYNC */, 39 /* HSYNC */, 42 /* PCLK */,
-    45 /* R0 */, 48 /* R1 */, 47 /* R2 */, 21 /* R3 */, 14 /* R4 */,
-    5 /* G0 */, 6 /* G1 */, 7 /* G2 */, 15 /* G3 */, 16 /* G4 */, 4 /* G5 */,
-    8 /* B0 */, 3 /* B1 */, 46 /* B2 */, 9 /* B3 */, 1 /* B4 */,
-    0 /* hsync_polarity */, 8 /* hsync_front_porch */, 4 /* hsync_pulse_width */, 8 /* hsync_back_porch */,
-    0 /* vsync_polarity */, 8 /* vsync_front_porch */, 4 /* vsync_pulse_width */, 8 /* vsync_back_porch */,
-    1 /* pclk_active_neg */, 16000000 /* prefer_speed */);
+// Direct esp_lcd RGB panel handle + its two driver-owned framebuffers (PSRAM).
+// num_fbs=2 is the flicker fix: LVGL renders a full frame into the back fb, the RGB
+// peripheral scans the front, and draw_bitmap swaps them tear-free at VSYNC
+// (CONFIG_LCD_RGB_RESTART_IN_VSYNC=1). No bounce buffer, no software rotation — the
+// panel runs in its native 800x480 landscape. Built in setup() (init_panel()).
+// data_gpio_nums order mirrors Arduino_GFX's no-bigendian mapping: LSB-first B0..B4,
+// G0..G5, R0..R4 — getting this wrong swaps colours, so it's pinned here.
+static esp_lcd_panel_handle_t lcd_panel = nullptr;
+static void *lcd_fb0 = nullptr, *lcd_fb1 = nullptr;
+// Given by the RGB VSYNC ISR; the flush blocks on it so LVGL never renders into the
+// framebuffer the panel is still scanning out (the draw_bitmap swap only takes effect at
+// the next VSYNC — calling flush_ready before that would race the scanout and tear).
+static SemaphoreHandle_t lcd_vsync_sem = nullptr;
 
-static Arduino_RGB_Display *gfx = new Arduino_RGB_Display(TFT_W, TFT_H, rgbpanel, 0 /* rotation */, true /* auto_flush */);
+static bool IRAM_ATTR lcd_on_vsync(esp_lcd_panel_handle_t panel,
+                                   const esp_lcd_rgb_panel_event_data_t *edata, void *ctx) {
+  BaseType_t hp_woken = pdFALSE;
+  xSemaphoreGiveFromISR(lcd_vsync_sem, &hp_woken);
+  return hp_woken == pdTRUE;
+}
+
+static void init_panel() {
+  esp_lcd_rgb_panel_config_t cfg = {};
+  cfg.clk_src = LCD_CLK_SRC_DEFAULT;
+  cfg.timings.pclk_hz = 16000000;
+  cfg.timings.h_res = TFT_W;
+  cfg.timings.v_res = TFT_H;
+  cfg.timings.hsync_pulse_width = 4;
+  cfg.timings.hsync_back_porch  = 8;
+  cfg.timings.hsync_front_porch = 8;
+  cfg.timings.vsync_pulse_width = 4;
+  cfg.timings.vsync_back_porch  = 8;
+  cfg.timings.vsync_front_porch = 8;
+  cfg.timings.flags.hsync_idle_low = 1;   // GFX: hsync_polarity==0 -> idle low
+  cfg.timings.flags.vsync_idle_low = 1;
+  cfg.timings.flags.pclk_active_neg = 1;
+  cfg.data_width = 16;
+  cfg.bits_per_pixel = 16;
+  cfg.num_fbs = 2;                          // <-- double framebuffer
+  cfg.bounce_buffer_size_px = 0;            // not needed with double-fb
+  cfg.hsync_gpio_num = 39;
+  cfg.vsync_gpio_num = 41;
+  cfg.de_gpio_num    = 40;
+  cfg.pclk_gpio_num  = 42;
+  cfg.disp_gpio_num  = GPIO_NUM_NC;
+  const int data_pins[16] = {
+    8, 3, 46, 9, 1,           // B0 B1 B2 B3 B4
+    5, 6, 7, 15, 16, 4,       // G0 G1 G2 G3 G4 G5
+    45, 48, 47, 21, 14,       // R0 R1 R2 R3 R4
+  };
+  for (int i = 0; i < 16; i++) cfg.data_gpio_nums[i] = data_pins[i];
+  cfg.flags.disp_active_low = 1;
+  cfg.flags.fb_in_psram = 1;
+
+  ESP_ERROR_CHECK(esp_lcd_new_rgb_panel(&cfg, &lcd_panel));
+  lcd_vsync_sem = xSemaphoreCreateBinary();
+  esp_lcd_rgb_panel_event_callbacks_t cbs = {};
+  cbs.on_vsync = lcd_on_vsync;
+  ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(lcd_panel, &cbs, nullptr));
+  ESP_ERROR_CHECK(esp_lcd_panel_reset(lcd_panel));
+  ESP_ERROR_CHECK(esp_lcd_panel_init(lcd_panel));
+  ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(lcd_panel, 2, &lcd_fb0, &lcd_fb1));
+  // Clear both buffers so the first frame isn't garbage from PSRAM.
+  memset(lcd_fb0, 0, (size_t)TFT_W * TFT_H * 2);
+  memset(lcd_fb1, 0, (size_t)TFT_W * TFT_H * 2);
+}
 
 // GT911 touch: I2C0 SDA=19 SCL=20, INT=18, RST=38, addr 0x5D. Native orientation.
 #define TOUCH_SDA 19
@@ -378,11 +440,9 @@ static void uart_task(void *arg) {
 // ---------------------------------------------------------------------------
 // LVGL glue + the b2-03 now-playing card.
 // ---------------------------------------------------------------------------
-// Portrait: the card is a phone-style now-playing screen. The panel is physically
-// 800x480 landscape, so LVGL rotation 90 gives a 480x800 logical canvas; the card
-// uses flex + LV_PCT so it also lays out fine if this is flipped back to landscape.
-#define UI_ROTATION LV_DISPLAY_ROTATION_90
-
+// Native 800x480 landscape — no LVGL rotation (the panel's own orientation, no rotation
+// tax). The cards are flex + LV_PCT; the now-playing card lays its cover and metadata
+// side-by-side to fit the short 480 height (see build_ui).
 static lv_display_t *lv_disp = nullptr;
 
 // Card "screens" — exactly one is visible, chosen by the server-derived state.
@@ -529,58 +589,40 @@ static int16_t  swipe_start_x = 0, swipe_start_y = 0;  // first real point of th
 static volatile int8_t g_swipe_request = 0;            // -1 prev page, +1 next page, 0 none
 #define SWIPE_MIN_PX 45                // net horizontal travel (raw px) to count as a page swipe
 
-// Rotation scratch (portrait). With a CUSTOM flush_cb, lv_display_set_rotation only
-// swaps the *reported* resolution — LVGL does NOT rotate the pixels for us (that
-// only happens for its built-in display drivers). So we render in the logical
-// (portrait) orientation and transpose each flushed tile into rot_buf before
-// blitting it at physical-panel coords — the same approach LVGL's own fbdev/LTDC
-// SW drivers use (lv_draw_sw_rotate + lv_display_rotate_area).
-static uint8_t *rot_buf = nullptr;
-
 static uint32_t lv_tick_cb(void) { return millis(); }
 
+// LVGL renders a full frame into one of the two driver framebuffers (FULL render mode,
+// rotation 0). px_map IS lcd_fb0 or lcd_fb1, so draw_bitmap does no memcpy — it cache-
+// syncs and re-points the DMA descriptors, swapping the scanned buffer tear-free at the
+// next VSYNC (CONFIG_LCD_RGB_RESTART_IN_VSYNC). That swap is the whole flicker fix.
 static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
-  const lv_display_rotation_t rot = lv_display_get_rotation(disp);
-  if (rot == LV_DISPLAY_ROTATION_0 || !rot_buf) {
-    uint32_t w = lv_area_get_width(area), h = lv_area_get_height(area);
-    gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)px_map, w, h);
-    lv_display_flush_ready(disp);
-    return;
-  }
-  const lv_color_format_t cf = LV_COLOR_FORMAT_RGB565;
-  int32_t sw = lv_area_get_width(area), sh = lv_area_get_height(area);
-  uint32_t src_stride = lv_draw_buf_width_to_stride(sw, cf);
-  lv_area_t ra = *area;
-  lv_display_rotate_area(disp, &ra);                 // logical tile -> physical coords
-  uint32_t dw = lv_area_get_width(&ra), dh = lv_area_get_height(&ra);
-  uint32_t dst_stride = lv_draw_buf_width_to_stride(dw, cf);
-  lv_draw_sw_rotate(px_map, rot_buf, sw, sh, src_stride, dst_stride, rot, cf);
-  gfx->draw16bitRGBBitmap(ra.x1, ra.y1, (uint16_t *)rot_buf, dw, dh);
+  esp_lcd_panel_draw_bitmap(lcd_panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, px_map);
+  // Wait for the VSYNC that actually performs the swap before telling LVGL the buffer is
+  // free: the first take drains any stale give, the second blocks until the next VSYNC.
+  // Until then px_map's old front buffer is still on screen — releasing early lets LVGL
+  // draw the next full frame into it mid-scanout (tearing). This pacing is the swap's guard.
+  xSemaphoreTake(lcd_vsync_sem, 0);
+  xSemaphoreTake(lcd_vsync_sem, portMAX_DELAY);
   lv_display_flush_ready(disp);
 }
 
-// Touch->portrait transform toggles (b2-06). LVGL's indev pipeline rotates the raw point
-// for us (ROTATION_90: logical.x = 479 - raw.y, logical.y = raw.x), so raw-x drives the
-// portrait VERTICAL axis and raw-y the HORIZONTAL. Hardware calibration (2026-06-24):
-// tapping the top-left tile lit the BOTTOM-left -> the vertical was mirrored, fixed by
-// flipping raw-x (TOUCH_FLIP_X=1). Horizontal (column) was already correct, so raw-y is
-// left unflipped. Flip the other axis here too if a future panel mounts mirrored.
+// Touch mirror toggles. Landscape (rotation 0) feeds the GT911's physical coords straight
+// through — logical == physical, LVGL does NOT rotate. The flips only correct a GT911
+// origin-vs-panel-origin mismatch. CALIBRATION (recheck on the landscape/guitar-body mount):
+// tap a known corner and watch the [touch] serial line; if a tap lands mirrored, flip the
+// offending axis. Carried from the portrait mount as the starting point.
 #define TOUCH_FLIP_X 1
 #define TOUCH_FLIP_Y 1
 
 static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
-  // The GT911 reports RAW coords in the panel's native/physical 800x480 space (x:0..799
-  // along the long edge, y:0..479 along the short edge). We set ROTATION_90, and LVGL's
-  // indev pipeline ALREADY runs lv_display_rotate_point() to convert a physical point into
-  // the logical (portrait 480x800) space — so we feed RAW physical coords here and let
-  // LVGL rotate exactly ONCE. (b2-01..05 fed raw too; they just had no tappable widgets,
-  // so the auto-rotation was never exercised.) The only calibration left is matching the
-  // GT911's origin to the panel's: flip a raw axis below if a tap lands mirrored.
+  // GT911 reports RAW coords in the panel's native 800x480 landscape space (x:0..799 along
+  // the long edge, y:0..479 along the short edge). With rotation 0 these ARE the logical
+  // coords — feed them straight through (subject to the mirror flips above).
   if (!touch_present) { data->state = LV_INDEV_STATE_RELEASED; return; }
   ts.read();
   if (ts.isTouched) {
-    int rawx = ts.points[0].x;   // physical x 0..799 (panel long edge)
-    int rawy = ts.points[0].y;   // physical y 0..479 (panel short edge)
+    int rawx = ts.points[0].x;   // physical x 0..799 (panel long edge == logical x)
+    int rawy = ts.points[0].y;   // physical y 0..479 (panel short edge == logical y)
 #if TOUCH_FLIP_X
     rawx = (TFT_W - 1) - rawx;
 #endif
@@ -592,12 +634,9 @@ static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     data->state = LV_INDEV_STATE_PRESSED;
     last_x = rawx; last_y = rawy;
     last_touch_ms = millis();
-    // One line per fresh press. Print the logical point LVGL's ROTATION_90 will derive
-    // (lx = 479 - rawy, ly = rawx) so a tap's raw + post-rotation coords are both visible.
     if (!touch_down) {
       swipe_start_x = rawx; swipe_start_y = rawy;   // anchor for self-detected swipe
-      Serial.printf("[touch] raw(%d,%d) -> logical(%d,%d)\n",
-                    rawx, rawy, (TFT_H - 1) - rawy, rawx);
+      Serial.printf("[touch] x=%d y=%d\n", rawx, rawy);
     }
     touch_down = true;
   } else if (touch_down && (millis() - last_touch_ms) < TOUCH_RELEASE_HOLD_MS) {
@@ -611,14 +650,14 @@ static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     data->state = LV_INDEV_STATE_PRESSED;
   } else {
     // Genuine release (we held a press and the debounce window expired). Decide the swipe
-    // from the net first->last travel. The portrait HORIZONTAL screen axis is raw-y (LVGL's
-    // ROTATION_90 derives logical.x = 479 - point.y), so a left/right swipe shows up as a
-    // change in raw-y; raw-x is the vertical axis. Require horizontal-dominant travel past
-    // SWIPE_MIN_PX so taps and vertical drags don't page. raw-y up => logical.x down =>
-    // swipe LEFT => next page (+1); the dot row stays the precise alternative.
+    // from the net first->last travel. In landscape the HORIZONTAL screen axis is raw-x, so
+    // a left/right swipe is a change in raw-x; raw-y is the vertical axis. Require horizontal-
+    // dominant travel past SWIPE_MIN_PX so taps and vertical drags don't page. With
+    // TOUCH_FLIP_X on, decreasing finger-x reads as increasing raw-x => swipe LEFT => next
+    // page (+1); the dot row stays the precise alternative. (Sign is a calibration knob.)
     if (touch_down) {
-      int dh = last_y - swipe_start_y;   // horizontal-screen travel (raw-y units)
-      int dv = last_x - swipe_start_x;   // vertical-screen travel (raw-x units)
+      int dh = last_x - swipe_start_x;   // horizontal-screen travel (raw-x units)
+      int dv = last_y - swipe_start_y;   // vertical-screen travel (raw-y units)
       if (abs(dh) >= SWIPE_MIN_PX && abs(dh) > abs(dv))
         g_swipe_request = (dh > 0) ? +1 : -1;
     }
@@ -1176,27 +1215,32 @@ static void ear_banner_set_down(bool down) {
 static void build_ui() {
   lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(0x0B0E11), 0);
 
-  // --- playing: a top tab header, then cover art / title / artist / album, centered ---
+  // --- playing: a top tab header, then cover art LEFT | title/artist/album/progress RIGHT ---
+  // Landscape (800x480): the cover and metadata sit side-by-side so a 300 px cover and the
+  // text both fit the short 480 height (a vertical stack would overflow).
   card_playing = make_card(0x0B0E11);
   lv_obj_set_flex_flow(card_playing, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_flex_align(card_playing, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
   build_tab_header(card_playing, 0);   // b2-09 NOW PLAYING | RECENTLY tabs, pinned at the top
 
-  // The card content lives in a grow container BELOW the header so the cover/title/progress
-  // group stays vertically centered in the remaining space (the header is a fixed top row).
+  // The card content lives in a grow container BELOW the header. It's a ROW: the cover slot
+  // on the left, a metadata COLUMN (title/artist/album/progress) on the right, both centered
+  // in the remaining height.
   lv_obj_t *play_content = lv_obj_create(card_playing);
   lv_obj_set_width(play_content, LV_PCT(100));
   lv_obj_set_flex_grow(play_content, 1);
   lv_obj_set_style_bg_opa(play_content, LV_OPA_TRANSP, 0);
   lv_obj_set_style_border_width(play_content, 0, 0);
   lv_obj_set_style_pad_all(play_content, 0, 0);
+  lv_obj_set_style_pad_column(play_content, 28, 0);   // gap between cover and metadata
   lv_obj_clear_flag(play_content, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_flex_flow(play_content, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_flow(play_content, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(play_content, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-  // Cover slot (b2-04). Created first so it sits at the top of the content column. The image
-  // starts hidden (no art yet); the placeholder square shows until a cover decodes —
-  // so the card is never blank, even mid-fetch or on a failed cover.
+  // Cover slot (b2-04), left. The image starts hidden (no art yet); the placeholder square
+  // shows until a cover decodes — so the card is never blank, even mid-fetch or on a failed
+  // cover. Exactly one of {cover_img, cover_ph} is visible, so the hidden one drops out of
+  // the row layout and the cover occupies a single left column.
   cover_img = lv_image_create(play_content);
   lv_obj_add_flag(cover_img, LV_OBJ_FLAG_HIDDEN);
   lv_obj_add_flag(cover_img, LV_OBJ_FLAG_CLICKABLE);       // tap the art -> album detail (b2-07)
@@ -1216,14 +1260,26 @@ static void build_ui() {
   lv_label_set_text(ph_icon, LV_SYMBOL_AUDIO);
   lv_obj_center(ph_icon);
 
-  lbl_title  = card_label(play_content, &lv_font_montserrat_40, 0xF2F2F2, 0);
-  lbl_artist = card_label(play_content, &lv_font_montserrat_28, 0x9AD1FF, 14);
-  lbl_album  = card_label(play_content, LV_FONT_DEFAULT,        0x6B7480, 6);
+  // Metadata column (right): title / artist / album / progress, stacked, filling the width
+  // left of the cover.
+  lv_obj_t *meta_col = lv_obj_create(play_content);
+  lv_obj_set_height(meta_col, LV_PCT(100));
+  lv_obj_set_flex_grow(meta_col, 1);
+  lv_obj_set_style_bg_opa(meta_col, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(meta_col, 0, 0);
+  lv_obj_set_style_pad_all(meta_col, 0, 0);
+  lv_obj_clear_flag(meta_col, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_flex_flow(meta_col, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(meta_col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  lbl_title  = card_label(meta_col, &lv_font_montserrat_40, 0xF2F2F2, 0);
+  lbl_artist = card_label(meta_col, &lv_font_montserrat_28, 0x9AD1FF, 14);
+  lbl_album  = card_label(meta_col, LV_FONT_DEFAULT,        0x6B7480, 6);
 
   // --- progress bar + elapsed/total time (b2-05) -----------------------------
   // A transparent column: a thin lv_bar on top, then a full-width row with the
   // elapsed time pinned left and the total pinned right (target visual design).
-  lv_obj_t *prog_box = lv_obj_create(play_content);
+  lv_obj_t *prog_box = lv_obj_create(meta_col);
   lv_obj_set_width(prog_box, LV_PCT(100));
   lv_obj_set_height(prog_box, LV_SIZE_CONTENT);
   lv_obj_set_style_bg_opa(prog_box, LV_OPA_TRANSP, 0);
@@ -2427,11 +2483,8 @@ void setup() {
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
 
-  // Panel.
-  if (!gfx->begin()) {
-    Serial.println("[b2-01] gfx->begin() FAILED");
-  }
-  gfx->fillScreen(RGB565_BLACK);  // GFX 1.5.x: bare BLACK macro removed (core-3 bump)
+  // Panel — direct esp_lcd RGB, double framebuffer (init clears both fbs to black).
+  init_panel();
 
   // Touch — probe first so we know the variant; only drive GT911 if it answers.
   touch_present = probe_touch_i2c();
@@ -2454,33 +2507,14 @@ void setup() {
   lv_init();
   lv_tick_set_cb(lv_tick_cb);
 
-  // Double-buffered draw buffers in PSRAM — two ~1/8-screen tiles (800 x 100 px x
-  // 2 B ≈ 160 KB each). Double-buffering lets LVGL render the next tile while the
-  // last flushes, cutting the redraw tearing seen with b2-01's single buffer.
-  const uint32_t buf_lines = 100;
-  const size_t buf_bytes = (size_t)TFT_W * buf_lines * 2;
-  uint8_t *buf1 = (uint8_t *)heap_caps_malloc(buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  uint8_t *buf2 = (uint8_t *)heap_caps_malloc(buf_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!buf1 || !buf2) {
-    Serial.println("[b2-03] PSRAM draw-buffer alloc failed, falling back to internal RAM (single)");
-    if (!buf1) buf1 = (uint8_t *)heap_caps_malloc(buf_bytes, MALLOC_CAP_8BIT);
-    buf2 = nullptr;
-  }
-
-  // Rotation scratch buffer (portrait): a transposed tile is the same pixel count
-  // as the source tile, so the draw-buffer size suffices (+slack for stride align).
-  if (UI_ROTATION != LV_DISPLAY_ROTATION_0) {
-    rot_buf = (uint8_t *)heap_caps_malloc(buf_bytes + 4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!rot_buf) Serial.println("[b2-03] rotation buffer alloc failed — falling back to landscape");
-  }
-
-  lv_disp = lv_display_create(TFT_W, TFT_H);
+  // FULL render mode with the two driver framebuffers as LVGL's draw buffers: LVGL renders
+  // the whole 800x480 frame into the back fb, flush swaps to it (zero-copy, tear-free at
+  // VSYNC — see lv_flush_cb). Whole-screen redraw per refresh is fine now that the swap no
+  // longer flickers; refreshes are still event-driven (the UI invalidates rarely).
+  const size_t fb_bytes = (size_t)TFT_W * TFT_H * 2;
+  lv_disp = lv_display_create(TFT_W, TFT_H);   // native landscape, rotation 0 (default)
   lv_display_set_flush_cb(lv_disp, lv_flush_cb);
-  lv_display_set_buffers(lv_disp, buf1, buf2, buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
-  // Portrait (480x800). With a custom flush, LVGL only swaps the reported resolution;
-  // lv_flush_cb does the actual pixel rotation (see its comment). If rot_buf failed,
-  // skip the rotation so we degrade to a working landscape screen, not a blank one.
-  lv_display_set_rotation(lv_disp, rot_buf ? UI_ROTATION : LV_DISPLAY_ROTATION_0);
+  lv_display_set_buffers(lv_disp, lcd_fb0, lcd_fb1, fb_bytes, LV_DISPLAY_RENDER_MODE_FULL);
 
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
