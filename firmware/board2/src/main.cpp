@@ -176,7 +176,14 @@ static Arduino_ESP32RGBPanel *rgbpanel = new Arduino_ESP32RGBPanel(
     8 /* B0 */, 3 /* B1 */, 46 /* B2 */, 9 /* B3 */, 1 /* B4 */,
     0 /* hsync_polarity */, 8 /* hsync_front_porch */, 4 /* hsync_pulse_width */, 8 /* hsync_back_porch */,
     0 /* vsync_polarity */, 8 /* vsync_front_porch */, 4 /* vsync_pulse_width */, 8 /* vsync_back_porch */,
-    1 /* pclk_active_neg */, 16000000 /* prefer_speed */);
+    1 /* pclk_active_neg */, 16000000 /* prefer_speed */,
+    false /* useBigEndian */, 0 /* de_idle_high */, 0 /* pclk_idle_high */,
+    // The flicker fix (core-3 / GFX 1.5.x+): scanout streams through this internal-SRAM
+    // bounce buffer instead of hammering octal PSRAM, killing the LCD-DMA-vs-PSRAM
+    // whole-screen flicker. ponytail: TFT_W*10 is the tuning knob — 8000 px divides the
+    // 384000-px frame evenly (×48), ~32 KB SRAM for both buffers. Raise if flicker
+    // persists, lower if internal RAM gets tight. 0 = disabled (old behavior).
+    TFT_W * 10 /* bounce_buffer_size_px */);
 
 static Arduino_RGB_Display *gfx = new Arduino_RGB_Display(TFT_W, TFT_H, rgbpanel, 0 /* rotation */, true /* auto_flush */);
 
@@ -381,6 +388,9 @@ static void uart_task(void *arg) {
 // Portrait: the card is a phone-style now-playing screen. The panel is physically
 // 800x480 landscape, so LVGL rotation 90 gives a 480x800 logical canvas; the card
 // uses flex + LV_PCT so it also lays out fine if this is flipped back to landscape.
+// _90 = portrait (software-rotated each flush via rot_buf); _0 = native landscape
+// (trivial direct-blit path). Landscape test confirmed the FLICKER is orientation-
+// independent (scanout/bounce, not rotation); the shear-distortion is portrait-only.
 #define UI_ROTATION LV_DISPLAY_ROTATION_90
 
 static lv_display_t *lv_disp = nullptr;
@@ -537,6 +547,8 @@ static volatile int8_t g_swipe_request = 0;            // -1 prev page, +1 next 
 // SW drivers use (lv_draw_sw_rotate + lv_display_rotate_area).
 static uint8_t *rot_buf = nullptr;
 
+#include "esp_cache.h"   // esp_cache_msync — flush our direct FB writes to PSRAM for the RGB bounce buffer
+
 static uint32_t lv_tick_cb(void) { return millis(); }
 
 static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
@@ -553,9 +565,22 @@ static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_m
   lv_area_t ra = *area;
   lv_display_rotate_area(disp, &ra);                 // logical tile -> physical coords
   uint32_t dw = lv_area_get_width(&ra), dh = lv_area_get_height(&ra);
-  uint32_t dst_stride = lv_draw_buf_width_to_stride(dw, cf);
+  uint32_t dst_stride = dw * 2;                       // rot_buf rows tightly packed
   lv_draw_sw_rotate(px_map, rot_buf, sw, sh, src_stride, dst_stride, rot, cf);
-  gfx->draw16bitRGBBitmap(ra.x1, ra.y1, (uint16_t *)rot_buf, dw, dh);
+  // Blit rot_buf into the panel framebuffer OURSELVES (not gfx->draw16bitRGBBitmap).
+  // GFX 1.6.x's 2-px uint32 fast path casts the dest row to uint32* without checking
+  // dest-x parity, so a rotated tile landing at an ODD physical x writes misaligned ->
+  // intermittent glyph shear (parity-dependent on tile position; the constant flicker
+  // used to mask it). memcpy is alignment-agnostic. esp_cache_msync (C2M) then flushes
+  // these PSRAM writes so the RGB bounce buffer scans out fresh pixels.
+  uint16_t *fb = gfx->getFramebuffer();
+  const uint16_t *srow = (const uint16_t *)rot_buf;
+  for (uint32_t r = 0; r < dh; r++) {
+    memcpy(fb + (uint32_t)(ra.y1 + r) * TFT_W + ra.x1, srow + r * dw, dw * 2);
+  }
+  esp_cache_msync(fb + (uint32_t)ra.y1 * TFT_W + ra.x1,
+                  ((size_t)(dh - 1) * TFT_W + dw) * 2,
+                  ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
   lv_display_flush_ready(disp);
 }
 
@@ -2431,7 +2456,7 @@ void setup() {
   if (!gfx->begin()) {
     Serial.println("[b2-01] gfx->begin() FAILED");
   }
-  gfx->fillScreen(BLACK);
+  gfx->fillScreen(RGB565_BLACK);  // GFX 1.5.x: bare BLACK macro removed (core-3 bump)
 
   // Touch — probe first so we know the variant; only drive GT911 if it answers.
   touch_present = probe_touch_i2c();
