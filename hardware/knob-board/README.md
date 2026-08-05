@@ -81,9 +81,10 @@ silkscreen-to-pad/hole errors and 11 soldermask-openings-exposing-trace at 0.09 
 
 Two warnings came back on the first run and are both fixed:
 
-- **Silkscreen line width 0.12 mm (×54).** Stock KiCad footprints ship 0.12 mm silk;
-  JLC's minimum printable stroke is 0.15 mm. Everything on F/B.Silkscreen is now
-  widened to 0.15 mm at build time (`SILK_W`), text included.
+- **Silkscreen line width 0.12 mm (×54).** Stock KiCad footprints ship 0.12 mm silk.
+  Everything on F/B.Silkscreen is widened to **0.16 mm** at build time (`SILK_W`), text
+  included. Note the exact threshold: **JLC's minimum is 0.153 mm (6 mil), not 0.15** —
+  a first attempt at 0.15 mm came back with all 54 warnings intact.
 - **Short slot detection 1.3 mm (×6).** The encoder mounting lugs were an oval
   2.8 × 1.5 mm slot; JLC wants a slot at least twice as long as it is wide, and this
   one routed only 1.3 mm. Switched to the stock
