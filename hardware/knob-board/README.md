@@ -66,13 +66,33 @@ Verified by diffing the drill files:
   re-route nudged the knob group 0.85 mm right of centre, which broke the left/right
   symmetry (12.85 mm from one edge, 11.15 mm from the other). Here the knobs are
   symmetric: 12.0 mm from each edge.
-- **Mounting lugs**: same X, 0.1 mm different in Y, and drilled as an oval 2.8 × 1.5 mm
-  slot rather than Flux's round 3.0 mm — that is KiCad's stock EC11E footprint following
-  the Alps datasheet lug shape.
+- **Mounting lugs**: same X, 0.1 mm different in Y, drilled round 2.6 mm vs Flux's
+  round 3.0 mm.
 
-The Flux board also carried 21 silkscreen line-width errors and 12 silkscreen-to-pad
-errors in JLC's DFM check (cosmetic, but real). This board passes DRC with **0
-violations, 0 unconnected pads and 0 schematic-parity issues**.
+This board passes DRC with **0 violations, 0 unconnected pads and 0 schematic-parity
+issues**, and JLC's DFM check clean — see below.
+
+## JLC DFM
+
+Ran 2026-08-05 on `knob-board-jlc.zip`: **zero Danger findings in every category** —
+no trace/pad spacing, annular ring, edge clearance, soldermask or drill problems.
+(The Flux board, by contrast, flagged 21 silkscreen line-width errors, 12
+silkscreen-to-pad/hole errors and 11 soldermask-openings-exposing-trace at 0.09 mm.)
+
+Two warnings came back on the first run and are both fixed:
+
+- **Silkscreen line width 0.12 mm (×54).** Stock KiCad footprints ship 0.12 mm silk;
+  JLC's minimum printable stroke is 0.15 mm. Everything on F/B.Silkscreen is now
+  widened to 0.15 mm at build time (`SILK_W`), text included.
+- **Short slot detection 1.3 mm (×6).** The encoder mounting lugs were an oval
+  2.8 × 1.5 mm slot; JLC wants a slot at least twice as long as it is wide, and this
+  one routed only 1.3 mm. Switched to the stock
+  `..._CircularMountingHoles` footprint variant — identical pad positions, but a plain
+  round 2.6 mm drill. **The board now has no routed slots at all**, which some fabs
+  surcharge for.
+
+If you regenerate the Gerbers, note `make zip` runs `make check` first, so a parity or
+DRC regression stops the build rather than silently shipping a stale `gerbers/`.
 
 ## Rebuilding
 
