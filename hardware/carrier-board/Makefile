@@ -22,7 +22,7 @@ zip: check gerbers
 	cd gerbers && zip -q -X ../carrier-board-jlc.zip *.gbr *.drl
 	@echo
 	@unzip -l carrier-board-jlc.zip | tail -n +2
-	@printf '\n2 layers, 140.0 x 100.0 mm, 1.6 mm, 2 oz outer copper (power traces sized for it), HASL.\n'
+	@printf '\n2 layers, 140.0 x 100.0 mm, 1.6 mm, 1 oz outer copper (power traces sized for it), HASL.\n'
 
 # PCBA files: regenerates assembly/cpl-jlc.csv from the board.
 # assembly/bom-jlc.csv is hand-maintained (LCSC C-numbers live nowhere in the sch).

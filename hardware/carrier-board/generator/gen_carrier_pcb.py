@@ -18,8 +18,12 @@ FPDIR = "/usr/share/kicad/footprints"
 
 BOARD = (10.0, 10.0, 150.0, 110.0)
 TRACK_W, CLEAR = 0.30, 0.25
-# 6A on 2oz outer copper is ~1.75mm at a 10C rise (IPC-2221).  3mm is ~2x that.
-PWR_W = 3.0
+# 1oz outer copper.  IPC-2221 external: 6A at a 10C rise needs 3.56mm on 1oz
+# (it was 1.78mm on 2oz, which is why this used to be 3.0).  4mm gives 6.5A @10C
+# / 8.9A @20C -- the same ~2x margin over the 6A HUB75 full-white budget that the
+# 2oz spin had.  Widening this is the whole point of the 1oz respin: do not drop
+# it back to 3.0 without also going back to 2oz copper.
+PWR_W = 4.0
 SILK_W = 0.16   # JLC's minimum printable stroke is 0.153mm (6 mil), NOT 0.15
 
 # ESP32 module: J1 (left) / J3 (right), pin 1 at the antenna end, both rows aligned.
@@ -66,33 +70,38 @@ def via(board, netname, x, y):
 def route(board):
     T, B = pcbnew.F_Cu, pcbnew.B_Cu
 
-    # -- power block (6 A path at 3 mm) --
-    # VIN_RAW dips south of the connector row to clear J_PWR.2 (GND)
-    track(board, "VIN_RAW", T, (20, 100), (20, 104), (40, 104), (40, 100),
+    # -- power block (6 A path at PWR_W) --
+    # VIN_RAW dips south of the connector row to clear J_PWR.2 (GND).  y=104.5,
+    # not 104: at 4mm the dip reaches 2mm each side of centre and y=104 leaves
+    # only 0.20mm to the J_PWR.2 pad (which starts at 101.80).
+    track(board, "VIN_RAW", T, (20, 100), (20, 104.5), (40, 104.5), (40, 100),
           width=PWR_W)
-    # P5V trunk: Q1.3 south, east along y=93, north into J_PANEL; CB branches.
+    # P5V trunk: Q1.3 south, east along y=95, north into J_PANEL; CB branches.
+    # y=95, not 93: that centres the trunk in the 7.3mm corridor between the Q1
+    # tab (ends 90.90) and the connector pad row (starts 98.20).  At 4mm the
+    # trunk can no longer share that corridor with the VIN_SW crossing, so the
+    # crossing moved wholly to the bottom layer -- see below.
     # 2.0 mm exit stub so the end cap clears Q1 pin 2 (2.28 mm pitch).
     track(board, "P5V", T, (32.96, 90.28), (32.96, 91.8), width=2.0)
-    track(board, "P5V", T, (32.96, 91.8), (32.96, 93), (60, 93), (60, 100),
+    track(board, "P5V", T, (32.96, 91.8), (32.96, 95), (60, 95), (60, 100),
           width=PWR_W)
-    track(board, "P5V", T, (50, 93), (50, 88), width=PWR_W)
-    track(board, "P5V", T, (58, 93), (58, 88), width=PWR_W)
-    # JP pin-1 rail fed around the west side (clears RG at x=20)
-    track(board, "P5V", T, (32.96, 93), (17, 93), (17, 74), (20, 74), width=2.0)
-    track(board, "P5V", T, (20, 74), (44, 74), width=1.5)
-    # VIN_SW: bottom hop under the P5V trunk into the SMD tab (3 vias/side)
-    track(board, "VIN_SW", T, (45, 100), (45, 97.8), (44.3, 96.3), (41, 96.3),
-          width=PWR_W)
-    track(board, "VIN_SW", B, (42.5, 96.3), (40, 90.4), width=PWR_W)
-    track(board, "VIN_SW", B, (41, 96.3), (44, 96.3), width=1.2)
-    track(board, "VIN_SW", B, (38.5, 90.4), (41.5, 90.4), width=1.2)
-    for x in (41.0, 42.5, 44.0):
-        via(board, "VIN_SW", x, 96.3)
-    for x in (38.5, 40.0, 41.5):
-        via(board, "VIN_SW", x, 90.4)
-    track(board, "VIN_SW", T, (38.5, 90.4), (41.5, 90.4), width=1.2)
-    track(board, "VIN_SW", T, (38.5, 90.4), (38.5, 89), width=1.2)
-    track(board, "VIN_SW", T, (40, 90.4), (40, 89), width=1.2)
+    track(board, "P5V", T, (50, 95), (50, 88), width=PWR_W)
+    track(board, "P5V", T, (58, 95), (58, 88), width=PWR_W)
+    # JP pin-1 rail fed around the west side (clears RG at x=20).  Carries the
+    # ESP leg + both Pi legs, ~3.5A: 2.5mm is 4.6A @10C on 1oz, and the header
+    # run east of JP1 has already shed the ESP leg so 2.0mm (3.9A) covers it.
+    track(board, "P5V", T, (32.96, 95), (17, 95), (17, 74), (20, 74), width=2.5)
+    track(board, "P5V", T, (20, 74), (44, 74), width=2.0)
+    # VIN_SW: J_SW.2 is THT, so the crossing drops to the bottom layer *at the
+    # pad* and runs the whole way under the P5V trunk -- one via farm at the
+    # tab end instead of the two the old top-bottom-top hop needed.  Bottom is
+    # clear here because Q1 is SMD, so this strap gets the full PWR_W.
+    # 4 vias x ~2.2A (0.4mm drill, 25um barrel, IPC-2221) = 8.8A into the tab.
+    track(board, "VIN_SW", B, (45, 100), (45, 85.5), width=PWR_W)
+    for y in (85.5, 87.0, 88.5, 90.0):
+        via(board, "VIN_SW", 45, y)
+    track(board, "VIN_SW", T, (45, 85.5), (45, 90), width=2.0)
+    track(board, "VIN_SW", T, (45, 88), (40, 88), width=3.0)     # via farm → tab
     track(board, "VIN_SW", T, (32.96, 88), (37, 88), width=1.0)  # pin 2 → tab strap
     track(board, "GATE", T, (32.96, 85.72), (22.3, 85.72), (20, 88))
     track(board, "ESP_5V", T, (20, 76.54), (22, 79), (24, 81), (62, 81),
