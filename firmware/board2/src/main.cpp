@@ -154,26 +154,19 @@
 #define TFT_H 480
 #define TFT_BL 2  // backlight, active high
 
-// Direct esp_lcd RGB panel handle + its two driver-owned framebuffers (PSRAM).
-// num_fbs=2 is the flicker fix: LVGL renders a full frame into the back fb, the RGB
-// peripheral scans the front, and draw_bitmap swaps them tear-free at VSYNC
-// (CONFIG_LCD_RGB_RESTART_IN_VSYNC=1). No bounce buffer, no software rotation — the
-// panel runs in its native 800x480 landscape. Built in setup() (init_panel()).
+// esp_lcd RGB panel handle + its single driver-owned framebuffer (PSRAM).
+// FLICKER FIX (2026-06-29): the prior double-fb/bounce/DIRECT configs flickered because LVGL drew
+// straight into the live scanout framebuffer over the whole render pass (a placeholder-only swipe
+// still flickered -> proven render-path, not workload). Ported rzeldent/esp32-smartdisplay's render
+// structure (verified flicker-free on this exact board via the _sdtest/ proof): LVGL renders into a
+// SEPARATE PSRAM draw buffer (RENDER_MODE_PARTIAL) and lv_flush_cb copies it into the framebuffer in
+// ~80-row CHUNKS with a yield between each (see lv_flush_cb) — the copy never hogs the PSRAM bus in
+// one burst that collides with scanout. So the panel runs its simplest mode: ONE fb, no bounce, no
+// vsync-swap pacing. Native 800x480 landscape, no software rotation.
 // data_gpio_nums order mirrors Arduino_GFX's no-bigendian mapping: LSB-first B0..B4,
 // G0..G5, R0..R4 — getting this wrong swaps colours, so it's pinned here.
 static esp_lcd_panel_handle_t lcd_panel = nullptr;
-static void *lcd_fb0 = nullptr, *lcd_fb1 = nullptr;
-// Given by the RGB VSYNC ISR; the flush blocks on it so LVGL never renders into the
-// framebuffer the panel is still scanning out (the draw_bitmap swap only takes effect at
-// the next VSYNC — calling flush_ready before that would race the scanout and tear).
-static SemaphoreHandle_t lcd_vsync_sem = nullptr;
-
-static bool IRAM_ATTR lcd_on_vsync(esp_lcd_panel_handle_t panel,
-                                   const esp_lcd_rgb_panel_event_data_t *edata, void *ctx) {
-  BaseType_t hp_woken = pdFALSE;
-  xSemaphoreGiveFromISR(lcd_vsync_sem, &hp_woken);
-  return hp_woken == pdTRUE;
-}
+static void *lcd_fb0 = nullptr;
 
 static void init_panel() {
   esp_lcd_rgb_panel_config_t cfg = {};
@@ -192,15 +185,17 @@ static void init_panel() {
   cfg.timings.flags.pclk_active_neg = 1;
   cfg.data_width = 16;
   cfg.bits_per_pixel = 16;
-  cfg.num_fbs = 2;                          // <-- double framebuffer: fixes tearing/shear
-  // Bounce buffer: streams scanout through fast internal SRAM instead of the RGB peripheral
-  // fetching directly from (bandwidth-marginal) octal PSRAM. This is what actually kills the
-  // FLICKER — double-fb alone (bounce off) still flickered on the bench (PSRAM-scanout
-  // underrun, orthogonal to the contention double-fb fixes). 10 lines divides the 384000-px
-  // frame evenly (x48); two buffers ≈ 32 KB SRAM. ponytail: raise if flicker persists, lower
-  // if internal RAM gets tight. The shear that bounce-alone caused is suppressed here because
-  // double-fb means the scanned (front) buffer is stable + cache-synced by the draw_bitmap swap.
-  cfg.bounce_buffer_size_px = TFT_W * 10;
+  cfg.num_fbs = 1;                          // single fb: LVGL draws a separate buffer, the chunked
+                                            // flush copies into this one (see lv_flush_cb).
+  // Bounce buffer: scanout streams through fast internal SRAM, refilled from the PSRAM fb — so the
+  // RGB peripheral does NOT read PSRAM directly every frame. rzeldent omits this (its demo has no
+  // WiFi, so direct PSRAM scanout never starves), but OUR app runs WiFi+decode that contend for the
+  // PSRAM bus. 10 lines cleared the STATIC-screen flicker (idle WiFi); a JPEG decode is a heavier
+  // PSRAM burst, so the cushion is raised to 30 lines (≈ 96 KB internal SRAM, two buffers) to ride
+  // out the decode-induced stalls that still flicker the mosaic as thumbnails pop in.
+  cfg.bounce_buffer_size_px = TFT_W * 30;
+  cfg.psram_trans_align = 64;              // PSRAM DMA alignment for the fb (rzeldent value).
+  cfg.sram_trans_align = 4;
   cfg.hsync_gpio_num = 39;
   cfg.vsync_gpio_num = 41;
   cfg.de_gpio_num    = 40;
@@ -213,23 +208,16 @@ static void init_panel() {
   };
   for (int i = 0; i < 16; i++) cfg.data_gpio_nums[i] = data_pins[i];
   cfg.flags.disp_active_low = 1;
-  cfg.flags.fb_in_psram = 1;
-  // bb_invalidate_cache: invalidates the fb cache lines the bounce fill just read. Start
-  // false — with double-fb the front buffer isn't being CPU-written, so the stale-read shear
-  // that plagued the single-fb config shouldn't recur. Flip to 1 if shear reappears.
-  cfg.flags.bb_invalidate_cache = 0;
+  cfg.flags.fb_in_psram = 1;                // single fb in PSRAM; chunked flush keeps scanout clean.
+  cfg.flags.bb_invalidate_cache = 1;        // bounce reads fresh fb bytes (the chunked draw_bitmap
+                                            // writes through cache) -> no stale-read sparkle/snow.
 
   ESP_ERROR_CHECK(esp_lcd_new_rgb_panel(&cfg, &lcd_panel));
-  lcd_vsync_sem = xSemaphoreCreateBinary();
-  esp_lcd_rgb_panel_event_callbacks_t cbs = {};
-  cbs.on_vsync = lcd_on_vsync;
-  ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(lcd_panel, &cbs, nullptr));
   ESP_ERROR_CHECK(esp_lcd_panel_reset(lcd_panel));
   ESP_ERROR_CHECK(esp_lcd_panel_init(lcd_panel));
-  ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(lcd_panel, 2, &lcd_fb0, &lcd_fb1));
-  // Clear both buffers so the first frame isn't garbage from PSRAM.
+  ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(lcd_panel, 1, &lcd_fb0));
+  // Clear the framebuffer so the first frame isn't garbage from PSRAM.
   memset(lcd_fb0, 0, (size_t)TFT_W * TFT_H * 2);
-  memset(lcd_fb1, 0, (size_t)TFT_W * TFT_H * 2);
 }
 
 // GT911 touch: I2C0 SDA=19 SCL=20, INT=18, RST=38, addr 0x5D. Native orientation.
@@ -438,24 +426,44 @@ static int16_t  swipe_start_x = 0, swipe_start_y = 0;  // first real point of th
 
 static uint32_t lv_tick_cb(void) { return millis(); }
 
-// DIRECT render mode, rotation 0: LVGL renders only the dirty areas into one of the two
-// driver framebuffers (px_map IS lcd_fb0/lcd_fb1) and keeps both fbs in sync across the
-// swap. It may call this once PER dirty rectangle, so only the LAST call per refresh swaps
-// — we hand the whole buffer to draw_bitmap (no memcpy: it cache-syncs + re-points the DMA
-// descriptors, swapping tear-free at the next VSYNC, CONFIG_LCD_RGB_RESTART_IN_VSYNC).
-// DIRECT writes far fewer PSRAM bytes per refresh than FULL (only dirty areas), which is the
-// flicker lever being tested here.
-static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
-  if (lv_display_flush_is_last(disp)) {
-    esp_lcd_panel_draw_bitmap(lcd_panel, 0, 0, TFT_W, TFT_H, px_map);
-    // Wait for the VSYNC that performs the swap before telling LVGL the buffer is free: the
-    // first take drains any stale give, the second blocks until the next VSYNC. Until then
-    // the old front buffer is still on screen — releasing early lets LVGL draw into it mid-
-    // scanout (tearing). This pacing is the swap's guard.
-    xSemaphoreTake(lcd_vsync_sem, 0);
-    xSemaphoreTake(lcd_vsync_sem, portMAX_DELAY);
+// PARTIAL render mode, rotation 0: LVGL renders each dirty rectangle into a SEPARATE draw buffer
+// (px_map, NOT the framebuffer) and calls lv_flush_cb once per rectangle. The actual copy into the
+// single panel framebuffer is done on a DEDICATED WORKER TASK (flush_worker), in ROW-CHUNKS of
+// ~FLUSH_CHUNK_BYTES with a yield between chunks. Two reasons, both ported from rzeldent's design:
+//   - chunk+yield: the copy never monopolises the PSRAM bus in one big burst that collides with
+//     scanout (a synchronous full-area copy was WORSE than the old double-fb, tried 2026-06-29);
+//   - off the UI task: lv_flush_cb just queues and returns, so lv_timer_handler (which also services
+//     touch) isn't blocked during the copy -> taps/swipes stay responsive.
+// With one draw buffer LVGL waits for flush_ready before reusing it, so only one copy is ever in
+// flight (queue depth 1 is enough; depth 2 for slack).
+#define FLUSH_CHUNK_BYTES 131072   // rzeldent SMARTDISPLAY_DMA_BUFFER_SIZE; ~81 rows at 800px wide
+struct FlushReq { lv_display_t *disp; lv_area_t area; uint8_t *px; };
+static QueueHandle_t flush_queue = nullptr;
+
+static void flush_worker(void *arg) {
+  FlushReq r;
+  for (;;) {
+    if (xQueueReceive(flush_queue, &r, portMAX_DELAY) != pdTRUE) continue;
+    const int x1 = r.area.x1, x2 = r.area.x2 + 1;
+    const int row_bytes = (x2 - x1) * 2;               // RGB565
+    int rows_per_chunk = (int)(FLUSH_CHUNK_BYTES / row_bytes);
+    if (rows_per_chunk < 1) rows_per_chunk = 1;
+    uint8_t *src = r.px;
+    for (int y = r.area.y1; y <= r.area.y2; ) {
+      int y_end = y + rows_per_chunk;
+      if (y_end > r.area.y2 + 1) y_end = r.area.y2 + 1;
+      esp_lcd_panel_draw_bitmap(lcd_panel, x1, y, x2, y_end, src);
+      src += (size_t)row_bytes * (y_end - y);
+      y = y_end;
+      if (y <= r.area.y2) vTaskDelay(1);               // yield between chunks (not after the last)
+    }
+    lv_display_flush_ready(r.disp);                    // frees the draw buffer for the next render
   }
-  lv_display_flush_ready(disp);
+}
+
+static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
+  FlushReq r = { disp, *area, px_map };
+  xQueueSend(flush_queue, &r, portMAX_DELAY);          // worker copies + calls flush_ready
 }
 
 // Touch mirror toggles. Landscape (rotation 0) feeds the GT911's physical coords straight
@@ -688,6 +696,35 @@ static int http_get_jpeg(const String &url, uint8_t **out, size_t *out_len) {
   return 200;
 }
 
+// ---------------------------------------------------------------------------
+// DE-RISK EXPERIMENT (docs board2-brain-sketch §TL;DR) — build with -DDERISK_NOFETCH=1
+// (env board2-derisk) for a NO-WiFi / NO-JPEGDEC image. Every pipeline below runs its
+// EXACT bind + repaint + swipe path, but each "fetched" image is a synthesized RGB565
+// gradient written straight into PSRAM — no radio, no TLS, no decode burst. The whole
+// point: it isolates the *gentle sequential PSRAM write* from the WiFi+decode load.
+//   still flickers like this  -> the PSRAM write itself flickers this panel; a brain
+//                                that only moves WiFi+decode off-chip WON'T help -> Pi.
+//   clean                     -> WiFi+decode WAS the cause; the brain offload is viable.
+// ponytail: synthesize, don't bake 680 KB of flash arrays — for a flicker probe a
+// high-contrast gradient is a BETTER stimulus than a photo (shear cuts across the bands
+// and shows instantly). Delete this whole block + the #if guards once the fork is decided.
+#ifndef DERISK_NOFETCH
+#define DERISK_NOFETCH 0
+#endif
+#if DERISK_NOFETCH
+// Diagonal RGB565 gradient; `seed` shifts the blue ramp so the cover and each tile
+// differ (and a re-bind on swipe actually changes pixels, exercising the full write).
+static void derisk_fill(uint16_t *buf, int w, int h, uint32_t seed) {
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
+      uint8_t r = (uint8_t)((x * 31) / w);          // 5-bit red ramp L->R
+      uint8_t g = (uint8_t)((y * 63) / h);          // 6-bit green ramp T->B
+      uint8_t b = (uint8_t)((x + y + seed * 8) & 31);
+      buf[(size_t)y * w + x] = (uint16_t)((r << 11) | (g << 5) | b);
+    }
+}
+#endif
+
 // Fetch + decode one Cloudinary art URL into a PSRAM RGB565 buffer (longest side <=
 // max_side). Shared by the card cover (b2-04) and the mosaic tiles (b2-06): same
 // f_auto->f_jpg rewrite (JPEGDEC can't read the WebP/AVIF f_auto may serve), the same
@@ -696,6 +733,20 @@ static int http_get_jpeg(const String &url, uint8_t **out, size_t *out_len) {
 static bool fetch_decode_art(const char *cover_url, int max_side,
                              uint16_t **px, uint16_t *w, uint16_t *h) {
   *px = nullptr; *w = 0; *h = 0;
+#if DERISK_NOFETCH
+  // Square buffer sized like the real decode output (cover ~400, tile ~160, album ~180),
+  // straight into PSRAM — identical footprint + bind path, zero fetch/decode.
+  (void)cover_url;
+  static uint32_t derisk_seed = 0;
+  int side = max_side;
+  uint16_t *buf = (uint16_t *)heap_caps_malloc((size_t)side * side * 2,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!buf) return false;
+  derisk_fill(buf, side, side, derisk_seed++);
+  vTaskDelay(pdMS_TO_TICKS(60));  // ponytail: mimic ~decode latency so the bind cadence matches what we saw; lower to stress faster
+  *px = buf; *w = (uint16_t)side; *h = (uint16_t)side;
+  return true;
+#else
   String url(cover_url);
   url.replace("f_auto", "f_jpg");
 
@@ -713,6 +764,7 @@ static bool fetch_decode_art(const char *cover_url, int max_side,
   bool ok = is_jpeg && decode_cover(jpg, jlen, px, w, h, max_side);
   heap_caps_free(jpg);
   return ok;
+#endif
 }
 
 // Hand a cover (or a placeholder signal) to the UI task. On a full queue we drop the
@@ -820,6 +872,29 @@ static void send_album_cover_msg(uint16_t *buf, uint16_t w, uint16_t h, bool ok)
 }
 
 static void fetch_album(const char *id) {
+#if DERISK_NOFETCH
+  // Synthetic tracklist so tapping a tile exercises the album screen's repaint + header
+  // art bind (another PSRAM write) with no network. Header art reuses fetch_decode_art.
+  memset(&net_album, 0, sizeof net_album);
+  cpystr(net_album.id, id, sizeof net_album.id);
+  cpystr(net_album.title,  "De-Risk Album",     sizeof net_album.title);
+  cpystr(net_album.artist, "PSRAM Contention",  sizeof net_album.artist);
+  cpystr(net_album.cover_url, "derisk://albumcover", sizeof net_album.cover_url);
+  net_album.track_count = 8;
+  for (int i = 0; i < 8; i++) {
+    net_album.tracks[i].number = (uint16_t)(i + 1);
+    snprintf(net_album.tracks[i].title, sizeof net_album.tracks[i].title, "Track %d", i + 1);
+    net_album.tracks[i].heard = (i % 3 == 0);
+  }
+  net_album.ok = true;
+  if (album_queue) xQueueOverwrite(album_queue, &net_album);
+  uint16_t *px = nullptr, w = 0, h = 0;
+  if (fetch_decode_art(net_album.cover_url, ALBUM_COVER_MAX, &px, &w, &h))
+    send_album_cover_msg(px, w, h, true);
+  else
+    send_album_cover_msg(nullptr, 0, 0, false);
+  return;
+#else
   String body;
   int code = http_get(String(BASE_URL) + "/album/" + id, true, body);
 
@@ -870,6 +945,7 @@ static void fetch_album(const char *id) {
     send_album_cover_msg(px, w, h, true);
   else
     send_album_cover_msg(nullptr, 0, 0, false);
+#endif
 }
 
 static bool cloud_health() {
@@ -942,13 +1018,51 @@ static void poll_once() {
   handle_cover(net_np);
 }
 
+#if DERISK_NOFETCH
+// A synthetic "playing" snapshot with a full recent[] ring (24 tiles -> 3 swipe-able
+// pages) so the cover + mosaic pipelines have work and paging is exercised — no WiFi.
+static void derisk_build_np() {
+  memset(&net_np, 0, sizeof net_np);
+  cpystr(net_np.state,     "playing",            sizeof net_np.state);
+  cpystr(net_np.title,     "De-Risk Test Track", sizeof net_np.title);
+  cpystr(net_np.artist,    "PSRAM Contention",   sizeof net_np.artist);
+  cpystr(net_np.album,     "Flicker Probe",      sizeof net_np.album);
+  cpystr(net_np.cover_url, "derisk://cover",     sizeof net_np.cover_url);
+  net_np.has_duration = true; net_np.duration_s = 210.0f;
+  net_np.has_position = true; net_np.position_s = 0.0f;
+  net_np.recent_count = NP_RECENT_MAX;
+  for (int i = 0; i < NP_RECENT_MAX; i++) {
+    snprintf(net_np.recent[i].id, sizeof net_np.recent[i].id, "derisk%02d", i);
+    snprintf(net_np.recent[i].cover_url, sizeof net_np.recent[i].cover_url, "derisk://tile/%d", i);
+  }
+}
+// Stand-in for poll_once(): advance position (progress bar moves like reality), re-assert
+// the snapshot, run the cover pipeline. No network. service_mosaic() runs unchanged below.
+static void derisk_poll() {
+  net_np.position_s += POLL_MS / 1000.0f;
+  if (net_np.position_s > net_np.duration_s) net_np.position_s = 0.0f;
+  net_np.received_ms = millis();
+  if (np_queue) xQueueOverwrite(np_queue, &net_np);
+  handle_cover(net_np);
+}
+#endif
+
 static void net_task(void *arg) {
+#if DERISK_NOFETCH
+  Serial.println("[derisk] NO-FETCH build: WiFi + JPEGDEC OFF, synthesizing RGB565 images");
+  derisk_build_np();
+#else
   while (!wifi_connect()) vTaskDelay(pdMS_TO_TICKS(3000));
   bool ok = cloud_health();
   Serial.printf("[net] cloud health %s\n", ok ? "OK" : "NOT ok (polling anyway)");
+#endif
   for (;;) {
+#if DERISK_NOFETCH
+    derisk_poll();
+#else
     if (!wifi_connect()) { vTaskDelay(pdMS_TO_TICKS(3000)); continue; }
     poll_once();
+#endif
     // Between polls, keep the visible mosaic page loaded: service_mosaic reconciles one
     // stale cell per call, so a page swipe fills in within a few hundred ms rather than
     // waiting for the next 4 s poll. Cheap no-op when playing / nothing stale.
@@ -1091,15 +1205,18 @@ void setup() {
   lv_init();
   lv_tick_set_cb(lv_tick_cb);
 
-  // DIRECT render mode with the two driver framebuffers as LVGL's draw buffers: LVGL renders
-  // only the dirty areas into the back fb (keeping both fbs in sync across the swap), and the
-  // last flush per refresh swaps to it (zero-copy, tear-free at VSYNC — see lv_flush_cb).
-  // DIRECT writes far fewer PSRAM bytes/refresh than FULL — testing whether the leftover
-  // flicker is PSRAM-scanout contention from FULL's whole-screen redraw.
+  // PARTIAL render mode with ONE separate draw buffer (NOT the framebuffer): LVGL renders dirty
+  // rectangles here, then lv_flush_cb copies each into the panel fb in chunks. Keeping the draw
+  // buffer distinct from the scanout fb is the flicker fix (see init_panel + lv_flush_cb). Full-
+  // screen buffer in PSRAM (matches rzeldent) so any single dirty area fits in one pass.
   const size_t fb_bytes = (size_t)TFT_W * TFT_H * 2;
+  void *draw_buf = heap_caps_malloc(fb_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  // Flush worker (core 1, above the UI task's prio 2) — must exist before the first flush.
+  flush_queue = xQueueCreate(2, sizeof(FlushReq));
+  xTaskCreatePinnedToCore(flush_worker, "flush", 4096, NULL, 3, NULL, 1);
   lv_disp = lv_display_create(TFT_W, TFT_H);   // native landscape, rotation 0 (default)
   lv_display_set_flush_cb(lv_disp, lv_flush_cb);
-  lv_display_set_buffers(lv_disp, lcd_fb0, lcd_fb1, fb_bytes, LV_DISPLAY_RENDER_MODE_DIRECT);
+  lv_display_set_buffers(lv_disp, draw_buf, NULL, fb_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
 
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);

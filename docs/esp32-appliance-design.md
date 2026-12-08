@@ -442,7 +442,7 @@ flowchart LR
         gpio["GPIO bank"]
         i2c["I2C + power<br/>SDA 47 · SCL 48 · 3V3 · GND"]
         i2s["I2S"]
-        uart["UART&nbsp;(TX 17 / RX 18)"]
+        uart["UART&nbsp;(TX 18 / RX 17)"]
     end
     gpio ==>|"16-pin HUB75 ribbon:<br/>R1 G1 B1 · R2 G2 B2 · A B C D (E) · CLK LAT OE · GND"| matrix["HUB75 64×32"]
     i2c -->|"STEMMA QT 4-wire:<br/>GND · 3V3 · SDA · SCL"| k1["Seesaw mode<br/>0x37"]
@@ -529,7 +529,7 @@ and 33–37 (dead PSRAM pins).
 |---|---|---|---|---|
 | I2C | SDA, SCL, 3V3, GND (4-wire QT) | 3× Seesaw (0x37/0x36/0x38, chained) | SDA **47**, SCL **48** (+3V3, GND) | ✅ all 3 detected (0x36 bright / 0x37 mode / 0x38 gain), turn+press work |
 | I2S | SCK, WS, SD (+3V3, GND) | MEMS mic | SCK **38**, WS **39**, SD **40** | ✅ RMS responds to sound (24-bit/32-slot, Philips, L/R→GND) |
-| UART | TX, RX (+GND) | → Board 2 UART1 (IO18/IO17) | TX **17**, RX **18** | proposed (Board 2 not yet built) |
+| UART | TX, RX (+GND) | → Board 2 | **TX 18**, **RX 17** | ✅ hardware-verified. ⚠️ This was previously documented as TX 17 / RX 18 — **backwards**. Authoritative source is the firmware: `WLED-MM/usermods/room_mic_uploader/room_mic_uploader.h:77-78` (`UART_RX_PIN = 17; UART_TX_PIN = 18;`). |
 
 > **Bench note (2026-06-23):** Board-1 peripherals proven with throwaway PlatformIO
 > smoke sketches in `firmware/board1-smoketest/`. Flash via the board's **"COM"** jack
@@ -555,11 +555,18 @@ flowchart LR
 
 **Inter-board UART crossover** (the one cable that matters):
 
-| Board 2 `UART1` | wire | Board 1 UART |
+| Board 2 (peer) | wire | Board 1 UART |
 |---|---|---|
-| IO17 (TX) | → | RX = GPIO 18 |
-| IO18 (RX) | ← | TX = GPIO 17 |
+| peer TX | → | **RX = GPIO 17** |
+| peer RX | ← | **TX = GPIO 18** |
 | GND | — | GND |
+
+> ⚠️ **Corrected 2026-07-12.** This table previously had Board 1's TX/RX swapped
+> (TX 17 / RX 18). Board 1 **transmits on GPIO 18** and **receives on GPIO 17** —
+> see `room_mic_uploader.h:77-78`. Get this wrong and the link is silently dead.
+> Note also that "Board 2" is now the **Pi** (`nowplaying-pi`), not the
+> ESP32-8048S050C described below; on the Pi the peer pins are header pin 8 (TXD)
+> and pin 10 (RXD) on `/dev/serial0`.
 s
 TX↔RX crossed, common ground, no 5 V on this link (each board powered from §9.1).
 Use the included `UART1` JST pigtail — **not** the `GND/RXD/TXD/5V` P1 connector
