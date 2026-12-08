@@ -496,6 +496,13 @@ static void runDCBlocker(uint_fast16_t numSamples, float *sampleBuffer) {
 //
 // FFT main task
 //
+// --- NP_PCM_TAP globals (nowplaying Board 1 room_mic_uploader) ---
+#ifdef USERMOD_ROOM_MIC_UPLOADER
+#include "esp_heap_caps.h"
+uint32_t          npPcmRingLen = 12u * 22050u;  // ring length in samples, 12 s @ 22050 (> 10 s window); usermod externs this
+int16_t*          npPcmRing    = nullptr;       // PSRAM ring; external linkage (header #included once)
+volatile uint32_t npPcmWritten = 0;             // total samples ever written (monotonic)
+#endif
 void FFTcode(void * parameter)
 {
   #ifdef SR_DEBUG
@@ -599,6 +606,29 @@ void FFTcode(void * parameter)
     } while (readOffset < samplesFFT);
 #else
     if (audioSource) audioSource->getSamples(vReal, samplesFFT);
+#endif
+#ifdef USERMOD_ROOM_MIC_UPLOADER
+    // NP_PCM_TAP: copy the freshest samples into the ingest ring before the FFT runs.
+    // In sliding-window mode only the newest 50% (vReal+samplesFFT_2) is fresh each pass.
+    {
+      if (!npPcmRing) npPcmRing = (int16_t*) heap_caps_malloc(npPcmRingLen * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+      if (npPcmRing) {
+      #ifdef FFT_USE_SLIDING_WINDOW
+        const float* npSrc = usingOldSamples ? (vReal + samplesFFT_2) : vReal;
+        const uint16_t npCnt = usingOldSamples ? samplesFFT_2 : samplesFFT;
+      #else
+        const float* npSrc = vReal;
+        const uint16_t npCnt = samplesFFT;
+      #endif
+        uint32_t w = npPcmWritten;
+        for (uint16_t i = 0; i < npCnt; i++) {
+          float v = npSrc[i];
+          int16_t s = (v >= 32767.0f) ? 32767 : (v <= -32768.0f) ? -32768 : (int16_t)v;
+          npPcmRing[(w + i) % npPcmRingLen] = s;
+        }
+        npPcmWritten = w + npCnt;   // publish the new count AFTER the ring writes land
+      }
+    }
 #endif
 
 #if defined(WLED_DEBUG) || defined(SR_DEBUG)|| defined(SR_STATS)
@@ -997,6 +1027,9 @@ static void runMicFilter(uint16_t numSamples, float *sampleBuffer)          // p
 #define LFX_DIFF_DECAY      0.15f    // diff_filter (per-band, floor-subtracted)
 #define LFX_DIFF_RISE       0.99f
 #define LFX_OUT_GAIN        1.0f     // optional output trim
+#ifdef USERMOD_ROOM_MIC_UPLOADER
+extern float npVizGain;   // NP_VIZ_GAIN: Board-1 gain knob; DEFINED in room_mic_uploader.h, multiplied into the LFX output below
+#endif
 #define LFX_USE_COMMON_DIFF 0        // 1 = add LedFx common/diff transient filters (jumpier)
 #define LFX_EPS             1e-4f
 // Per-band normalization BLEND: each band is divided by a reference that geometrically
@@ -1084,6 +1117,9 @@ static void postProcessFFTResults(bool noiseGateOpen, int numberOfChannels, bool
       out = xi;
 #endif
       out *= LFX_OUT_GAIN;
+#ifdef USERMOD_ROOM_MIC_UPLOADER
+      out *= npVizGain;   // NP_VIZ_GAIN: Board-1 gain knob (applied before the [0,1] clamp below)
+#endif
       if (out < 0.0f) out = 0.0f;
       if (out > 1.0f) out = 1.0f;
       if (out < LFX_REST) out = LFX_REST;                  // resting bottom row, always on (LedFx look)
@@ -1248,7 +1284,8 @@ class AudioReactive : public Usermod {
 #ifdef ARDUINO_ARCH_ESP32
 
 // HUB75 workaround - audio receive only
-#ifdef WLED_ENABLE_HUB75MATRIX
+// NP: keep local I2S mic on the appliance's HUB75 board (room_mic_uploader)
+#if defined(WLED_ENABLE_HUB75MATRIX) && !defined(USERMOD_ROOM_MIC_UPLOADER)
 #undef SR_DMTYPE
 #define SR_DMTYPE 254  // "network receive only"
 #endif
